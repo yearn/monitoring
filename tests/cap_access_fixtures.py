@@ -24,6 +24,8 @@ ENDPOINT = "0x1a44076050125825900e736c501f859c50fE728c"
 REGISTER_NETWORK = bytes.fromhex("184aa723")
 SET_STALENESS = bytes.fromhex("f7322013")
 PROPOSER_ROLE = keccak(text="PROPOSER_ROLE")
+# The block number every mock chain reports.
+PINNED_BLOCK = 24_000_000
 
 
 def sel(signature: str) -> str:
@@ -37,32 +39,44 @@ def calldata(signature: str, types: list[str], args: list[object]) -> str:
 def mock_chain(
     responses: Mapping[tuple[str, str], bytes],
     code: Mapping[str, bytes],
-    proposer_grants: Mapping[str, list[str]] | None = None,
+    role_grants: Mapping[tuple[str, bytes], list[str]] | None = None,
+    at_pinned_block: Mapping[tuple[str, str], bytes | None] | None = None,
 ) -> MagicMock:
     """Mock client answering exact (address, calldata) pairs; anything else reverts.
 
-    ``proposer_grants`` maps a timelock to the accounts its ``RoleGranted(PROPOSER_ROLE)``
-    logs name. Without it, ``get_logs`` fails, as on an RPC that refuses the range.
+    ``role_grants`` maps (contract, role) to the accounts its ``RoleGranted(role, …)`` logs
+    name. Without it, ``get_logs`` fails, as on an RPC that refuses the range.
+    ``at_pinned_block`` overrides answers for calls made at a block (None: reverts there),
+    to model state that changed after ``latest`` was read.
     """
     by_data = {(address.lower(), data.lower()): raw for (address, data), raw in responses.items()}
-    grants = {address.lower(): accounts for address, accounts in (proposer_grants or {}).items()}
+    grants = {(address.lower(), role): accounts for (address, role), accounts in (role_grants or {}).items()}
 
-    def call(tx: dict) -> bytes:
+    pinned = {(address.lower(), data.lower()): raw for (address, data), raw in (at_pinned_block or {}).items()}
+
+    def call(tx: dict, block: int | None = None) -> bytes:
         key = (tx["to"].lower(), tx["data"].lower())
+        if block is not None and key in pinned:
+            raw = pinned[key]
+            if raw is None:
+                raise ValueError("execution reverted")
+            return raw
         if key not in by_data:
             raise ValueError("execution reverted")
         return by_data[key]
 
     def get_logs(params: dict) -> list[dict]:
-        if proposer_grants is None:
+        if role_grants is None:
             raise ValueError("log range too large")
-        accounts = grants.get(params["address"].lower(), [])
-        return [{"topics": [b"", PROPOSER_ROLE, b"\x00" * 12 + bytes.fromhex(a[2:])]} for a in accounts]
+        role = bytes.fromhex(params["topics"][1][2:])
+        accounts = grants.get((params["address"].lower(), role), [])
+        return [{"topics": [b"", role, b"\x00" * 12 + bytes.fromhex(a[2:])]} for a in accounts]
 
     client = MagicMock()
     client.eth.call.side_effect = call
     client.eth.get_code.side_effect = lambda address: code.get(address.lower(), b"")
     client.eth.get_logs.side_effect = get_logs
+    client.eth.block_number = PINNED_BLOCK
     return client
 
 
