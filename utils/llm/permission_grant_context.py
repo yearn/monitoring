@@ -106,12 +106,12 @@ class PermissionGrantContext:
 
     @property
     def labels(self) -> dict[str, str]:
-        """Labels for Safes behind the holder."""
+        """Labels for Safes and timelocks behind the holder."""
         labels: dict[str, str] = {}
         info: ControllerInfo | None = self.holder
         while info is not None:
-            if info.kind == "safe" and info.threshold is not None:
-                labels[info.address] = f"Safe {info.threshold}-of-{info.owner_count}"
+            if info.short_label():
+                labels[info.address] = info.short_label()
             info = info.controlled_by
         return labels
 

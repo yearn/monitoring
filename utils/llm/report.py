@@ -498,6 +498,27 @@ def _format_params(
                 role_names_by_target,
             )
         )
+        lines.extend(_selector_name_lines(call, type_str, value, chain_id, labels, indent))
+    return lines
+
+
+def _selector_name_lines(
+    call: DecodedCall, type_str: str, value: object, chain_id: int, labels: dict[str, str], indent: str
+) -> list[str]:
+    """Sub-bullets naming the functions behind a ``bytes4`` / ``bytes4[]`` argument."""
+    if type_str == "bytes4":
+        items: list[object] = [value]
+    elif type_str.startswith("bytes4[") and isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        return []
+    lines: list[str] = []
+    for item in items:
+        name = call.selector_name(item)
+        if name is None:
+            continue
+        where = f" on {address_link(name.contract, chain_id, labels)}" if name.contract else ""
+        lines.append(f"{indent}  - `{name.selector}` = `{name.signature}`{where} _({name.source})_")
     return lines
 
 

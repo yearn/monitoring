@@ -13,8 +13,8 @@ meaning and adding a protocol is one row in ``_ADAPTERS``. Most guard on the
 alert's protocol; the Yearn V3 adapter guards on call shape and an on-chain
 ``apiVersion()`` instead (the tokenized-strategy and auction adapters likewise on
 their getters), because the same vault code is governed by Yearn and
-third-party curators alike, and the control-transfer, permission-grant and
-timelock-execution adapters guard on call shape alone, since handing over
+third-party curators alike, and the control-transfer, permission-grant, selector-access,
+LayerZero-delegate and timelock-execution adapters guard on call shape alone, since handing over
 management, opening an allowlist or releasing a timelock operation means the
 same thing everywhere.
 
@@ -48,6 +48,10 @@ from utils.llm.infinifi_outland_context import (
     format_outland_prompt,
     resolve_outland_context,
 )
+from utils.llm.layerzero_delegate_context import (
+    format_layerzero_delegate_prompt,
+    resolve_layerzero_delegate_context,
+)
 from utils.llm.pendle_context import (
     format_pendle_prompt,
     resolve_pendle_context,
@@ -55,6 +59,10 @@ from utils.llm.pendle_context import (
 from utils.llm.permission_grant_context import (
     format_permission_grant_prompt,
     resolve_permission_grant_context,
+)
+from utils.llm.selector_access_context import (
+    format_selector_access_prompt,
+    resolve_selector_access_context,
 )
 from utils.llm.threejane_context import (
     format_threejane_prompt,
@@ -126,6 +134,16 @@ _ADAPTERS: tuple[_Adapter, ...] = (
         "permission-grant",
         resolve_permission_grant_context,
         format_permission_grant_prompt,
+    ),
+    _Adapter(
+        "selector-access",
+        resolve_selector_access_context,
+        format_selector_access_prompt,
+    ),
+    _Adapter(
+        "layerzero-delegate",
+        resolve_layerzero_delegate_context,
+        format_layerzero_delegate_prompt,
     ),
     _Adapter(
         "timelock-execution",

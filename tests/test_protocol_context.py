@@ -94,6 +94,8 @@ class TestResolveProtocolContext(unittest.TestCase):
                 "yearn-auction",
                 "control-transfer",
                 "permission-grant",
+                "selector-access",
+                "layerzero-delegate",
                 "timelock-execution",
             },
         )

@@ -74,6 +74,26 @@ class ScriptCall:
 
 
 @dataclass(frozen=True)
+class SelectorName:
+    """The function a ``bytes4`` argument names.
+
+    Selector-scoped access control (``grantAccess(bytes4 selector, address
+    contract, address account)``) identifies the permission only by selector.
+    ``contract`` is the address argument whose verified ABI defines it; empty
+    when the name came from the offline selector table instead.
+    """
+
+    selector: str  # 0x-prefixed lowercase
+    signature: str
+    contract: str = ""
+
+    @property
+    def source(self) -> str:
+        """Where the name came from, for the reader to weigh it."""
+        return "verified ABI" if self.contract else "selector database, not checked against a contract ABI"
+
+
+@dataclass(frozen=True)
 class DecodedCall:
     """Result of decoding a calldata hex string.
 
@@ -81,12 +101,31 @@ class DecodedCall:
     ``execute(bytes)`` script, in execution order; empty for every other call.
     The script is not ABI-encoded calldata, so the generic nested-``bytes``
     decoding can't see inside it.
+
+    ``selector_names`` names the functions behind the call's ``bytes4``
+    arguments (see :class:`SelectorName`); empty when there are none or the
+    call was decoded without a chain.
     """
 
     function_name: str
     signature: str
     params: list[tuple[str, Any]] = field(default_factory=list)
     script_calls: tuple[ScriptCall, ...] = ()
+    selector_names: tuple[SelectorName, ...] = ()
+
+    def selector_name(self, value: object) -> SelectorName | None:
+        """The resolved name for one ``bytes4`` argument value, if any."""
+        selector = _selector_hex(value)
+        return next((name for name in self.selector_names if name.selector == selector), None)
+
+
+def _selector_hex(value: object) -> str | None:
+    """A ``bytes4`` value as 0x-prefixed lowercase hex; None for anything else."""
+    if isinstance(value, bytes) and len(value) == 4:
+        return "0x" + value.hex()
+    if isinstance(value, str) and len(value) == 10 and value.startswith("0x"):
+        return value.lower()
+    return None
 
 
 def is_selector_resolvable_offline(selector_hex: str) -> bool:
@@ -328,7 +367,66 @@ def decode_calldata(data_hex: str, chain_id: int | None = None, target: str | No
                 logger.debug("Failed to decode params for %s with types %s", selector, param_types)
 
     script_calls = _decode_script_calls(signature, params, chain_id)
-    return DecodedCall(function_name=func_name, signature=signature, params=params, script_calls=script_calls)
+    selector_names = _resolve_selector_params(params, chain_id) if chain_id is not None else ()
+    return DecodedCall(
+        function_name=func_name,
+        signature=signature,
+        params=params,
+        script_calls=script_calls,
+        selector_names=selector_names,
+    )
+
+
+def _bytes4_values(params: list[tuple[str, Any]]) -> list[str]:
+    """Distinct ``bytes4`` / ``bytes4[]`` argument values, in argument order."""
+    found: list[str] = []
+    for type_str, value in params:
+        if type_str == "bytes4":
+            values: list[object] = [value]
+        elif type_str.startswith("bytes4[") and isinstance(value, (list, tuple)):
+            values = list(value)
+        else:
+            continue
+        for item in values:
+            selector = _selector_hex(item)
+            if selector and selector not in found:
+                found.append(selector)
+    return found
+
+
+def _resolve_selector_params(params: list[tuple[str, Any]], chain_id: int) -> tuple[SelectorName, ...]:
+    """Name each ``bytes4`` argument from the verified ABI of an address argument of the same call.
+
+    A selector-scoped permission (``grantAccess(0x184aa723, Delegation, account)``)
+    reached the model as bare hex, and reports listed "which method 0x184aa723
+    is" as unverified although Delegation's verified ABI defines it. The
+    address arguments are tried in order, so the contract that defines the
+    selector wins over an account that happens to be a contract too. A
+    selector none of them defines falls back to the offline selector table,
+    flagged as such, and only when the call names an address: a lone
+    ``bytes4`` is as likely an interface id as a selector.
+    """
+    selectors = _bytes4_values(params)
+    if not selectors:
+        return ()
+    addresses = [value for type_str, value in params if type_str == "address" and isinstance(value, str)]
+    if not addresses:
+        return ()
+    names: list[SelectorName] = []
+    for selector in selectors:
+        name = None
+        for address in addresses:
+            signature = _resolve_signature_via_abi(chain_id, address, selector)
+            if signature:
+                name = SelectorName(selector, signature, to_checksum_address(address))
+                break
+        if name is None and is_selector_resolvable_offline(selector):
+            signature = resolve_selector(selector)
+            if signature:
+                name = SelectorName(selector, signature)
+        if name is not None:
+            names.append(name)
+    return tuple(names)
 
 
 def _decode_script_calls(signature: str, params: list[tuple[str, Any]], chain_id: int | None) -> tuple[ScriptCall, ...]:
@@ -409,11 +507,27 @@ def try_decode_inner_calldata(value: object) -> DecodedCall | None:
         return None
 
 
-def format_call_lines(data_hex: str) -> list[str]:
+def _selector_suffix(call: DecodedCall, type_str: str, value: Any) -> str:
+    """`` \u2192 registerNetwork(address)`` after a ``bytes4`` / ``bytes4[]`` argument whose function is known."""
+    if type_str == "bytes4":
+        name = call.selector_name(value)
+        return f" \u2192 `{_no_backticks(name.signature)}`" if name else ""
+    if type_str.startswith("bytes4[") and isinstance(value, (list, tuple)):
+        named = [call.selector_name(item) for item in value]
+        if any(named):
+            return " \u2192 " + ", ".join(f"`{_no_backticks(n.signature)}`" if n else "`?`" for n in named)
+    return ""
+
+
+def format_call_lines(data_hex: str, chain_id: int | None = None, target: str | None = None) -> list[str]:
     """Decode calldata and return formatted lines for an alert message.
 
     Args:
         data_hex: Full calldata hex string including 0x prefix.
+        chain_id: Optional chain ID. With ``target``, the signature is resolved
+            from the target's verified ABI and ``bytes4`` arguments are named
+            from the ABI of the call's address arguments.
+        target: Optional target address (see ``chain_id``).
 
     Returns:
         List of formatted strings. Falls back to raw selector display on failure.
@@ -421,12 +535,12 @@ def format_call_lines(data_hex: str) -> list[str]:
     if not data_hex or len(data_hex) < 10:
         return []
 
-    result = decode_calldata(data_hex)
+    result = decode_calldata(data_hex, chain_id=chain_id, target=target)
     if not result:
         return [f"\U0001f4dd Function: `{data_hex[:10]}`"]
 
     lines = [f"\U0001f4dd Function: `{result.signature}`"]
     for type_str, value in result.params:
         formatted = _format_param_value(type_str, value)
-        lines.append(f"    \u251c {type_str}: `{formatted}`")
+        lines.append(f"    \u251c {type_str}: `{formatted}`{_selector_suffix(result, type_str, value)}")
     return lines

@@ -167,6 +167,9 @@ Critical rules for parameter interpretation:
   labels. Distinguish
   the accounting asset from non-accounting ERC20 targets configured in an escrow whitelist;
   whitelisting proves permission to interact, but not how a token is valued or used downstream.
+- A bytes4 argument annotated `[selector: 0x… = fn(...) on <contract> (verified ABI)]` IS
+  identified: name the function it permits and never list "which method the selector is" as
+  unverified. A `selector database` annotation is a likely match, not a verified one.
 - A bytes32 argument the Protocol Context or a Role Names section resolves to a keccak256
   pre-image IS identified. Name the parameter or role, reason about what it controls, and
   never call it unknown or unnamed. A bytes32 neither section resolves stays unidentified —
@@ -192,6 +195,24 @@ Critical rules for parameter interpretation:
   does not execute — what a voted-on proposal would do, how a recipient later uses funds —
   goes under `### Not verified` and does not raise the tag. This does not soften the rules
   for unverified targets or undecoded payloads, which do execute here.
+- An open question is not a finding. When the verified facts settle the verdict, list what
+  remains unknown under `### Not verified` and keep the tag the facts support; do not move
+  a change to MEDIUM because of something you could not check.
+- Weigh which way control moves. When the Protocol Context shows a capability (a role, a
+  function permission, ownership, an endpoint delegate) moving from a holder to a
+  TimelockController whose proposer is that same holder, the same signers keep it but every
+  use now waits out the delay in a public queue: that adds a safeguard. Say so and rate the
+  migration LOW unless the capability itself is critical (minting, upgrades, moving funds)
+  or the batch does something else. The reverse — a capability leaving a timelock for a
+  holder that acts at once, or a lower signing threshold — removes a safeguard: rate it at
+  least MEDIUM. A permission left with NO holder disables that function: say what stops
+  working and rate it at least MEDIUM.
+- A revocation is not a disruption when the Protocol Context shows another holder keeps the
+  permission: say who still holds it.
+- An Execution Context may list other operations scheduled in the same transaction. They
+  are separate operations with their own alerts: describe and rate only this alert's calls,
+  but use the siblings to recognise a coordinated change (one operation grants what another
+  revokes) and mention it in one sentence.
 - A call that only records a governance vote (any implementation) is LOW, even when the
   proposal contents are unknown. Exceptions: the vote itself executes the proposal (e.g. an
   Aragon-style `_executesIfDecided` flag set to true, or auto-execution on quorum) — judge
@@ -1414,9 +1435,28 @@ def _format_decoded_calls(
                 else:
                     lines.append(f"{_indent}  {label}: {_render_prompt_value(value)}")
             else:
-                lines.append(f"{_indent}  {label}: {_render_prompt_value(value)}")
+                rendered = f"{_indent}  {label}: {_render_prompt_value(value)}"
+                lines.append(rendered + _prompt_selector_note(call, type_str, value, labels))
         parts.append("\n".join(lines))
     return "\n\n".join(parts)
+
+
+def _prompt_selector_note(call: DecodedCall, type_str: str, value: object, labels: dict[str, str]) -> str:
+    """Name the function behind a ``bytes4`` argument, citing the contract whose ABI defines it."""
+    if type_str == "bytes4":
+        items: list[object] = [value]
+    elif type_str.startswith("bytes4[") and isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        return ""
+    notes: list[str] = []
+    for item in items:
+        name = call.selector_name(item)
+        if name is None:
+            continue
+        where = f" on {_annotate_address(name.contract, labels)}" if name.contract else ""
+        notes.append(f"{name.selector} = {name.signature}{where} ({name.source})")
+    return f"  [selector: {'; '.join(notes)}]" if notes else ""
 
 
 def _format_script_calls(call: DecodedCall, label: str, labels: dict[str, str], depth: int, indent: str) -> str:

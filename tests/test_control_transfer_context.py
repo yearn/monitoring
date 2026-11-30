@@ -7,12 +7,18 @@ from unittest.mock import MagicMock, patch
 from eth_abi import encode as abi_encode
 from eth_utils import function_signature_to_4byte_selector
 
+from tests.cap_access_fixtures import CODE as CAP_CODE
+from tests.cap_access_fixtures import MULTISIG as CAP_MULTISIG
+from tests.cap_access_fixtures import PROPOSER_ROLE, calldata, mock_chain, safe, sel
+from tests.cap_access_fixtures import TIMELOCK as CAP_TIMELOCK
 from utils.calldata.decoder import DecodedCall
 from utils.llm import control_transfer_context
 from utils.llm.control_transfer_context import (
     ControllerInfo,
     ControlTransferContext,
+    describe_controller,
     format_control_transfer_prompt,
+    format_duration,
     resolve_control_transfer_context,
 )
 
@@ -273,6 +279,39 @@ class TestRendering(unittest.TestCase):
     def test_labels_and_addresses_include_the_hop(self) -> None:
         self.assertEqual(self.CONTEXT.labels, {YCHAD: "Safe 6-of-9", EXEC_SAFE: "Safe 2-of-4"})
         self.assertEqual(self.CONTEXT.addresses, [TARGET, YCHAD, EXECUTOR, EXEC_SAFE])
+
+
+@patch.object(control_transfer_context, "get_contract_label", return_value="")
+class TestTimelockController(unittest.TestCase):
+    def test_enumerable_single_proposer_is_followed(self, _label: MagicMock) -> None:
+        count = calldata("getRoleMemberCount(bytes32)", ["bytes32"], [PROPOSER_ROLE])
+        member = calldata("getRoleMember(bytes32,uint256)", ["bytes32", "uint256"], [PROPOSER_ROLE, 0])
+        responses = {
+            (CAP_TIMELOCK, sel("getMinDelay()")): abi_encode(["uint256"], [172800]),
+            (CAP_TIMELOCK, sel("PROPOSER_ROLE()")): PROPOSER_ROLE,
+            (CAP_TIMELOCK, count): abi_encode(["uint256"], [1]),
+            (CAP_TIMELOCK, member): abi_encode(["address"], [CAP_MULTISIG]),
+            **safe(CAP_MULTISIG, 3, 5),
+        }
+        info = describe_controller(1, mock_chain(responses, CAP_CODE), CAP_TIMELOCK)
+
+        self.assertEqual((info.kind, info.min_delay, info.proposers_complete), ("timelock", 172800, True))
+        self.assertEqual(info.safe_threshold, (3, 5))
+        self.assertIn("its only proposer is", info.describe())
+
+    def test_unknown_proposers_are_said_so(self, _label: MagicMock) -> None:
+        responses = {
+            (CAP_TIMELOCK, sel("getMinDelay()")): abi_encode(["uint256"], [3600]),
+            (CAP_TIMELOCK, sel("PROPOSER_ROLE()")): PROPOSER_ROLE,
+        }
+        info = describe_controller(1, mock_chain(responses, CAP_CODE), CAP_TIMELOCK, proposer_candidates=[CAP_MULTISIG])
+        self.assertIsNone(info.controlled_by)
+        self.assertIn("none of the addresses checked is one", info.describe())
+
+    def test_format_duration(self, _label: MagicMock) -> None:
+        self.assertEqual(format_duration(86400), "1d")
+        self.assertEqual(format_duration(2 * 86400 + 4 * 3600 + 5), "2d 4h")
+        self.assertEqual(format_duration(2700), "45m")
 
 
 if __name__ == "__main__":
