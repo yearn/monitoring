@@ -306,7 +306,39 @@ class TestTimelockController(unittest.TestCase):
         }
         info = describe_controller(1, mock_chain(responses, CAP_CODE), CAP_TIMELOCK, proposer_candidates=[CAP_MULTISIG])
         self.assertIsNone(info.controlled_by)
-        self.assertIn("none of the addresses checked is one", info.describe())
+        self.assertIn("none of the addresses checked is a proposer", info.describe())
+        self.assertIn("OTHER PROPOSERS MAY EXIST", info.describe())
+
+    def test_stock_timelock_proposers_from_grant_history(self, _label: MagicMock) -> None:
+        other = "0x00000000000000000000000000000000000000aa"
+        has_role = {
+            (CAP_TIMELOCK, calldata("hasRole(bytes32,address)", ["bytes32", "address"], [PROPOSER_ROLE, a])): (
+                abi_encode(["bool"], [held])
+            )
+            for a, held in ((CAP_MULTISIG, True), (other, False))
+        }
+        responses = {
+            (CAP_TIMELOCK, sel("getMinDelay()")): abi_encode(["uint256"], [86400]),
+            (CAP_TIMELOCK, sel("PROPOSER_ROLE()")): PROPOSER_ROLE,
+            **has_role,
+            **safe(CAP_MULTISIG, 3, 5),
+        }
+        # ``other`` was granted once and later revoked: the history names it, hasRole drops it.
+        client = mock_chain(responses, CAP_CODE, proposer_grants={CAP_TIMELOCK: [CAP_MULTISIG, other]})
+
+        info = describe_controller(1, client, CAP_TIMELOCK)
+
+        self.assertTrue(info.proposers_complete)
+        self.assertEqual(info.proposers, (CAP_MULTISIG,))
+        self.assertIn("its only proposer is", info.describe())
+
+    def test_zero_delay_is_flagged(self, _label: MagicMock) -> None:
+        responses = {
+            (CAP_TIMELOCK, sel("getMinDelay()")): abi_encode(["uint256"], [0]),
+            (CAP_TIMELOCK, sel("PROPOSER_ROLE()")): PROPOSER_ROLE,
+        }
+        info = describe_controller(1, mock_chain(responses, CAP_CODE, proposer_grants={}), CAP_TIMELOCK)
+        self.assertIn("ZERO minimum delay", info.describe())
 
     def test_format_duration(self, _label: MagicMock) -> None:
         self.assertEqual(format_duration(86400), "1d")

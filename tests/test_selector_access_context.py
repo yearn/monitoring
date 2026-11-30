@@ -24,7 +24,7 @@ from tests.cap_access_fixtures import (
     safe,
     timelock,
 )
-from utils.calldata.decoder import DecodedCall
+from utils.calldata.decoder import DecodedCall, SelectorName
 from utils.llm import control_transfer_context, selector_access_context
 from utils.llm.selector_access_context import format_selector_access_prompt, resolve_selector_access_context
 
@@ -105,6 +105,62 @@ class TestSelectorAccess(unittest.TestCase):
         cm.get_client.return_value = self._client({})
         call = access_call("grantAccess", SET_STALENESS, ORACLE, TIMELOCK, "setStaleness(address,uint256)")
         self.assertEqual(resolve_selector_access_context("cap", 1, [(ACCESS, call)]), [])
+
+    def test_direct_revoke_role_counts(self, cm: MagicMock, *_: MagicMock) -> None:
+        role = role_id(SET_STALENESS, ORACLE)
+        cm.get_client.return_value = self._client(
+            {**role_getter(SET_STALENESS, ORACLE), **role_members(role, [MULTISIG, TIMELOCK])}
+        )
+        revoke_role = DecodedCall(
+            "revokeRole", "revokeRole(bytes32,address)", [("bytes32", role), ("address", TIMELOCK)]
+        )
+        calls = [
+            (ACCESS, access_call("revokeAccess", SET_STALENESS, ORACLE, MULTISIG, "setStaleness(address,uint256)")),
+            (ACCESS, revoke_role),
+        ]
+
+        (context,) = resolve_selector_access_context("cap", 1, calls)
+
+        self.assertEqual(context.holders_after(), ())
+        prompt = format_selector_access_prompt([context])
+        self.assertIn("NO HOLDER REMAINS", prompt)
+        self.assertIn("(revokeRole)", prompt)
+        self.assertNotIn("stays callable", prompt)
+
+    def test_roles_come_from_positions_not_abi_match(self, cm: MagicMock, *_: MagicMock) -> None:
+        # The selector was named from the grantee's ABI (the target's lookup missed).
+        role = role_id(REGISTER_NETWORK, DELEGATION)
+        cm.get_client.return_value = self._client(
+            {**role_getter(REGISTER_NETWORK, DELEGATION), **role_members(role, [MULTISIG])}
+        )
+        call = DecodedCall(
+            "grantAccess",
+            "grantAccess(bytes4,address,address)",
+            [("bytes4", REGISTER_NETWORK), ("address", DELEGATION), ("address", TIMELOCK)],
+            selector_names=(SelectorName("0x184aa723", "registerNetwork(address)", TIMELOCK),),
+        )
+
+        (context,) = resolve_selector_access_context("cap", 1, [(ACCESS, call)])
+
+        self.assertEqual(context.contract, DELEGATION)
+        self.assertEqual(context.changes[0].account, TIMELOCK)
+        self.assertEqual(context.signature, "")
+
+    def test_selector_table_name_is_marked(self, cm: MagicMock, *_: MagicMock) -> None:
+        role = role_id(REGISTER_NETWORK, DELEGATION)
+        cm.get_client.return_value = self._client(
+            {**role_getter(REGISTER_NETWORK, DELEGATION), **role_members(role, [MULTISIG])}
+        )
+        call = DecodedCall(
+            "grantAccess",
+            "grantAccess(bytes4,address,address)",
+            [("bytes4", REGISTER_NETWORK), ("address", DELEGATION), ("address", TIMELOCK)],
+            selector_names=(SelectorName("0x184aa723", "registerNetwork(address)"),),
+        )
+
+        (context,) = resolve_selector_access_context("cap", 1, [(ACCESS, call)])
+
+        self.assertIn("not the contract's ABI", context.function_text)
 
     def test_unrelated_calls_skip_rpc(self, cm: MagicMock, *_: MagicMock) -> None:
         call = DecodedCall(

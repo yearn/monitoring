@@ -19,6 +19,7 @@ from tests.cap_access_fixtures import (
 )
 from utils.calldata.decoder import DecodedCall
 from utils.llm import control_transfer_context, layerzero_delegate_context
+from utils.llm.control_transfer_context import ZERO_ADDRESS
 from utils.llm.layerzero_delegate_context import resolve_layerzero_delegate_context
 
 
@@ -58,6 +59,38 @@ class TestLayerZeroDelegate(unittest.TestCase):
         (context,) = resolve_layerzero_delegate_context("cap", 1, [(LOCKBOX, self.CALL)])
 
         self.assertIn("differs from the owner", "\n".join(context.lines()))
+
+    def test_batch_is_modelled_in_order(self, cm: MagicMock, *_: MagicMock) -> None:
+        cm.get_client.return_value = self._client(current=MULTISIG, owner=TIMELOCK)
+        to_multisig = DecodedCall("setDelegate", "setDelegate(address)", [("address", MULTISIG)])
+        calls = [(LOCKBOX, self.CALL), (LOCKBOX, to_multisig), (LOCKBOX, self.CALL)]
+
+        contexts = resolve_layerzero_delegate_context("cap", 1, calls)
+
+        self.assertEqual([c.new.address for c in contexts], [TIMELOCK, MULTISIG, TIMELOCK])
+        self.assertEqual([c.current.address for c in contexts if c.current], [MULTISIG, TIMELOCK, MULTISIG])
+        self.assertNotIn("no change", "\n".join(contexts[1].lines()))
+        self.assertIn("setDelegate call 3 of 3", "\n".join(contexts[2].lines()))
+
+    def test_zero_delegate_is_cleared(self, cm: MagicMock, *_: MagicMock) -> None:
+        cm.get_client.return_value = self._client(current=MULTISIG, owner=TIMELOCK)
+        clear = DecodedCall("setDelegate", "setDelegate(address)", [("address", ZERO_ADDRESS)])
+
+        (context,) = resolve_layerzero_delegate_context("cap", 1, [(LOCKBOX, clear)])
+
+        prompt = "\n".join(context.lines())
+        self.assertIn("This CLEARS the delegate", prompt)
+        self.assertIn(f"{MULTISIG} loses direct access", prompt)
+        self.assertNotIn("acts outside its control", prompt)
+        self.assertNotIn(ZERO_ADDRESS, context.addresses)
+
+    def test_zero_to_zero_is_no_change(self, cm: MagicMock, *_: MagicMock) -> None:
+        cm.get_client.return_value = self._client(current=ZERO_ADDRESS, owner=TIMELOCK)
+        clear = DecodedCall("setDelegate", "setDelegate(address)", [("address", ZERO_ADDRESS)])
+
+        (context,) = resolve_layerzero_delegate_context("cap", 1, [(LOCKBOX, clear)])
+
+        self.assertIn("already has no delegate", "\n".join(context.lines()))
 
     def test_non_oapp_is_skipped(self, cm: MagicMock, *_: MagicMock) -> None:
         cm.get_client.return_value = mock_chain({}, CODE)

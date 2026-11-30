@@ -14,7 +14,10 @@ the OApp's own ``endpoint()``, the current delegate and the OApp's owner, and
 states the before → after with what each holder is.
 
 It keys on call shape (``setDelegate(address)`` on a contract with an
-``endpoint()`` that answers ``delegates(address)``), not protocol.
+``endpoint()`` that answers ``delegates(address)``), not protocol. Several
+setters on one OApp are modelled in batch order: the endpoint is read once and
+each call's "current" delegate is what the previous call left. Setting the zero
+address clears the delegate.
 """
 
 from dataclasses import dataclass
@@ -24,7 +27,7 @@ from eth_utils import to_checksum_address
 from utils.calldata.decoder import DecodedCall
 from utils.chains import Chain
 from utils.eth_view import call_view
-from utils.llm.control_transfer_context import ControllerInfo, describe_controller
+from utils.llm.control_transfer_context import ZERO_ADDRESS, ControllerInfo, describe_controller
 from utils.logger import get_logger
 from utils.source_context import get_contract_label
 from utils.web3_wrapper import ChainManager, Web3Client
@@ -39,6 +42,10 @@ _DELEGATE_POWERS = (
     "(setSendLibrary, setReceiveLibrary, setConfig) and to skip, clear, nilify or burn inbound messages — "
     "without going through the OApp's owner. setDelegate itself changes no library or config."
 )
+_CLEARED = (
+    "With no delegate, the endpoint accepts config changes for this OApp only from the OApp itself, so only what "
+    "the OApp's own code exposes (usually to its owner) can change them."
+)
 
 
 @dataclass(frozen=True)
@@ -51,6 +58,9 @@ class LayerZeroDelegateContext:
     new: ControllerInfo
     current: ControllerInfo | None
     owner: ControllerInfo | None
+    # 1-based position among this alert's setDelegate calls on the same OApp, and their count.
+    step: int = 1
+    steps: int = 1
 
     @property
     def addresses(self) -> list[str]:
@@ -58,7 +68,8 @@ class LayerZeroDelegateContext:
         found = [self.oapp, self.endpoint]
         for info in (self.current, self.new, self.owner):
             while info is not None:
-                found.append(info.address)
+                if info.kind != "none":
+                    found.append(info.address)
                 info = info.controlled_by
         return list(dict.fromkeys(found))
 
@@ -77,8 +88,13 @@ class LayerZeroDelegateContext:
         """Plain-text facts for the prompt."""
         oapp = f"{self.oapp} ({self.oapp_label})" if self.oapp_label else self.oapp
         lines = [f"{_SET_DELEGATE} on {oapp} sets its LayerZero delegate on endpoint {self.endpoint}."]
-        lines.append(f"Current delegate (endpoint.delegates): {self.current.describe() if self.current else 'unread'}.")
-        lines.append(f"New delegate: {self.new.describe()}.")
+        if self.steps > 1:
+            lines.append(
+                f"This is setDelegate call {self.step} of {self.steps} on this OApp in this alert; its current "
+                "delegate is the one the earlier calls leave (read on-chain before the first)."
+            )
+        lines.append(f"Current delegate: {_delegate_text(self.current)}.")
+        lines.append(f"New delegate: {_delegate_text(self.new)}.")
         if self.owner is not None:
             lines.append(f"OApp owner: {self.owner.describe()}.")
         lines.append(_DELEGATE_POWERS)
@@ -87,9 +103,15 @@ class LayerZeroDelegateContext:
 
     def _verdict(self) -> list[str]:
         """How the change relates the delegate to the owner."""
-        new, current, owner = self.new.address.lower(), self.current, self.owner
-        if current is not None and current.address.lower() == new:
+        new, owner = self.new.address.lower(), self.owner
+        current = self.current if self.current is not None and self.current.kind != "none" else None
+        if self.current is not None and self.current.address.lower() == new:
+            if self.new.kind == "none":
+                return ["The OApp already has no delegate: no change."]
             return ["The new delegate is already the delegate: no change."]
+        if self.new.kind == "none":
+            lost = f"{current.address} loses direct access to the endpoint config. " if current is not None else ""
+            return [f"This CLEARS the delegate. {lost}{_CLEARED}"]
         if owner is None:
             return []
         if new == owner.address.lower():
@@ -102,32 +124,59 @@ class LayerZeroDelegateContext:
         return [f"After this the delegate ({self.new.address}) differs from the owner and acts outside its control."]
 
 
-def _resolve_one(chain_id: int, client: Web3Client, target: str, new_delegate: str) -> LayerZeroDelegateContext | None:
-    """Build the context for one ``setDelegate``; None when the target is not an OApp."""
+def _delegate_text(info: ControllerInfo | None) -> str:
+    """A delegate for the prompt; the zero address reads as no delegate."""
+    if info is None:
+        return "unread"
+    if info.kind == "none":
+        return f"none ({ZERO_ADDRESS}, no delegate set)"
+    return info.describe()
+
+
+def _resolve_oapp(
+    chain_id: int, client: Web3Client, target: str, new_delegates: list[str]
+) -> list[LayerZeroDelegateContext]:
+    """One context per ``setDelegate`` on one OApp, in batch order; [] when the target is not an OApp."""
     oapp = to_checksum_address(target)
     endpoint = call_view(client, oapp, "endpoint()", "address")
     if not isinstance(endpoint, str) or int(endpoint, 16) == 0:
-        return None
+        return []
     endpoint = to_checksum_address(endpoint)
     current = call_view(client, endpoint, "delegates(address)", "address", (oapp,))
     if not isinstance(current, str):
-        return None  # not an EndpointV2
+        return []  # not an EndpointV2
     owner = call_view(client, oapp, "owner()", "address")
-    involved = [a for a in (current, owner, new_delegate) if isinstance(a, str) and int(a, 16) != 0]
+    involved = [a for a in (current, owner, *new_delegates) if isinstance(a, str) and int(a, 16) != 0]
+    described: dict[str, ControllerInfo] = {}
 
     def describe(address: str) -> ControllerInfo:
-        return describe_controller(
-            chain_id, client, address, proposer_candidates=[a for a in involved if a.lower() != address.lower()]
-        )
+        key = address.lower()
+        if key not in described:
+            described[key] = describe_controller(
+                chain_id, client, address, proposer_candidates=[a for a in involved if a.lower() != key]
+            )
+        return described[key]
 
-    return LayerZeroDelegateContext(
-        oapp=oapp,
-        oapp_label=get_contract_label(chain_id, oapp),
-        endpoint=endpoint,
-        new=describe(new_delegate),
-        current=describe(current),
-        owner=describe(owner) if isinstance(owner, str) else None,
-    )
+    oapp_label = get_contract_label(chain_id, oapp)
+    owner_info = describe(owner) if isinstance(owner, str) else None
+    contexts: list[LayerZeroDelegateContext] = []
+    modelled = describe(current)
+    for step, new_delegate in enumerate(new_delegates, start=1):
+        new_info = describe(new_delegate)
+        contexts.append(
+            LayerZeroDelegateContext(
+                oapp=oapp,
+                oapp_label=oapp_label,
+                endpoint=endpoint,
+                new=new_info,
+                current=modelled,
+                owner=owner_info,
+                step=step,
+                steps=len(new_delegates),
+            )
+        )
+        modelled = new_info
+    return contexts
 
 
 def resolve_layerzero_delegate_context(
@@ -148,21 +197,16 @@ def resolve_layerzero_delegate_context(
     if not candidates:
         return []
     client = ChainManager.get_client(Chain.from_chain_id(chain_id))
-    contexts: list[LayerZeroDelegateContext] = []
-    seen: set[tuple[str, str]] = set()
+    # Every setter on one OApp, in batch order: each one's "current" is what the previous left.
+    by_oapp: dict[str, list[str]] = {}
     for target, call in candidates:
-        new_delegate = to_checksum_address(call.params[0][1])
-        key = (target.lower(), new_delegate.lower())
-        if key in seen:
-            continue
-        seen.add(key)
+        by_oapp.setdefault(to_checksum_address(target), []).append(to_checksum_address(call.params[0][1]))
+    contexts: list[LayerZeroDelegateContext] = []
+    for oapp, new_delegates in by_oapp.items():
         try:
-            context = _resolve_one(chain_id, client, target, new_delegate)
+            contexts.extend(_resolve_oapp(chain_id, client, oapp, new_delegates))
         except Exception as error:  # noqa: BLE001 - enrichment must never block an alert
-            logger.info("LayerZero delegate context failed for %s: %s", target, error)
-            continue
-        if context is not None:
-            contexts.append(context)
+            logger.info("LayerZero delegate context failed for %s: %s", oapp, error)
     return contexts
 
 

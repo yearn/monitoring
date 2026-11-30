@@ -90,6 +90,11 @@ _CONTROLLER_GETTERS = ("management", "owner", "governance", "admin")
 PROPOSER_ROLE = keccak(text="PROPOSER_ROLE")
 # Bound on enumerating proposers through AccessControlEnumerable.
 _MAX_PROPOSERS = 10
+# OpenZeppelin AccessControl RoleGranted(role, account, sender): the constructor emits it for
+# every initial proposer too, so the grant history names every account that ever held the role.
+_ROLE_GRANTED_TOPIC = "0x" + keccak(text="RoleGranted(bytes32,address,address)").hex()
+# Bound on distinct accounts the grant history may name before it is not worth confirming.
+_MAX_GRANT_HISTORY = 50
 
 
 def format_duration(seconds: int) -> str:
@@ -163,20 +168,30 @@ class ControllerInfo:
 
     def _describe_timelock(self, name: str) -> str:
         """A TimelockController: every action it takes waits ``min_delay`` in a public queue first."""
-        delay = format_duration(self.min_delay or 0)
-        head = (
-            f"{self.address}{name} — TimelockController with a {delay} minimum delay "
-            "(every call it makes is queued publicly and waits at least that long)"
+        if self.min_delay:
+            head = (
+                f"{self.address}{name} — TimelockController with a {format_duration(self.min_delay)} minimum delay "
+                "(every call it makes is queued publicly and waits at least that long)"
+            )
+        else:
+            head = (
+                f"{self.address}{name} — TimelockController with a ZERO minimum delay "
+                "(a queued call can execute at once, so it adds no waiting period)"
+            )
+        unknown = (
+            "; its proposer list could not be read in full, so OTHER PROPOSERS MAY EXIST and could queue calls alone"
         )
         if self.controlled_by is not None:
-            scope = "its only proposer" if self.proposers_complete else "a proposer"
-            return f"{head}; {scope} is {self.controlled_by.describe()}"
+            if self.proposers_complete:
+                return f"{head}; its only proposer is {self.controlled_by.describe()}"
+            return f"{head}; a proposer is {self.controlled_by.describe()}{unknown}"
         if self.proposers:
-            scope = "proposers" if self.proposers_complete else "proposers among the addresses checked"
-            return f"{head}; {scope}: {', '.join(self.proposers)}"
+            if self.proposers_complete:
+                return f"{head}; its proposers (complete list): {', '.join(self.proposers)}"
+            return f"{head}; proposers among the addresses checked: {', '.join(self.proposers)}{unknown}"
         if self.proposers_complete:
             return f"{head}; it has no proposer, so nothing can be queued"
-        return f"{head}; its proposers are not enumerable and none of the addresses checked is one"
+        return f"{head}; none of the addresses checked is a proposer{unknown}"
 
 
 @dataclass(frozen=True)
@@ -274,11 +289,33 @@ def _code_hex(client: Web3Client, address: str) -> str:
     return bytes(code).hex().lower()
 
 
+def _proposer_grant_history(client: Web3Client, timelock: str) -> list[str] | None:
+    """Every account a ``RoleGranted(PROPOSER_ROLE, …)`` log names; None when the logs can't be read."""
+    try:
+        logs = client.eth.get_logs(
+            {
+                "address": to_checksum_address(timelock),
+                "topics": [_ROLE_GRANTED_TOPIC, "0x" + PROPOSER_ROLE.hex()],
+                "fromBlock": 0,
+                "toBlock": "latest",
+            }
+        )
+    except Exception as error:  # noqa: BLE001 - enrichment only; fall back to candidates
+        logger.info("Proposer grant history unavailable for %s: %s", timelock, error)
+        return None
+    accounts: list[str] = list(dict.fromkeys(to_checksum_address(bytes(log["topics"][2])[-20:]) for log in logs))
+    return accounts if len(accounts) <= _MAX_GRANT_HISTORY else None
+
+
 def _timelock_proposers(client: Web3Client, timelock: str, candidates: Sequence[str]) -> tuple[list[str], bool]:
     """Proposers of an OpenZeppelin TimelockController, and whether the list is complete.
 
-    AccessControlEnumerable timelocks list them; the stock contract does not, so
-    then only ``candidates`` (addresses the alert names) are checked with ``hasRole``.
+    AccessControlEnumerable timelocks list them. The stock contract does not, so
+    every account its ``RoleGranted`` history names for ``PROPOSER_ROLE`` is
+    re-checked with ``hasRole``; that list is complete because every grant,
+    the constructor's included, emits the event. Only when the history can't be
+    read are just ``candidates`` (addresses the alert names) checked, and the
+    list is then marked incomplete: an unseen proposer could queue calls alone.
     """
     count = call_view(client, timelock, "getRoleMemberCount(bytes32)", "uint256", (PROPOSER_ROLE,))
     if isinstance(count, int) and count <= _MAX_PROPOSERS:
@@ -288,6 +325,14 @@ def _timelock_proposers(client: Web3Client, timelock: str, candidates: Sequence[
         ]
         if all(isinstance(member, str) for member in members):
             return [to_checksum_address(str(member)) for member in members], True
+    granted = _proposer_grant_history(client, timelock)
+    if granted is not None:
+        held = {
+            account: call_view(client, timelock, "hasRole(bytes32,address)", "bool", (PROPOSER_ROLE, account))
+            for account in granted
+        }
+        if all(isinstance(result, bool) for result in held.values()):
+            return [account for account, result in held.items() if result], True
     found: list[str] = []
     for candidate in dict.fromkeys(to_checksum_address(c) for c in candidates):
         if candidate.lower() == timelock.lower():
