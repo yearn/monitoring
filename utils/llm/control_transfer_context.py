@@ -125,8 +125,8 @@ class ControllerInfo:
     controlled_by: "ControllerInfo | None" = None
     # The contract lets an operator whitelist act through it.
     has_operators: bool = False
-    # For a TimelockController: its minimum delay, the proposers found, and whether
-    # that list is complete (enumerated) or only the candidates that were checked.
+    # For a TimelockController: its minimum delay at the block its roles were read at (None
+    # when that read failed), the proposers found, and whether that list is complete.
     min_delay: int | None = None
     proposers: tuple[str, ...] = ()
     proposers_complete: bool = False
@@ -197,7 +197,12 @@ class ControllerInfo:
 
     def _describe_timelock_proposers(self, name: str) -> str:
         """A TimelockController: every action it takes waits ``min_delay`` in a public queue first."""
-        if self.min_delay:
+        if self.min_delay is None:
+            head = (
+                f"{self.address}{name} — TimelockController whose minimum delay could not be read at the block its "
+                "roles were read at, so the waiting period is UNKNOWN"
+            )
+        elif self.min_delay:
             head = (
                 f"{self.address}{name} — TimelockController with a {format_duration(self.min_delay)} minimum delay "
                 "(every call it makes is queued publicly and waits at least that long)"
@@ -396,7 +401,8 @@ def _proposer_admins(
     stock timelock's ``DEFAULT_ADMIN_ROLE`` administers itself), and every
     holder of every role on it is listed. A timelock that is the only such
     holder makes proposer changes wait out its own delay; anyone else can
-    bypass it. A link that can't be read leaves the list incomplete.
+    bypass it. A link that can't be read leaves the list incomplete. When the
+    chain loops back to ``PROPOSER_ROLE``, its holders count as well.
     """
     chain: list[bytes] = []
     role = PROPOSER_ROLE
@@ -405,7 +411,12 @@ def _proposer_admins(
         admin = call_view(client, timelock, "getRoleAdmin(bytes32)", "bytes32", (role,), block=block)
         if not isinstance(admin, bytes):
             break
-        if admin in chain or admin == PROPOSER_ROLE:
+        if admin == PROPOSER_ROLE:
+            # The chain loops back: proposers can grant themselves every role above, so they count too.
+            chain.append(PROPOSER_ROLE)
+            chain_complete = True
+            break
+        if admin in chain:
             chain_complete = True
             break
         chain.append(admin)
@@ -465,6 +476,10 @@ def describe_controller(
     min_delay = call_view(client, address, "getMinDelay()", "uint256")
     if isinstance(min_delay, int) and call_view(client, address, "PROPOSER_ROLE()", "bytes32") is not None:
         block = _pinned_block(client)
+        if block is not None:
+            # Re-read the delay at the block the roles are read at; a failed read leaves it unknown.
+            pinned_delay = call_view(client, address, "getMinDelay()", "uint256", block=block)
+            min_delay = pinned_delay if isinstance(pinned_delay, int) else None
         proposers, complete = _role_holders(client, address, PROPOSER_ROLE, proposer_candidates, block)
         admins, admins_complete = _proposer_admins(client, address, proposer_candidates, block)
         proposer = (
@@ -476,7 +491,7 @@ def describe_controller(
             label=label,
             controller_getter="PROPOSER_ROLE" if proposer else "",
             controlled_by=proposer,
-            min_delay=int(min_delay),
+            min_delay=int(min_delay) if min_delay is not None else None,
             proposers=tuple(proposers),
             proposers_complete=complete,
             proposer_admins=admins,

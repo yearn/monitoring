@@ -345,7 +345,10 @@ class TestTimelockController(unittest.TestCase):
     OUTSIDER = "0x00000000000000000000000000000000000000bb"
 
     def _admin_client(
-        self, admin_chain: Sequence[tuple[bytes, bytes | None]], holders: dict[bytes, list[str]]
+        self,
+        admin_chain: Sequence[tuple[bytes, bytes | None]],
+        holders: dict[bytes, list[str]],
+        at_pinned_block: Mapping[tuple[str, str], bytes | None] | None = None,
     ) -> MagicMock:
         """A stock timelock: ``admin_chain`` maps a role to its admin (None: getRoleAdmin reverts)."""
         has_role = {
@@ -370,12 +373,14 @@ class TestTimelockController(unittest.TestCase):
         grants = {
             (CAP_TIMELOCK, role): accounts for role, accounts in {PROPOSER_ROLE: [CAP_MULTISIG], **holders}.items()
         }
-        return mock_chain(responses, CAP_CODE, role_grants=grants)
+        return mock_chain(responses, CAP_CODE, role_grants=grants, at_pinned_block=at_pinned_block)
 
-    def _stock(self, admins: list[str]) -> MagicMock:
+    def _stock(
+        self, admins: list[str], at_pinned_block: Mapping[tuple[str, str], bytes | None] | None = None
+    ) -> MagicMock:
         """The stock layout: DEFAULT_ADMIN_ROLE administers PROPOSER_ROLE and itself."""
         chain = [(PROPOSER_ROLE, self.ADMIN_ROLE), (self.ADMIN_ROLE, self.ADMIN_ROLE)]
-        return self._admin_client(chain, {self.ADMIN_ROLE: admins})
+        return self._admin_client(chain, {self.ADMIN_ROLE: admins}, at_pinned_block)
 
     def test_self_administered_timelock(self, _label: MagicMock) -> None:
         info = describe_controller(1, self._stock([CAP_TIMELOCK]), CAP_TIMELOCK)
@@ -406,6 +411,34 @@ class TestTimelockController(unittest.TestCase):
         info = describe_controller(1, self._admin_client(chain, {self.ADMIN_ROLE: [CAP_TIMELOCK]}), CAP_TIMELOCK)
         self.assertFalse(info.proposer_admins_complete)
         self.assertIn("could not be read in full", info.describe())
+
+    def test_cycle_back_to_proposer_role_counts_proposers(self, _label: MagicMock) -> None:
+        """PROPOSER_ROLE <- ADMIN_ROLE <- PROPOSER_ROLE: proposers can grant themselves the admin role."""
+        chain = [(PROPOSER_ROLE, self.ADMIN_ROLE), (self.ADMIN_ROLE, PROPOSER_ROLE)]
+        info = describe_controller(1, self._admin_client(chain, {self.ADMIN_ROLE: []}), CAP_TIMELOCK)
+
+        self.assertTrue(info.proposer_admins_complete)
+        self.assertEqual(info.proposer_admins, (CAP_MULTISIG,))
+        self.assertNotIn("proposer list is fixed", info.describe())
+
+    def test_delay_is_read_at_the_pinned_block(self, _label: MagicMock) -> None:
+        """The delay was 1d at ``latest`` but is 0 at the block the roles are read at."""
+        zero = abi_encode(["uint256"], [0])
+        client = self._stock([CAP_TIMELOCK], at_pinned_block={(CAP_TIMELOCK, sel("getMinDelay()")): zero})
+
+        info = describe_controller(1, client, CAP_TIMELOCK)
+
+        self.assertEqual(info.min_delay, 0)
+        self.assertIn("ZERO minimum delay", info.describe())
+
+    def test_unreadable_pinned_delay_is_unknown(self, _label: MagicMock) -> None:
+        client = self._stock([CAP_TIMELOCK], at_pinned_block={(CAP_TIMELOCK, sel("getMinDelay()")): None})
+
+        info = describe_controller(1, client, CAP_TIMELOCK)
+
+        self.assertIsNone(info.min_delay)
+        self.assertIn("waiting period is UNKNOWN", info.describe())
+        self.assertEqual(info.short_label(), "")
 
     def test_role_reads_use_one_block(self, _label: MagicMock) -> None:
         client = self._stock([CAP_TIMELOCK])

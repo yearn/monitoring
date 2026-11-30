@@ -40,18 +40,27 @@ def mock_chain(
     responses: Mapping[tuple[str, str], bytes],
     code: Mapping[str, bytes],
     role_grants: Mapping[tuple[str, bytes], list[str]] | None = None,
+    at_pinned_block: Mapping[tuple[str, str], bytes | None] | None = None,
 ) -> MagicMock:
     """Mock client answering exact (address, calldata) pairs; anything else reverts.
 
     ``role_grants`` maps (contract, role) to the accounts its ``RoleGranted(role, …)`` logs
     name. Without it, ``get_logs`` fails, as on an RPC that refuses the range.
+    ``at_pinned_block`` overrides answers for calls made at a block (None: reverts there),
+    to model state that changed after ``latest`` was read.
     """
     by_data = {(address.lower(), data.lower()): raw for (address, data), raw in responses.items()}
     grants = {(address.lower(), role): accounts for (address, role), accounts in (role_grants or {}).items()}
 
+    pinned = {(address.lower(), data.lower()): raw for (address, data), raw in (at_pinned_block or {}).items()}
+
     def call(tx: dict, block: int | None = None) -> bytes:
-        del block  # the fixtures describe one state
         key = (tx["to"].lower(), tx["data"].lower())
+        if block is not None and key in pinned:
+            raw = pinned[key]
+            if raw is None:
+                raise ValueError("execution reverted")
+            return raw
         if key not in by_data:
             raise ValueError("execution reverted")
         return by_data[key]
