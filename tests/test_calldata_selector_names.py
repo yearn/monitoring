@@ -38,6 +38,34 @@ class TestSelectorNames(unittest.TestCase):
             lines = format_call_lines(self.GRANT, chain_id=1, target=ACCESS)
         self.assertIn("├ bytes4: `0x184aa723` → `registerNetwork(address)`", lines[1])
 
+    def test_grantee_abi_never_names_the_selector(self) -> None:
+        """When the permission target's ABI misses, the grantee's ABI must not name the function."""
+
+        def grantee_only(_chain_id: int, address: str, selector: str) -> str | None:
+            if address.lower() == TIMELOCK.lower() and selector == "0x184aa723":
+                return "registerNetwork(address)"
+            return self._abi(_chain_id, address, selector) if address.lower() == ACCESS.lower() else None
+
+        with (
+            patch.object(decoder, "_resolve_signature_via_abi", side_effect=grantee_only),
+            patch.object(decoder, "is_selector_resolvable_offline", return_value=False),
+        ):
+            call = decode_calldata(self.GRANT, chain_id=1, target=ACCESS)
+        assert call is not None
+        self.assertIsNone(call.selector_name(REGISTER_NETWORK))
+
+    def test_selector_table_name_is_marked_unverified(self) -> None:
+        def target_only(_chain_id: int, address: str, selector: str) -> str | None:
+            return self._abi(_chain_id, address, selector) if address.lower() == ACCESS.lower() else None
+
+        with (
+            patch.object(decoder, "_resolve_signature_via_abi", side_effect=target_only),
+            patch.object(decoder, "is_selector_resolvable_offline", return_value=True),
+            patch.object(decoder, "resolve_selector", return_value="registerNetwork(address)"),
+        ):
+            lines = format_call_lines(self.GRANT, chain_id=1, target=ACCESS)
+        self.assertIn("→ `registerNetwork(address)` (unverified)", lines[1])
+
     def test_no_chain_means_no_lookup(self) -> None:
         with (
             patch.object(decoder, "_resolve_signature_via_abi") as abi,

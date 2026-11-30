@@ -36,7 +36,7 @@ from dataclasses import dataclass
 
 from eth_utils import to_checksum_address
 
-from utils.calldata.decoder import DecodedCall
+from utils.calldata.decoder import SELECTOR_ACCESS_SHAPE, DecodedCall
 from utils.chains import Chain
 from utils.eth_view import call_view
 from utils.llm.control_transfer_context import ControllerInfo, describe_controller
@@ -47,7 +47,6 @@ from utils.web3_wrapper import ChainManager, Web3Client
 logger = get_logger("utils.llm.selector_access_context")
 
 _GRANT_PREFIXES = ("grant", "give", "allow", "enable", "add")
-_SHAPE = ("bytes4", "address", "address")
 # OpenZeppelin AccessControl calls that change one role directly; renounceRole drops the caller's own role.
 _ROLE_CALLS = {
     "grantRole(bytes32,address)": True,
@@ -217,7 +216,7 @@ def _direction(function_name: str) -> bool | None:
 def _parse(index: int, target: str, call: DecodedCall) -> _Call | None:
     """Reduce a ``grantAccess(bytes4 selector, address contract, address account)`` call; None for anything else."""
     granted = _direction(call.function_name or "")
-    if granted is None or tuple(type_str for type_str, _ in call.params) != _SHAPE:
+    if granted is None or tuple(type_str for type_str, _ in call.params) != SELECTOR_ACCESS_SHAPE:
         return None
     selector_value, contract_value, account_value = (value for _, value in call.params)
     if (

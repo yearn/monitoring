@@ -394,6 +394,11 @@ def _bytes4_values(params: list[tuple[str, Any]]) -> list[str]:
     return found
 
 
+# ``(bytes4 selector, address contract, address account)``: a per-function permission such as Cap's
+# ``grantAccess``. Only ``contract`` defines the selector; ``account`` is the grantee.
+SELECTOR_ACCESS_SHAPE = ("bytes4", "address", "address")
+
+
 def _resolve_selector_params(params: list[tuple[str, Any]], chain_id: int) -> tuple[SelectorName, ...]:
     """Name each ``bytes4`` argument from the verified ABI of an address argument of the same call.
 
@@ -401,10 +406,12 @@ def _resolve_selector_params(params: list[tuple[str, Any]], chain_id: int) -> tu
     reached the model as bare hex, and reports listed "which method 0x184aa723
     is" as unverified although Delegation's verified ABI defines it. The
     address arguments are tried in order, so the contract that defines the
-    selector wins over an account that happens to be a contract too. A
-    selector none of them defines falls back to the offline selector table,
-    flagged as such, and only when the call names an address: a lone
-    ``bytes4`` is as likely an interface id as a selector.
+    selector wins over an account that happens to be a contract too. For the
+    :data:`SELECTOR_ACCESS_SHAPE` only the permission target is tried: when its
+    ABI misses, a match in the grantee's ABI would name a function the target
+    does not have. A selector none of them defines falls back to the offline
+    selector table, flagged as such, and only when the call names an address:
+    a lone ``bytes4`` is as likely an interface id as a selector.
     """
     selectors = _bytes4_values(params)
     if not selectors:
@@ -412,6 +419,8 @@ def _resolve_selector_params(params: list[tuple[str, Any]], chain_id: int) -> tu
     addresses = [value for type_str, value in params if type_str == "address" and isinstance(value, str)]
     if not addresses:
         return ()
+    if tuple(type_str for type_str, _ in params) == SELECTOR_ACCESS_SHAPE:
+        addresses = addresses[:1]
     names: list[SelectorName] = []
     for selector in selectors:
         name = None
@@ -508,14 +517,21 @@ def try_decode_inner_calldata(value: object) -> DecodedCall | None:
 
 
 def _selector_suffix(call: DecodedCall, type_str: str, value: Any) -> str:
-    """`` \u2192 registerNetwork(address)`` after a ``bytes4`` / ``bytes4[]`` argument whose function is known."""
+    """`` \u2192 registerNetwork(address)`` after a ``bytes4`` / ``bytes4[]`` argument whose function is known.
+
+    A name from the offline selector table rather than a verified ABI is marked ``(unverified)``.
+    """
+
+    def render(name: SelectorName) -> str:
+        return f"`{_no_backticks(name.signature)}`" + ("" if name.contract else " (unverified)")
+
     if type_str == "bytes4":
         name = call.selector_name(value)
-        return f" \u2192 `{_no_backticks(name.signature)}`" if name else ""
+        return f" \u2192 {render(name)}" if name else ""
     if type_str.startswith("bytes4[") and isinstance(value, (list, tuple)):
         named = [call.selector_name(item) for item in value]
         if any(named):
-            return " \u2192 " + ", ".join(f"`{_no_backticks(n.signature)}`" if n else "`?`" for n in named)
+            return " \u2192 " + ", ".join(render(n) if n else "`?`" for n in named)
     return ""
 
 
