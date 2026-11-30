@@ -425,3 +425,29 @@ class TestAiExplanationCallGates(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSiblingOperationsInPrompt(unittest.TestCase):
+    """Operations scheduled by one transaction see each other in the AI prompt."""
+
+    @patch("protocols.timelock.timelock_alerts.write_last_value_to_file")
+    @patch("protocols.timelock.timelock_alerts.send_telegram_message")
+    @patch("protocols.timelock.timelock_alerts.TIMELOCKS", {("0x" + "aa" * 20, 1): TIMELOCK_INFO})
+    @patch("protocols.timelock.timelock_alerts.format_sibling_operations", return_value="SIBLINGS")
+    @patch("protocols.timelock.timelock_alerts.get_ai_explanation", return_value=None)
+    def test_each_operation_gets_the_others(
+        self, mock_ai: MagicMock, mock_siblings: MagicMock, _send: MagicMock, _write: MagicMock
+    ) -> None:
+        from protocols.timelock.timelock_alerts import process_events
+
+        first = _make_event(id="a", operationId="0x01", target="0x" + "01" * 20, data="0x12345678")
+        second = _make_event(id="b", operationId="0x02", target="0x" + "02" * 20, data="0x87654321")
+        other_tx = _make_event(id="c", operationId="0x03", transactionHash="0x" + "ee" * 32)
+
+        process_events([first, second, other_tx], use_cache=False)
+
+        notes = {call.args[0][0]["operationId"]: call.kwargs["context_note"] for call in mock_ai.call_args_list}
+        self.assertEqual(notes, {"0x01": "SIBLINGS", "0x02": "SIBLINGS", "0x03": ""})
+        siblings_of_first = mock_siblings.call_args_list[0].args[1]
+        self.assertEqual([s.operation_id for s in siblings_of_first], ["0x02"])
+        self.assertEqual(siblings_of_first[0].calls, (("0x" + "02" * 20, "0x87654321"),))

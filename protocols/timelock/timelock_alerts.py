@@ -19,6 +19,7 @@ from utils.chains import EXPLORER_URLS, Chain
 from utils.formatting import parse_wei
 from utils.llm.ai_explainer import Explanation, explain_batch_transaction, explain_transaction, format_explanation_line
 from utils.llm.credits import check_llm_credits
+from utils.llm.sibling_operations import SiblingOperation, format_sibling_operations
 from utils.logger import get_logger
 from utils.proxy import find_proxy_upgrades, format_upgrade_lines
 from utils.safe_tx import unwrap_safe_exec_transaction
@@ -268,7 +269,7 @@ def _build_call_info(
     if signature:
         lines.append(f"📝 Function: `{signature}`")
     elif len(data_hex) >= 10:
-        lines.extend(format_call_lines(data_hex))
+        lines.extend(format_call_lines(data_hex, chain_id=chain_id or None, target=target))
 
     # Proxy upgrade detection: show diff link between old and new implementation
     if len(data_hex) >= 10 and chain_id:
@@ -357,8 +358,14 @@ def _explainer_calls_from_events(events: list[dict]) -> list[dict[str, str]]:
     return calls
 
 
-def get_ai_explanation(events: list[dict], timelock_info: TimelockConfig, chain_id: int) -> Explanation | None:
-    """Generate AI explanation for timelock events. Returns None on any failure."""
+def get_ai_explanation(
+    events: list[dict], timelock_info: TimelockConfig, chain_id: int, context_note: str = ""
+) -> Explanation | None:
+    """Generate AI explanation for timelock events. Returns None on any failure.
+
+    ``context_note`` reaches the prompt's Execution Context (e.g. the other
+    operations the same transaction scheduled).
+    """
     try:
         # Maple's ProposalScheduled event only carries an opaque proposalId — the
         # targets/data must be recovered from the originating transaction.
@@ -373,6 +380,7 @@ def get_ai_explanation(events: list[dict], timelock_info: TimelockConfig, chain_
                 label=timelock_info.label,
                 from_address=timelock_info.address,
                 refine=True,
+                context_note=context_note,
             )
 
         calls = _explainer_calls_from_events(events)
@@ -390,6 +398,7 @@ def get_ai_explanation(events: list[dict], timelock_info: TimelockConfig, chain_
                 label=timelock_info.label,
                 from_address=timelock_info.address,
                 refine=True,
+                context_note=context_note,
             )
 
         return explain_batch_transaction(
@@ -399,6 +408,7 @@ def get_ai_explanation(events: list[dict], timelock_info: TimelockConfig, chain_
             label=timelock_info.label,
             from_address=timelock_info.address,
             refine=True,
+            context_note=context_note,
         )
     except Exception:
         _logger.warning("AI explanation failed", exc_info=True)
@@ -463,8 +473,27 @@ def _format_call_details(call_lines: list[str], budget: int, metadata: str | Non
     return text
 
 
-def build_alert_message(events: list[dict], timelock_info: TimelockConfig) -> str:
+def _sibling_operations(op_events: list[dict], tx_operations: list[list[dict]]) -> list[SiblingOperation]:
+    """The other operations of the same transaction, as (target, calldata) lists."""
+    own_id = op_events[0].get("operationId")
+    siblings: list[SiblingOperation] = []
+    for events in tx_operations:
+        operation_id = events[0].get("operationId")
+        if operation_id == own_id:
+            continue
+        calls = tuple((e["target"], e.get("data") or "0x") for e in events if e.get("target"))
+        if calls:
+            siblings.append(SiblingOperation(operation_id=str(operation_id), calls=calls))
+    return siblings
+
+
+def build_alert_message(
+    events: list[dict], timelock_info: TimelockConfig, tx_operations: list[list[dict]] | None = None
+) -> str:
     """Build a Telegram alert message for a group of TimelockEvent events (same operationId).
+
+    ``tx_operations`` holds every operation the same transaction scheduled on
+    this timelock (this one included); the others are listed in the AI prompt.
 
     Priority order when message exceeds Telegram limit:
     header > AI summary > footer > call details (truncated first).
@@ -538,7 +567,9 @@ def build_alert_message(events: list[dict], timelock_info: TimelockConfig) -> st
     # governance proposals are already monitored by a dedicated script.
     explanation = None
     if timelock_info.protocol.upper() not in SKIP_AI_SUMMARY_PROTOCOLS:
-        explanation = get_ai_explanation(events, timelock_info, chain_id)
+        siblings = _sibling_operations(events, tx_operations or [])
+        context_note = format_sibling_operations(chain_id, siblings) if siblings else ""
+        explanation = get_ai_explanation(events, timelock_info, chain_id, context_note=context_note)
 
     urls = resolve_upgrade_diff_links(diffs, chain_id)
     call_lines = apply_upgrade_diff_links(call_lines, urls)
@@ -597,6 +628,15 @@ def process_events(events: list[dict], use_cache: bool) -> None:
 
     _logger.info("Processing %s operations from %s events", len(operations), len(events))
 
+    # Operations scheduled by one transaction on one timelock, so each alert's
+    # AI summary can see the coordinated change (one op grants what another revokes).
+    by_tx: dict[tuple[str, str, str], list[list[dict]]] = {}
+    for op_events in operations.values():
+        first = op_events[0]
+        if first.get("timelockType") == "TimelockController" and first.get("transactionHash"):
+            tx_key = (str(first["chainId"]), first["timelockAddress"].lower(), first["transactionHash"].lower())
+            by_tx.setdefault(tx_key, []).append(op_events)
+
     messages_by_protocol: dict[str, list[str]] = {}
     max_timestamp = 0
 
@@ -612,7 +652,12 @@ def process_events(events: list[dict], use_cache: bool) -> None:
             continue
 
         protocol = timelock_info.protocol
-        messages_by_protocol.setdefault(protocol, []).append(build_alert_message(op_events, timelock_info))
+        first = op_events[0]
+        tx_key = (str(first["chainId"]), timelock_addr, str(first.get("transactionHash") or "").lower())
+        tx_operations = by_tx.get(tx_key, [])
+        messages_by_protocol.setdefault(protocol, []).append(
+            build_alert_message(op_events, timelock_info, tx_operations if len(tx_operations) > 1 else None)
+        )
 
         # Track max timestamp
         for event in op_events:

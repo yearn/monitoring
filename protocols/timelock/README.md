@@ -208,6 +208,8 @@ TimelockController and Compound alerts show the full operation ID in inline code
 
 For batch operations (`scheduleBatch`), all calls are included in a single message with `--- Call N ---` separators. Calls are numbered from 1 (the on-chain batch index + 1) so they match the numbering in the AI report's call flow.
 
+When one transaction schedules several operations on the same timelock, each still gets its own alert, but each AI summary is told about the others (see `utils/llm/README.md`, Sibling Operations), so a revoke in one operation is read alongside the grant in another. A `bytes4` selector argument is shown with the function it names when a verified ABI defines it (`├ bytes4: 0x184aa723 → registerNetwork(address)`).
+
 ## Usage
 
 ```bash

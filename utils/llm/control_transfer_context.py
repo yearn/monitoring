@@ -22,9 +22,10 @@ For every call whose shape transfers control, this adapter reads, on-chain:
 It keys on call shape, not protocol, so every governance alert benefits.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
-from eth_utils import to_checksum_address
+from eth_utils import keccak, to_checksum_address
 
 from utils.calldata.decoder import DecodedCall
 from utils.chains import Chain
@@ -85,13 +86,34 @@ _BORING_TRANSFER_OWNERSHIP = "transferOwnership(address,bool,bool)"
 # Getters that name a contract's own controller, tried in order for the one-hop follow.
 _CONTROLLER_GETTERS = ("management", "owner", "governance", "admin")
 
+# OpenZeppelin TimelockController: who may queue operations.
+PROPOSER_ROLE = keccak(text="PROPOSER_ROLE")
+# Bound on enumerating proposers through AccessControlEnumerable.
+_MAX_PROPOSERS = 10
+# OpenZeppelin AccessControl RoleGranted(role, account, sender): the constructor emits it for
+# every initial proposer too, so the grant history names every account that ever held the role.
+_ROLE_GRANTED_TOPIC = "0x" + keccak(text="RoleGranted(bytes32,address,address)").hex()
+# Bound on distinct accounts the grant history may name before it is not worth confirming.
+_MAX_GRANT_HISTORY = 50
+
+
+def format_duration(seconds: int) -> str:
+    """Render a delay compactly in its two largest units: ``1d``, ``2d 4h``, ``45m``, ``30s``."""
+    if seconds <= 0:
+        return "0s"
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, secs = divmod(rest, 60)
+    parts = [f"{value}{unit}" for value, unit in ((days, "d"), (hours, "h"), (minutes, "m"), (secs, "s")) if value]
+    return " ".join(parts[:2])
+
 
 @dataclass(frozen=True)
 class ControllerInfo:
     """What an address that holds (or would hold) control actually is."""
 
     address: str
-    # "none" (zero address), "eoa", "eip7702", "safe", or "contract".
+    # "none" (zero address), "eoa", "eip7702", "safe", "timelock", or "contract".
     kind: str
     label: str = ""
     threshold: int | None = None
@@ -101,6 +123,19 @@ class ControllerInfo:
     controlled_by: "ControllerInfo | None" = None
     # The contract lets an operator whitelist act through it.
     has_operators: bool = False
+    # For a TimelockController: its minimum delay, the proposers found, and whether
+    # that list is complete (enumerated) or only the candidates that were checked.
+    min_delay: int | None = None
+    proposers: tuple[str, ...] = ()
+    proposers_complete: bool = False
+
+    def short_label(self) -> str:
+        """A label for the Address Links section: ``Safe 3-of-7`` / ``TimelockController, 1d delay``."""
+        if self.kind == "safe" and self.threshold is not None:
+            return f"Safe {self.threshold}-of-{self.owner_count}"
+        if self.kind == "timelock" and self.min_delay is not None:
+            return f"TimelockController, {format_duration(self.min_delay)} delay"
+        return ""
 
     @property
     def safe_threshold(self) -> tuple[int, int] | None:
@@ -122,12 +157,41 @@ class ControllerInfo:
             return f"{self.address}{name} — an EOA with EIP-7702 delegated code (single private key)"
         if self.kind == "safe":
             return f"{self.address}{name} — Safe multisig, {self.threshold}-of-{self.owner_count} owners"
+        if self.kind == "timelock":
+            return self._describe_timelock(name)
         parts = [f"{self.address}{name} — contract"]
         if self.controlled_by is not None:
             parts.append(f"its {self.controller_getter}() is {self.controlled_by.describe()}")
         if self.has_operators:
             parts.append("it keeps an operator whitelist, so addresses it approves can act through it")
         return "; ".join(parts)
+
+    def _describe_timelock(self, name: str) -> str:
+        """A TimelockController: every action it takes waits ``min_delay`` in a public queue first."""
+        if self.min_delay:
+            head = (
+                f"{self.address}{name} — TimelockController with a {format_duration(self.min_delay)} minimum delay "
+                "(every call it makes is queued publicly and waits at least that long)"
+            )
+        else:
+            head = (
+                f"{self.address}{name} — TimelockController with a ZERO minimum delay "
+                "(a queued call can execute at once, so it adds no waiting period)"
+            )
+        unknown = (
+            "; its proposer list could not be read in full, so OTHER PROPOSERS MAY EXIST and could queue calls alone"
+        )
+        if self.controlled_by is not None:
+            if self.proposers_complete:
+                return f"{head}; its only proposer is {self.controlled_by.describe()}"
+            return f"{head}; a proposer is {self.controlled_by.describe()}{unknown}"
+        if self.proposers:
+            if self.proposers_complete:
+                return f"{head}; its proposers (complete list): {', '.join(self.proposers)}"
+            return f"{head}; proposers among the addresses checked: {', '.join(self.proposers)}{unknown}"
+        if self.proposers_complete:
+            return f"{head}; it has no proposer, so nothing can be queued"
+        return f"{head}; none of the addresses checked is a proposer{unknown}"
 
 
 @dataclass(frozen=True)
@@ -164,8 +228,8 @@ class ControlTransferContext:
         labels: dict[str, str] = {}
         for info in (self.current, self.proposed):
             while info is not None:
-                if info.kind == "safe" and info.threshold is not None:
-                    labels[info.address] = f"Safe {info.threshold}-of-{info.owner_count}"
+                if info.short_label():
+                    labels[info.address] = info.short_label()
                 info = info.controlled_by
         return labels
 
@@ -225,8 +289,73 @@ def _code_hex(client: Web3Client, address: str) -> str:
     return bytes(code).hex().lower()
 
 
-def describe_controller(chain_id: int, client: Web3Client, address: str, hops: int = 1) -> ControllerInfo:
-    """Classify ``address`` and, for a plain contract, follow its own controller ``hops`` deep."""
+def _proposer_grant_history(client: Web3Client, timelock: str) -> list[str] | None:
+    """Every account a ``RoleGranted(PROPOSER_ROLE, …)`` log names; None when the logs can't be read."""
+    try:
+        logs = client.eth.get_logs(
+            {
+                "address": to_checksum_address(timelock),
+                "topics": [_ROLE_GRANTED_TOPIC, "0x" + PROPOSER_ROLE.hex()],
+                "fromBlock": 0,
+                "toBlock": "latest",
+            }
+        )
+    except Exception as error:  # noqa: BLE001 - enrichment only; fall back to candidates
+        logger.info("Proposer grant history unavailable for %s: %s", timelock, error)
+        return None
+    accounts: list[str] = list(dict.fromkeys(to_checksum_address(bytes(log["topics"][2])[-20:]) for log in logs))
+    return accounts if len(accounts) <= _MAX_GRANT_HISTORY else None
+
+
+def _timelock_proposers(client: Web3Client, timelock: str, candidates: Sequence[str]) -> tuple[list[str], bool]:
+    """Proposers of an OpenZeppelin TimelockController, and whether the list is complete.
+
+    AccessControlEnumerable timelocks list them. The stock contract does not, so
+    every account its ``RoleGranted`` history names for ``PROPOSER_ROLE`` is
+    re-checked with ``hasRole``; that list is complete because every grant,
+    the constructor's included, emits the event. Only when the history can't be
+    read are just ``candidates`` (addresses the alert names) checked, and the
+    list is then marked incomplete: an unseen proposer could queue calls alone.
+    """
+    count = call_view(client, timelock, "getRoleMemberCount(bytes32)", "uint256", (PROPOSER_ROLE,))
+    if isinstance(count, int) and count <= _MAX_PROPOSERS:
+        members = [
+            call_view(client, timelock, "getRoleMember(bytes32,uint256)", "address", (PROPOSER_ROLE, i))
+            for i in range(count)
+        ]
+        if all(isinstance(member, str) for member in members):
+            return [to_checksum_address(str(member)) for member in members], True
+    granted = _proposer_grant_history(client, timelock)
+    if granted is not None:
+        held = {
+            account: call_view(client, timelock, "hasRole(bytes32,address)", "bool", (PROPOSER_ROLE, account))
+            for account in granted
+        }
+        if all(isinstance(result, bool) for result in held.values()):
+            return [account for account, result in held.items() if result], True
+    found: list[str] = []
+    for candidate in dict.fromkeys(to_checksum_address(c) for c in candidates):
+        if candidate.lower() == timelock.lower():
+            continue
+        if call_view(client, timelock, "hasRole(bytes32,address)", "bool", (PROPOSER_ROLE, candidate)) is True:
+            found.append(candidate)
+    return found, False
+
+
+def describe_controller(
+    chain_id: int,
+    client: Web3Client,
+    address: str,
+    hops: int = 1,
+    proposer_candidates: Sequence[str] = (),
+) -> ControllerInfo:
+    """Classify ``address`` and, for a plain contract, follow its own controller ``hops`` deep.
+
+    A TimelockController is recognised by ``getMinDelay()``. Its proposers are
+    enumerated when the timelock allows it, otherwise ``proposer_candidates``
+    are checked; a single proposer is followed like a contract's controller,
+    so a Safe behind the timelock keeps its threshold in the comparison.
+    """
     address = to_checksum_address(address)
     if address == ZERO_ADDRESS:
         return ControllerInfo(address=address, kind="none")
@@ -242,6 +371,23 @@ def describe_controller(chain_id: int, client: Web3Client, address: str, hops: i
     if isinstance(threshold, int) and isinstance(owners, (list, tuple)):
         return ControllerInfo(
             address=address, kind="safe", label=label, threshold=int(threshold), owner_count=len(owners)
+        )
+
+    min_delay = call_view(client, address, "getMinDelay()", "uint256")
+    if isinstance(min_delay, int) and call_view(client, address, "PROPOSER_ROLE()", "bytes32") is not None:
+        proposers, complete = _timelock_proposers(client, address, proposer_candidates)
+        proposer = (
+            describe_controller(chain_id, client, proposers[0], hops - 1) if hops > 0 and len(proposers) == 1 else None
+        )
+        return ControllerInfo(
+            address=address,
+            kind="timelock",
+            label=label,
+            controller_getter="PROPOSER_ROLE" if proposer else "",
+            controlled_by=proposer,
+            min_delay=int(min_delay),
+            proposers=tuple(proposers),
+            proposers_complete=complete,
         )
 
     controlled_by: ControllerInfo | None = None
@@ -347,7 +493,8 @@ def _resolve_one(chain_id: int, client: Web3Client, target: str, call: DecodedCa
         target_label=get_contract_label(chain_id, target),
         signature=call.signature,
         role=role.name,
-        proposed=describe_controller(chain_id, client, new_holder),
+        # A timelock taking over from the current holder is usually proposed to by it.
+        proposed=describe_controller(chain_id, client, new_holder, proposer_candidates=[current] if current else []),
         current=describe_controller(chain_id, client, current) if current else None,
         two_step=_two_step(chain_id, target, call, role, pending_slot),
         pending_slot=pending_slot,
