@@ -37,15 +37,15 @@ def calldata(signature: str, types: list[str], args: list[object]) -> str:
 def mock_chain(
     responses: Mapping[tuple[str, str], bytes],
     code: Mapping[str, bytes],
-    proposer_grants: Mapping[str, list[str]] | None = None,
+    role_grants: Mapping[tuple[str, bytes], list[str]] | None = None,
 ) -> MagicMock:
     """Mock client answering exact (address, calldata) pairs; anything else reverts.
 
-    ``proposer_grants`` maps a timelock to the accounts its ``RoleGranted(PROPOSER_ROLE)``
-    logs name. Without it, ``get_logs`` fails, as on an RPC that refuses the range.
+    ``role_grants`` maps (contract, role) to the accounts its ``RoleGranted(role, …)`` logs
+    name. Without it, ``get_logs`` fails, as on an RPC that refuses the range.
     """
     by_data = {(address.lower(), data.lower()): raw for (address, data), raw in responses.items()}
-    grants = {address.lower(): accounts for address, accounts in (proposer_grants or {}).items()}
+    grants = {(address.lower(), role): accounts for (address, role), accounts in (role_grants or {}).items()}
 
     def call(tx: dict) -> bytes:
         key = (tx["to"].lower(), tx["data"].lower())
@@ -54,10 +54,11 @@ def mock_chain(
         return by_data[key]
 
     def get_logs(params: dict) -> list[dict]:
-        if proposer_grants is None:
+        if role_grants is None:
             raise ValueError("log range too large")
-        accounts = grants.get(params["address"].lower(), [])
-        return [{"topics": [b"", PROPOSER_ROLE, b"\x00" * 12 + bytes.fromhex(a[2:])]} for a in accounts]
+        role = bytes.fromhex(params["topics"][1][2:])
+        accounts = grants.get((params["address"].lower(), role), [])
+        return [{"topics": [b"", role, b"\x00" * 12 + bytes.fromhex(a[2:])]} for a in accounts]
 
     client = MagicMock()
     client.eth.call.side_effect = call

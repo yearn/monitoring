@@ -200,14 +200,16 @@ Critical rules for parameter interpretation:
   a change to MEDIUM because of something you could not check.
 - Weigh which way control moves. When the Protocol Context shows a capability (a role, a
   function permission, ownership, an endpoint delegate) moving from a holder to a
-  TimelockController with a minimum delay above zero whose ONLY proposer is that same holder
-  (the context gives the proposer list as complete), the same signers keep it but every
-  use now waits out the delay in a public queue: that adds a safeguard. Say so and rate the
-  migration LOW unless the capability itself is critical (minting, upgrades, moving funds)
-  or the batch does something else. This does not apply when the delay is zero, when the
-  timelock has other proposers, or when the context says other proposers may exist: say
-  which, and rate the move as you would any change of holder. The reverse — a capability leaving a timelock for a
-  holder that acts at once, or a lower signing threshold — removes a safeguard: rate it at
+  TimelockController with a minimum delay above zero, whose ONLY proposer is that same
+  holder (the context gives the proposer list as complete), and where nobody besides the
+  timelock itself and that holder can grant the proposer role, the same signers keep it but
+  every use now waits out the delay in a public queue: that adds a safeguard. Say so and
+  rate the migration LOW unless the capability itself is critical (minting, upgrades, moving
+  funds) or the batch does something else. This does not apply when the delay is zero, when
+  the timelock has other proposers or the context says other proposers may exist, or when
+  another account can grant the proposer role or who can is unknown: say which, and rate the
+  move as you would any change of holder. The reverse — a capability leaving a timelock for
+  a holder that acts at once, or a lower signing threshold — removes a safeguard: rate it at
   least MEDIUM. A permission left with NO holder disables that function: say what stops
   working and rate it at least MEDIUM.
 - A revocation is not a disruption when the Protocol Context shows another holder keeps the

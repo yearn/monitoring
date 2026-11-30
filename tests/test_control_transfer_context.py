@@ -324,7 +324,7 @@ class TestTimelockController(unittest.TestCase):
             **safe(CAP_MULTISIG, 3, 5),
         }
         # ``other`` was granted once and later revoked: the history names it, hasRole drops it.
-        client = mock_chain(responses, CAP_CODE, proposer_grants={CAP_TIMELOCK: [CAP_MULTISIG, other]})
+        client = mock_chain(responses, CAP_CODE, role_grants={(CAP_TIMELOCK, PROPOSER_ROLE): [CAP_MULTISIG, other]})
 
         info = describe_controller(1, client, CAP_TIMELOCK)
 
@@ -337,8 +337,46 @@ class TestTimelockController(unittest.TestCase):
             (CAP_TIMELOCK, sel("getMinDelay()")): abi_encode(["uint256"], [0]),
             (CAP_TIMELOCK, sel("PROPOSER_ROLE()")): PROPOSER_ROLE,
         }
-        info = describe_controller(1, mock_chain(responses, CAP_CODE, proposer_grants={}), CAP_TIMELOCK)
+        info = describe_controller(1, mock_chain(responses, CAP_CODE, role_grants={}), CAP_TIMELOCK)
         self.assertIn("ZERO minimum delay", info.describe())
+
+    def _admin_client(self, admins: list[str]) -> MagicMock:
+        """A stock timelock whose PROPOSER_ROLE admin (role 0x00) is held by ``admins``."""
+        admin_role = b"\x00" * 32
+        has_role = {
+            (CAP_TIMELOCK, calldata("hasRole(bytes32,address)", ["bytes32", "address"], [role, a])): (
+                abi_encode(["bool"], [True])
+            )
+            for role, a in [(PROPOSER_ROLE, CAP_MULTISIG), *((admin_role, a) for a in admins)]
+        }
+        responses = {
+            (CAP_TIMELOCK, sel("getMinDelay()")): abi_encode(["uint256"], [86400]),
+            (CAP_TIMELOCK, sel("PROPOSER_ROLE()")): PROPOSER_ROLE,
+            (CAP_TIMELOCK, calldata("getRoleAdmin(bytes32)", ["bytes32"], [PROPOSER_ROLE])): admin_role,
+            **has_role,
+            **safe(CAP_MULTISIG, 3, 5),
+        }
+        grants = {(CAP_TIMELOCK, PROPOSER_ROLE): [CAP_MULTISIG], (CAP_TIMELOCK, admin_role): admins}
+        return mock_chain(responses, CAP_CODE, role_grants=grants)
+
+    def test_self_administered_timelock(self, _label: MagicMock) -> None:
+        info = describe_controller(1, self._admin_client([CAP_TIMELOCK]), CAP_TIMELOCK)
+        self.assertEqual((info.proposer_admins, info.proposer_admins_complete), ((CAP_TIMELOCK,), True))
+        self.assertIn("only the timelock itself can grant PROPOSER_ROLE", info.describe())
+
+    def test_other_proposer_admin_is_flagged(self, _label: MagicMock) -> None:
+        admin = "0x00000000000000000000000000000000000000bb"
+        info = describe_controller(1, self._admin_client([CAP_TIMELOCK, admin]), CAP_TIMELOCK)
+        self.assertIn(f"can also be granted at once, without the delay, by {admin}", info.describe())
+
+    def test_unreadable_proposer_admin_is_said_so(self, _label: MagicMock) -> None:
+        responses = {
+            (CAP_TIMELOCK, sel("getMinDelay()")): abi_encode(["uint256"], [86400]),
+            (CAP_TIMELOCK, sel("PROPOSER_ROLE()")): PROPOSER_ROLE,
+        }
+        info = describe_controller(1, mock_chain(responses, CAP_CODE, role_grants={}), CAP_TIMELOCK)
+        self.assertIsNone(info.proposer_admins)
+        self.assertIn("who can grant PROPOSER_ROLE could not be read", info.describe())
 
     def test_format_duration(self, _label: MagicMock) -> None:
         self.assertEqual(format_duration(86400), "1d")
