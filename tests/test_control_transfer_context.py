@@ -1,15 +1,15 @@
 """Tests for the control-transfer protocol-context adapter."""
 
 import unittest
-from collections.abc import Mapping
-from unittest.mock import MagicMock, patch
+from collections.abc import Mapping, Sequence
+from unittest.mock import MagicMock, PropertyMock, patch
 
 from eth_abi import encode as abi_encode
-from eth_utils import function_signature_to_4byte_selector
+from eth_utils import function_signature_to_4byte_selector, keccak
 
 from tests.cap_access_fixtures import CODE as CAP_CODE
 from tests.cap_access_fixtures import MULTISIG as CAP_MULTISIG
-from tests.cap_access_fixtures import PROPOSER_ROLE, calldata, mock_chain, safe, sel
+from tests.cap_access_fixtures import PINNED_BLOCK, PROPOSER_ROLE, calldata, mock_chain, safe, sel
 from tests.cap_access_fixtures import TIMELOCK as CAP_TIMELOCK
 from utils.calldata.decoder import DecodedCall
 from utils.llm import control_transfer_context
@@ -340,34 +340,95 @@ class TestTimelockController(unittest.TestCase):
         info = describe_controller(1, mock_chain(responses, CAP_CODE, role_grants={}), CAP_TIMELOCK)
         self.assertIn("ZERO minimum delay", info.describe())
 
-    def _admin_client(self, admins: list[str]) -> MagicMock:
-        """A stock timelock whose PROPOSER_ROLE admin (role 0x00) is held by ``admins``."""
-        admin_role = b"\x00" * 32
+    ADMIN_ROLE = b"\x00" * 32
+    UPPER_ROLE = keccak(text="UPPER_ROLE")
+    OUTSIDER = "0x00000000000000000000000000000000000000bb"
+
+    def _admin_client(
+        self, admin_chain: Sequence[tuple[bytes, bytes | None]], holders: dict[bytes, list[str]]
+    ) -> MagicMock:
+        """A stock timelock: ``admin_chain`` maps a role to its admin (None: getRoleAdmin reverts)."""
         has_role = {
             (CAP_TIMELOCK, calldata("hasRole(bytes32,address)", ["bytes32", "address"], [role, a])): (
                 abi_encode(["bool"], [True])
             )
-            for role, a in [(PROPOSER_ROLE, CAP_MULTISIG), *((admin_role, a) for a in admins)]
+            for role, accounts in {PROPOSER_ROLE: [CAP_MULTISIG], **holders}.items()
+            for a in accounts
+        }
+        role_admin = {
+            (CAP_TIMELOCK, calldata("getRoleAdmin(bytes32)", ["bytes32"], [role])): admin
+            for role, admin in admin_chain
+            if admin is not None
         }
         responses = {
             (CAP_TIMELOCK, sel("getMinDelay()")): abi_encode(["uint256"], [86400]),
             (CAP_TIMELOCK, sel("PROPOSER_ROLE()")): PROPOSER_ROLE,
-            (CAP_TIMELOCK, calldata("getRoleAdmin(bytes32)", ["bytes32"], [PROPOSER_ROLE])): admin_role,
+            **role_admin,
             **has_role,
             **safe(CAP_MULTISIG, 3, 5),
         }
-        grants = {(CAP_TIMELOCK, PROPOSER_ROLE): [CAP_MULTISIG], (CAP_TIMELOCK, admin_role): admins}
+        grants = {
+            (CAP_TIMELOCK, role): accounts for role, accounts in {PROPOSER_ROLE: [CAP_MULTISIG], **holders}.items()
+        }
         return mock_chain(responses, CAP_CODE, role_grants=grants)
 
+    def _stock(self, admins: list[str]) -> MagicMock:
+        """The stock layout: DEFAULT_ADMIN_ROLE administers PROPOSER_ROLE and itself."""
+        chain = [(PROPOSER_ROLE, self.ADMIN_ROLE), (self.ADMIN_ROLE, self.ADMIN_ROLE)]
+        return self._admin_client(chain, {self.ADMIN_ROLE: admins})
+
     def test_self_administered_timelock(self, _label: MagicMock) -> None:
-        info = describe_controller(1, self._admin_client([CAP_TIMELOCK]), CAP_TIMELOCK)
+        info = describe_controller(1, self._stock([CAP_TIMELOCK]), CAP_TIMELOCK)
         self.assertEqual((info.proposer_admins, info.proposer_admins_complete), ((CAP_TIMELOCK,), True))
         self.assertIn("only the timelock itself can grant PROPOSER_ROLE", info.describe())
 
     def test_other_proposer_admin_is_flagged(self, _label: MagicMock) -> None:
-        admin = "0x00000000000000000000000000000000000000bb"
-        info = describe_controller(1, self._admin_client([CAP_TIMELOCK, admin]), CAP_TIMELOCK)
-        self.assertIn(f"can also be granted at once, without the delay, by {admin}", info.describe())
+        info = describe_controller(1, self._stock([CAP_TIMELOCK, self.OUTSIDER]), CAP_TIMELOCK)
+        self.assertIn(f"can also be granted at once, without the delay, by {self.OUTSIDER}", info.describe())
+
+    def test_holder_of_a_higher_admin_role_is_flagged(self, _label: MagicMock) -> None:
+        """PROPOSER_ROLE <- DEFAULT_ADMIN_ROLE (timelock only) <- UPPER_ROLE (outsider)."""
+        chain = [
+            (PROPOSER_ROLE, self.ADMIN_ROLE),
+            (self.ADMIN_ROLE, self.UPPER_ROLE),
+            (self.UPPER_ROLE, self.UPPER_ROLE),
+        ]
+        client = self._admin_client(chain, {self.ADMIN_ROLE: [CAP_TIMELOCK], self.UPPER_ROLE: [self.OUTSIDER]})
+
+        info = describe_controller(1, client, CAP_TIMELOCK)
+
+        self.assertTrue(info.proposer_admins_complete)
+        self.assertIn(self.OUTSIDER, info.proposer_admins or ())
+        self.assertNotIn("only the timelock itself", info.describe())
+
+    def test_unreadable_upper_link_is_incomplete(self, _label: MagicMock) -> None:
+        chain = [(PROPOSER_ROLE, self.ADMIN_ROLE), (self.ADMIN_ROLE, None)]
+        info = describe_controller(1, self._admin_client(chain, {self.ADMIN_ROLE: [CAP_TIMELOCK]}), CAP_TIMELOCK)
+        self.assertFalse(info.proposer_admins_complete)
+        self.assertIn("could not be read in full", info.describe())
+
+    def test_role_reads_use_one_block(self, _label: MagicMock) -> None:
+        client = self._stock([CAP_TIMELOCK])
+
+        describe_controller(1, client, CAP_TIMELOCK)
+
+        role_reads = [
+            c
+            for c in client.eth.call.call_args_list
+            if c.args[0]["data"][:10] in {sel("getRoleAdmin(bytes32)"), sel("hasRole(bytes32,address)")}
+        ]
+        self.assertTrue(role_reads)
+        self.assertTrue(all(c.args[1:] == (PINNED_BLOCK,) for c in role_reads))
+        self.assertTrue(all(c.args[0]["toBlock"] == PINNED_BLOCK for c in client.eth.get_logs.call_args_list))
+
+    def test_without_a_block_nothing_is_complete(self, _label: MagicMock) -> None:
+        client = self._stock([CAP_TIMELOCK])
+        type(client.eth).block_number = PropertyMock(side_effect=ValueError("rpc down"))
+
+        info = describe_controller(1, client, CAP_TIMELOCK)
+
+        self.assertFalse(info.proposers_complete)
+        self.assertFalse(info.proposer_admins_complete)
 
     def test_unreadable_proposer_admin_is_said_so(self, _label: MagicMock) -> None:
         responses = {

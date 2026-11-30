@@ -24,6 +24,8 @@ ENDPOINT = "0x1a44076050125825900e736c501f859c50fE728c"
 REGISTER_NETWORK = bytes.fromhex("184aa723")
 SET_STALENESS = bytes.fromhex("f7322013")
 PROPOSER_ROLE = keccak(text="PROPOSER_ROLE")
+# The block number every mock chain reports.
+PINNED_BLOCK = 24_000_000
 
 
 def sel(signature: str) -> str:
@@ -47,7 +49,8 @@ def mock_chain(
     by_data = {(address.lower(), data.lower()): raw for (address, data), raw in responses.items()}
     grants = {(address.lower(), role): accounts for (address, role), accounts in (role_grants or {}).items()}
 
-    def call(tx: dict) -> bytes:
+    def call(tx: dict, block: int | None = None) -> bytes:
+        del block  # the fixtures describe one state
         key = (tx["to"].lower(), tx["data"].lower())
         if key not in by_data:
             raise ValueError("execution reverted")
@@ -64,6 +67,7 @@ def mock_chain(
     client.eth.call.side_effect = call
     client.eth.get_code.side_effect = lambda address: code.get(address.lower(), b"")
     client.eth.get_logs.side_effect = get_logs
+    client.eth.block_number = PINNED_BLOCK
     return client
 
 

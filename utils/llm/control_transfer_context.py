@@ -95,6 +95,8 @@ _MAX_PROPOSERS = 10
 _ROLE_GRANTED_TOPIC = "0x" + keccak(text="RoleGranted(bytes32,address,address)").hex()
 # Bound on distinct accounts the grant history may name before it is not worth confirming.
 _MAX_GRANT_HISTORY = 50
+# Bound on following getRoleAdmin from PROPOSER_ROLE upward.
+_MAX_ADMIN_HOPS = 5
 
 
 def format_duration(seconds: int) -> str:
@@ -181,7 +183,8 @@ class ControllerInfo:
         if others:
             text = (
                 "; PROPOSER_ROLE can also be granted at once, without the delay, by "
-                f"{', '.join(others)}, so that account can add proposers"
+                f"{', '.join(others)} (holders of PROPOSER_ROLE's admin role or of a role above it), "
+                "so they can add proposers"
             )
             return text if self.proposer_admins_complete else f"{text}; other such accounts may exist"
         if not self.proposer_admins_complete:
@@ -315,15 +318,15 @@ def _code_hex(client: Web3Client, address: str) -> str:
     return bytes(code).hex().lower()
 
 
-def _role_grant_history(client: Web3Client, contract: str, role: bytes) -> list[str] | None:
-    """Every account a ``RoleGranted(role, …)`` log names; None when the logs can't be read."""
+def _role_grant_history(client: Web3Client, contract: str, role: bytes, block: int) -> list[str] | None:
+    """Every account a ``RoleGranted(role, …)`` log names up to ``block``; None when the logs can't be read."""
     try:
         logs = client.eth.get_logs(
             {
                 "address": to_checksum_address(contract),
                 "topics": [_ROLE_GRANTED_TOPIC, "0x" + role.hex()],
                 "fromBlock": 0,
-                "toBlock": "latest",
+                "toBlock": block,
             }
         )
     except Exception as error:  # noqa: BLE001 - enrichment only; fall back to candidates
@@ -334,9 +337,14 @@ def _role_grant_history(client: Web3Client, contract: str, role: bytes) -> list[
 
 
 def _role_holders(
-    client: Web3Client, contract: str, role: bytes, candidates: Sequence[str], include_self: bool = False
+    client: Web3Client,
+    contract: str,
+    role: bytes,
+    candidates: Sequence[str],
+    block: int | None,
+    include_self: bool = False,
 ) -> tuple[list[str], bool]:
-    """Holders of ``role`` on an OpenZeppelin AccessControl contract, and whether the list is complete.
+    """Holders of ``role`` on an OpenZeppelin AccessControl contract at ``block``, and whether the list is complete.
 
     AccessControlEnumerable contracts list them. The stock contract does not, so
     every account its ``RoleGranted`` history names for the role is re-checked
@@ -345,22 +353,26 @@ def _role_holders(
     read are just ``candidates`` (addresses the alert names, plus the contract
     itself when ``include_self``) checked, and the list is then marked
     incomplete: an unseen holder could act alone.
+
+    Every read uses the same ``block`` so a grant landing between two reads
+    can't hide a holder. Without a block (it couldn't be read) the list is
+    never marked complete.
     """
-    count = call_view(client, contract, "getRoleMemberCount(bytes32)", "uint256", (role,))
-    if isinstance(count, int) and count <= _MAX_PROPOSERS:
-        members = [
-            call_view(client, contract, "getRoleMember(bytes32,uint256)", "address", (role, i)) for i in range(count)
-        ]
-        if all(isinstance(member, str) for member in members):
-            return [to_checksum_address(str(member)) for member in members], True
-    granted = _role_grant_history(client, contract, role)
-    if granted is not None:
-        held = {
-            account: call_view(client, contract, "hasRole(bytes32,address)", "bool", (role, account))
-            for account in granted
-        }
-        if all(isinstance(result, bool) for result in held.values()):
-            return [account for account, result in held.items() if result], True
+
+    def view(signature: str, output: str, args: tuple) -> object | None:
+        return call_view(client, contract, signature, output, args, block=block)
+
+    if block is not None:
+        count = view("getRoleMemberCount(bytes32)", "uint256", (role,))
+        if isinstance(count, int) and count <= _MAX_PROPOSERS:
+            members = [view("getRoleMember(bytes32,uint256)", "address", (role, i)) for i in range(count)]
+            if all(isinstance(member, str) for member in members):
+                return [to_checksum_address(str(member)) for member in members], True
+        granted = _role_grant_history(client, contract, role, block)
+        if granted is not None:
+            held = {account: view("hasRole(bytes32,address)", "bool", (role, account)) for account in granted}
+            if all(isinstance(result, bool) for result in held.values()):
+                return [account for account, result in held.items() if result], True
     checked = [to_checksum_address(c) for c in candidates]
     if include_self:
         checked.append(to_checksum_address(contract))
@@ -368,25 +380,55 @@ def _role_holders(
     for candidate in dict.fromkeys(checked):
         if candidate.lower() == contract.lower() and not include_self:
             continue
-        if call_view(client, contract, "hasRole(bytes32,address)", "bool", (role, candidate)) is True:
+        if view("hasRole(bytes32,address)", "bool", (role, candidate)) is True:
             found.append(candidate)
     return found, False
 
 
 def _proposer_admins(
-    client: Web3Client, timelock: str, candidates: Sequence[str]
+    client: Web3Client, timelock: str, candidates: Sequence[str], block: int | None
 ) -> tuple[tuple[str, ...] | None, bool]:
     """Who can grant ``PROPOSER_ROLE`` without going through the delay; (None, False) when unreadable.
 
-    The role's admin (``getRoleAdmin``) can add proposers at once. A timelock that
-    administers itself makes proposer changes wait out its own delay; any other
-    admin can bypass that.
+    ``PROPOSER_ROLE``'s admin role can add proposers at once, and the admin of
+    that role can grant itself the admin role first, so the whole
+    ``getRoleAdmin`` chain counts: it is followed until a role repeats (the
+    stock timelock's ``DEFAULT_ADMIN_ROLE`` administers itself), and every
+    holder of every role on it is listed. A timelock that is the only such
+    holder makes proposer changes wait out its own delay; anyone else can
+    bypass it. A link that can't be read leaves the list incomplete.
     """
-    admin_role = call_view(client, timelock, "getRoleAdmin(bytes32)", "bytes32", (PROPOSER_ROLE,))
-    if not isinstance(admin_role, bytes):
+    chain: list[bytes] = []
+    role = PROPOSER_ROLE
+    chain_complete = False
+    for _ in range(_MAX_ADMIN_HOPS):
+        admin = call_view(client, timelock, "getRoleAdmin(bytes32)", "bytes32", (role,), block=block)
+        if not isinstance(admin, bytes):
+            break
+        if admin in chain or admin == PROPOSER_ROLE:
+            chain_complete = True
+            break
+        chain.append(admin)
+        role = admin
+    if not chain:
         return None, False
-    admins, complete = _role_holders(client, timelock, admin_role, candidates, include_self=True)
-    return tuple(admins), complete
+    admins: list[str] = []
+    complete = chain_complete
+    for admin_role in chain:
+        holders, holders_complete = _role_holders(client, timelock, admin_role, candidates, block, include_self=True)
+        admins.extend(holders)
+        complete = complete and holders_complete
+    return tuple(dict.fromkeys(admins)), complete
+
+
+def _pinned_block(client: Web3Client) -> int | None:
+    """The current block number, to read a timelock's roles at one block; None when unreadable."""
+    try:
+        number = client.eth.block_number
+    except Exception as error:  # noqa: BLE001 - reads fall back to latest, marked incomplete
+        logger.info("Block number unavailable: %s", error)
+        return None
+    return number if isinstance(number, int) else None
 
 
 def describe_controller(
@@ -422,8 +464,9 @@ def describe_controller(
 
     min_delay = call_view(client, address, "getMinDelay()", "uint256")
     if isinstance(min_delay, int) and call_view(client, address, "PROPOSER_ROLE()", "bytes32") is not None:
-        proposers, complete = _role_holders(client, address, PROPOSER_ROLE, proposer_candidates)
-        admins, admins_complete = _proposer_admins(client, address, proposer_candidates)
+        block = _pinned_block(client)
+        proposers, complete = _role_holders(client, address, PROPOSER_ROLE, proposer_candidates, block)
+        admins, admins_complete = _proposer_admins(client, address, proposer_candidates, block)
         proposer = (
             describe_controller(chain_id, client, proposers[0], hops - 1) if hops > 0 and len(proposers) == 1 else None
         )
