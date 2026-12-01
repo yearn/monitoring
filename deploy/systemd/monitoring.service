@@ -20,6 +20,9 @@ Description=yearn monitoring cron runner (supercronic + automation)
 Documentation=https://github.com/yearn/monitoring
 After=network-online.target
 Wants=network-online.target
+# Restart rate limit lives in [Unit]; systemd ignores these keys under [Service].
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=exec
@@ -74,8 +77,6 @@ ExecStart=/usr/local/bin/supercronic -inotify /tmp/crontab
 # to the operator instead of crash-looping silently.
 Restart=on-failure
 RestartSec=10
-StartLimitIntervalSec=60
-StartLimitBurst=5
 
 # Hardening — cheap wins now that there's no container boundary. __CACHE_DIR__ is
 # the scripts' state path (dedupe caches, nonces). The repo tree is also writable
