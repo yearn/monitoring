@@ -4,9 +4,9 @@ Use this when adding or checking a row in `morpho/markets.py`: resolve the **ora
 
 ## 1. What you need
 
-- **Market `uniqueKey`**: 66-char hex `0x…` from the Morpho app URL path, e.g.  
+- **Market `marketId`**: 66-char hex `0x…` from the Morpho app URL path, e.g.  
   `https://app.morpho.org/ethereum/market/0x94b823e6bd8ea533b4e33fbc307faea0b307301bc48763acc4d4aa4def7636cd/weth-usdc` →  
-  `uniqueKey = 0x94b823e6bd8ea533b4e33fbc307faea0b307301bc48763acc4d4aa4def7636cd`
+  `marketId = 0x94b823e6bd8ea533b4e33fbc307faea0b307301bc48763acc4d4aa4def7636cd`
 - **Chain `chainId`** for the GraphQL query (must match the network in the URL):
 
 | Network   | `chainId` |
@@ -28,7 +28,7 @@ Minimal query (inline `marketId` and `chainId`):
 
 ```json
 {
-  "query": "{ marketById(marketId: \"0xYOUR_KEY\", chainId: 1) { loanAsset { symbol address } collateralAsset { symbol address } lltv oracle { address } } }"
+  "query": "{ marketById(marketId: \"0xYOUR_MARKET_ID\", chainId: 1) { loanAsset { symbol address } collateralAsset { symbol address } lltv oracle { address } } }"
 }
 ```
 
@@ -38,7 +38,7 @@ Check:
 - **`lltv`**: `int(lltv) / 1e18` for human-readable LLTV (e.g. `860000000000000000` → 86%).
 - **`oracle.address`**: address to read on-chain in the next step.
 
-If the API returns `null`, the `uniqueKey` or `chainId` is wrong.
+If the API returns `null`, the `marketId` or `chainId` is wrong.
 
 ## 3. On-chain: `MorphoChainlinkOracleV2` (most common)
 

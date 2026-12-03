@@ -135,7 +135,7 @@ def _load_vault_market_ids(
     block_number: int,
 ) -> list[bytes]:
     """Load accepted and pending-cap market IDs for one V1 vault."""
-    queued_markets = read_v1_vault_queues(client, morpho_contract, block_number, include_supply=True)
+    (queued_markets,) = read_v1_vault_queues(client, [(morpho_contract, block_number)], include_supply=True)
 
     pending_markets = {
         bytes.fromhex(market_id.removeprefix("0x"))

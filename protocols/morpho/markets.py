@@ -209,8 +209,22 @@ def find_yv_vaults_for_asset(
     return asset_yv_vaults
 
 
-def calculate_combined_metrics(asset_yv_vaults: List[Dict[str, Any]]) -> tuple[float, float, List[str]]:
-    """Calculate combined v1/v2 total assets, liquidity, and vault names."""
+def calculate_combined_metrics(
+    asset_yv_vaults: List[Dict[str, Any]],
+    withdraw_queues: Dict[str, set[str]],
+) -> tuple[float, float, List[str]]:
+    """Calculate combined v1/v2 total assets, liquidity, and vault names.
+
+    Args:
+        asset_yv_vaults: GraphQL V1 and V2 vault items that share one underlying asset.
+        withdraw_queues: Lowercase V1 vault address to its withdrawal-queue market IDs,
+            from ``load_v1_withdraw_queues``. A missing vault counts all of its
+            collateral allocations.
+
+    Returns:
+        Combined total assets in USD, combined withdrawable liquidity in USD with
+        shared market liquidity counted once, and the names of the counted vaults.
+    """
     combined_total_assets = 0
     unshared_liquidity = 0.0
     liquidity_sources: Dict[str, List[float]] = {}
@@ -230,7 +244,8 @@ def calculate_combined_metrics(asset_yv_vaults: List[Dict[str, Any]]) -> tuple[f
         if total_assets >= MIN_VAULT_ASSETS_USD:
             combined_total_assets += total_assets
             vault_names.append(vault_name)
-            sources = _get_vault_liquidity_sources(vault, liquidity)
+            queue = withdraw_queues.get((vault.get("address") or "").lower())
+            sources = _get_vault_liquidity_sources(vault, liquidity, queue)
             source_total = sum(source[1] for source in sources)
             scale = min(liquidity / source_total, 1.0) if source_total else 0.0
             attributed_liquidity = source_total * scale
@@ -250,8 +265,24 @@ def calculate_combined_metrics(asset_yv_vaults: List[Dict[str, Any]]) -> tuple[f
     return combined_total_assets, combined_liquidity, vault_names
 
 
-def _get_vault_liquidity_sources(vault: Dict[str, Any], reported_liquidity: float) -> List[tuple[str, float, float]]:
-    """Return market-backed liquidity contributions as (market, amount, market cap)."""
+def _get_vault_liquidity_sources(
+    vault: Dict[str, Any],
+    reported_liquidity: float,
+    withdraw_queue: set[str] | None = None,
+) -> List[tuple[str, float, float]]:
+    """Return market-backed liquidity contributions as (market, amount, market cap).
+
+    Args:
+        vault: GraphQL V1 or V2 vault item.
+        reported_liquidity: The vault's API-reported withdrawable liquidity in USD.
+        withdraw_queue: V1 withdrawal-queue market IDs (lowercase). ``None`` counts
+            every collateral allocation. That only differs for a market force-removed
+            from the queue while the vault still holds a position in it.
+
+    Returns:
+        One ``(market ID, liquidity in USD, market liquidity cap in USD)`` tuple per
+        market that backs the vault's liquidity.
+    """
     if vault.get("__typename") == "VaultV2":
         idle_liquidity = min(float(vault.get("idleAssetsUsd") or 0), reported_liquidity)
         market = (vault.get("liquidityData") or {}).get("market")
@@ -261,21 +292,13 @@ def _get_vault_liquidity_sources(vault: Dict[str, Any], reported_liquidity: floa
         adapter_liquidity = max(reported_liquidity - idle_liquidity, 0)
         return [(market["marketId"].lower(), adapter_liquidity, float(market_liquidity))]
 
-    allocations = vault.get("state", {}).get("allocation") or []
-    if not allocations or reported_liquidity <= 0:
-        return []
-
-    chain = Chain.from_chain_id(vault["chain"]["id"])
-    client = ChainManager.get_client(chain)
-    contract = client.eth.contract(address=Web3.to_checksum_address(vault["address"]), abi=ABI_VAULT_V1)
-    block_number = int(vault["state"]["block"]["number"])
-    withdraw_markets = {Web3.to_hex(market_id) for market_id in read_v1_vault_queues(client, contract, block_number)}
-
     sources = []
-    for allocation in allocations:
+    for allocation in vault.get("state", {}).get("allocation") or []:
         market = allocation.get("market") or {}
         market_id = (market.get("marketId") or "").lower()
-        if market_id not in withdraw_markets or market.get("collateralAsset") is None:
+        if withdraw_queue is not None and market_id not in withdraw_queue:
+            continue
+        if not market_id or market.get("collateralAsset") is None:
             continue
         market_liquidity = market.get("state", {}).get("liquidityAssetsUsd")
         if market_liquidity is None:
@@ -283,6 +306,54 @@ def _get_vault_liquidity_sources(vault: Dict[str, Any], reported_liquidity: floa
         supplied = float(allocation.get("supplyAssetsUsd") or 0)
         sources.append((market_id, min(supplied, float(market_liquidity)), float(market_liquidity)))
     return sources
+
+
+def _needs_withdraw_queue(vault: Dict[str, Any]) -> bool:
+    """Return whether a V1 vault's shared-market liquidity depends on its withdrawal queue."""
+    if vault.get("__typename") == "VaultV2":
+        return False
+    state = vault.get("state") or {}
+    return (
+        (state.get("totalAssetsUsd") or 0) >= MIN_VAULT_ASSETS_USD
+        and ((vault.get("liquidity") or {}).get("usd") or 0) > 0
+        and bool(state.get("allocation"))
+    )
+
+
+def load_v1_withdraw_queues(chain: Chain, vaults: List[Dict[str, Any]]) -> Dict[str, set[str]]:
+    """Read V1 withdrawal queues on one chain in a single batch.
+
+    Each vault is read at the block of its GraphQL state, capped at the RPC head
+    in case the node lags the Morpho indexer.
+
+    Args:
+        chain: Chain the vaults are on.
+        vaults: GraphQL V1 vault items.
+
+    Returns:
+        Lowercase vault address to lowercase withdrawal-queue market IDs. Empty when
+        the read fails, so callers count every collateral allocation instead.
+    """
+    if not vaults:
+        return {}
+    try:
+        client = ChainManager.get_client(chain)
+        head = int(client.eth.block_number)
+        reads = [
+            (
+                client.eth.contract(address=Web3.to_checksum_address(vault["address"]), abi=ABI_VAULT_V1),
+                min(int(vault["state"]["block"]["number"]), head),
+            )
+            for vault in vaults
+        ]
+        queues = read_v1_vault_queues(client, reads)
+    except Exception:  # noqa: BLE001 - a failed read falls back to the allocation-based estimate
+        logger.warning("Failed to read V1 withdrawal queues on %s; counting all allocations", chain.name, exc_info=True)
+        return {}
+    return {
+        vault["address"].lower(): {Web3.to_hex(market_id) for market_id in queue}
+        for vault, queue in zip(vaults, queues, strict=True)
+    }
 
 
 def parse_lltv(lltv: str | int | None) -> float:
@@ -317,6 +388,7 @@ def get_yv_collateral_liquidity_by_asset(
 
     # Keys are lowercase asset addresses, so each asset gets exactly one group.
     asset_addresses = yv_vaults_by_asset.keys() | yv_v2_vaults_by_asset.keys()
+    vaults_by_asset: Dict[str, List[Dict[str, Any]]] = {}
     for asset_address in asset_addresses:
         asset_yv_vaults = find_yv_vaults_for_asset(
             chain_vaults,
@@ -331,11 +403,22 @@ def get_yv_collateral_liquidity_by_asset(
             )
         )
 
-        if not asset_yv_vaults:
-            continue
+        if asset_yv_vaults:
+            vaults_by_asset[asset_address] = asset_yv_vaults
 
+    queued_vaults = {
+        vault["address"].lower(): vault
+        for asset_yv_vaults in vaults_by_asset.values()
+        for vault in asset_yv_vaults
+        if _needs_withdraw_queue(vault)
+    }
+    withdraw_queues = load_v1_withdraw_queues(chain, list(queued_vaults.values()))
+
+    for asset_address, asset_yv_vaults in vaults_by_asset.items():
         asset_symbol = asset_yv_vaults[0].get("asset", {}).get("symbol", "UNKNOWN")
-        combined_total_assets, combined_liquidity, vault_names = calculate_combined_metrics(asset_yv_vaults)
+        combined_total_assets, combined_liquidity, vault_names = calculate_combined_metrics(
+            asset_yv_vaults, withdraw_queues
+        )
 
         if combined_total_assets < MIN_VAULT_ASSETS_USD:
             logger.info(

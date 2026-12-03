@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 from protocols.morpho import governance
 from protocols.morpho._alerts import VaultDiff
+from protocols.morpho._shared import MorphoMonitoringError, read_v1_vault_queues
 from protocols.morpho.governance import MarketGovernanceState
 from utils.alert import AlertSeverity
 from utils.chains import Chain
@@ -337,6 +338,81 @@ class TestMorphoV1GovernanceMain(unittest.TestCase):
             governance.main()
 
         self.assertEqual(checked, list(governance.VAULTS_V1_BY_CHAIN))
+
+
+class _QueueContract:
+    """Fake V1 vault whose queue view calls return ``(vault, function, index, block)`` read keys."""
+
+    def __init__(self, name: str) -> None:
+        self.functions = self
+        self.name = name
+
+    def __getattr__(self, function: str) -> Any:
+        def call_builder(*args: int) -> Any:
+            index = args[0] if args else None
+            read = MagicMock()
+            read.call.side_effect = lambda block_identifier: (self.name, function, index, block_identifier)
+            return read
+
+        return call_builder
+
+
+class _BatchClient:
+    """Fake client answering each batch from ``answer(read key)`` and counting batches."""
+
+    def __init__(self, answer: Any) -> None:
+        self.answer = answer
+        self.batches: list[list[Any]] = []
+
+    def batch_requests(self) -> Any:
+        client = self
+        reads: list[Any] = []
+        client.batches.append(reads)
+        batch = MagicMock()
+        batch.add.side_effect = reads.append
+        batch.__enter__.return_value = batch
+        return batch
+
+    def execute_batch(self, _batch: Any) -> list[Any]:
+        return [self.answer(read) for read in self.batches[-1]]
+
+
+class TestReadV1VaultQueues(unittest.TestCase):
+    QUEUES = {("a", "supplyQueue"): [b"s1"], ("a", "withdrawQueue"): [b"w1", b"w2"], ("b", "withdrawQueue"): []}
+
+    def _answer(self, read: tuple[str, str, int | None, int]) -> Any:
+        vault, function, index, _ = read
+        if function.endswith("Length"):
+            return len(self.QUEUES.get((vault, function.removesuffix("Length")), []))
+        assert index is not None
+        return self.QUEUES[(vault, function)][index]
+
+    def test_reads_every_vault_in_two_batches_at_its_own_block(self) -> None:
+        client = _BatchClient(self._answer)
+        queues = read_v1_vault_queues(
+            client, [(_QueueContract("a"), 10), (_QueueContract("b"), 20)], include_supply=True
+        )
+
+        self.assertEqual(queues, [[b"s1", b"w1", b"w2"], []])
+        self.assertEqual(len(client.batches), 2)
+        self.assertEqual({read[3] for read in client.batches[0] if read[0] == "b"}, {20})
+        self.assertTrue(all(read[3] == 10 for read in client.batches[1]))
+
+    def test_withdraw_queue_only_skips_supply_reads(self) -> None:
+        client = _BatchClient(self._answer)
+        self.assertEqual(read_v1_vault_queues(client, [(_QueueContract("a"), 10)]), [[b"w1", b"w2"]])
+        self.assertNotIn("supplyQueueLength", {read[1] for read in client.batches[0]})
+
+    def test_empty_queues_need_one_batch(self) -> None:
+        client = _BatchClient(self._answer)
+        self.assertEqual(read_v1_vault_queues(client, [(_QueueContract("b"), 10)]), [[]])
+        self.assertEqual(len(client.batches), 1)
+
+    def test_incomplete_batch_raises(self) -> None:
+        client = _BatchClient(self._answer)
+        client.execute_batch = lambda _batch: [2]  # type: ignore[method-assign]
+        with self.assertRaises(MorphoMonitoringError):
+            read_v1_vault_queues(client, [(_QueueContract("a"), 10)], include_supply=True)
 
 
 if __name__ == "__main__":
