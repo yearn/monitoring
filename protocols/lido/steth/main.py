@@ -16,6 +16,7 @@ PROTOCOL = "lido"
 STATE_KEY = "lido_steth_exit_status"
 MARKET_DISCOUNT_BPS = 10
 DEFAULT_EXIT_LOSS_BUDGET_BPS = 50
+EXIT_RECOVERY_MARGIN_BPS = 5
 BASIS_POINTS = 10_000
 
 
@@ -49,34 +50,44 @@ def update_alert_state(quotes: Quotes, block_number: int, budget_bps: int) -> No
 
     best_venue = max(exit_quotes, key=exit_quotes.__getitem__)
     exit_discount = _discount_bps(EXIT_SIZE, exit_quotes[best_venue])
-    previous = get_last_value_for_key_from_file(cache_filename, STATE_KEY)
-    cross_check = [quotes[venue, CROSS_CHECK_SIZE] for venue in (CURVE, UNISWAP)]
-    discount_confirmed = all(
-        out is not None and _discount_bps(CROSS_CHECK_SIZE, out) >= MARKET_DISCOUNT_BPS for out in cross_check
-    )
-    if exit_discount > budget_bps:
-        status = "exit"
-        severity = AlertSeverity.HIGH
-        heading = "stETH exit loss budget breached"
-    elif previous == "exit":
-        status = "discount" if discount_confirmed else "normal"
-        severity = AlertSeverity.LOW
-        heading = "stETH exit loss back within budget"
-    elif discount_confirmed:
-        status = "discount"
-        severity = AlertSeverity.LOW
-        heading = "stETH market discount confirmed on Curve and Uniswap"
-    else:
-        if previous == "discount" and all(out is not None for out in cross_check):
-            write_last_value_to_file(cache_filename, STATE_KEY, "normal")
-        return
+    recovery_bps = budget_bps - min(EXIT_RECOVERY_MARGIN_BPS, Decimal(budget_bps) / 10)
+    previous = str(get_last_value_for_key_from_file(cache_filename, STATE_KEY) or "normal")
+    active = set(previous.split("+")) & {"discount", "exit"}
 
-    if status == previous:
-        return
-    best = f"Best {EXIT_SIZE:,} stETH exit · {best_venue} · {exit_discount:+.2f} bp vs {budget_bps} bp budget"
-    block = f"[Ethereum block {block_number}](https://etherscan.io/block/{block_number})"
-    message = "\n".join([heading, best, block, "", *lines, "", "Quotes include pool fees and exclude gas."])
-    if send_alert(Alert(severity, message, PROTOCOL)):
+    discounts = [
+        _discount_bps(CROSS_CHECK_SIZE, out)
+        for venue in (CURVE, UNISWAP)
+        if (out := quotes[venue, CROSS_CHECK_SIZE]) is not None
+    ]
+    discount_below_threshold = any(discount < MARKET_DISCOUNT_BPS for discount in discounts)
+    discount_confirmed = len(discounts) == 2 and not discount_below_threshold
+    if discount_below_threshold:
+        active.discard("discount")
+
+    notification: tuple[AlertSeverity, str] | None = None
+    if "exit" in active:
+        # A single acceptable exit proves recovery even if the other quote is missing.
+        if exit_discount <= recovery_bps:
+            active.remove("exit")
+            notification = (AlertSeverity.LOW, "stETH exit loss back within budget")
+    elif len(exit_quotes) == 2 and exit_discount > budget_bps:
+        active.add("exit")
+        notification = (AlertSeverity.HIGH, "stETH exit loss budget breached")
+    elif discount_confirmed and "discount" not in active:
+        notification = (AlertSeverity.LOW, "stETH market discount confirmed on Curve and Uniswap")
+
+    if notification is not None:
+        severity, heading = notification
+        best = f"Best {EXIT_SIZE:,} stETH exit · {best_venue} · {exit_discount:+.2f} bp vs {budget_bps} bp budget"
+        block = f"[Ethereum block {block_number}](https://etherscan.io/block/{block_number})"
+        message = "\n".join([heading, best, block, "", *lines, "", "Quotes include pool fees and exclude gas."])
+        if not send_alert(Alert(severity, message, PROTOCOL)):
+            return
+        if discount_confirmed:
+            active.add("discount")
+
+    status = "+".join(sorted(active)) or "normal"
+    if status != previous:
         write_last_value_to_file(cache_filename, STATE_KEY, status)
 
 

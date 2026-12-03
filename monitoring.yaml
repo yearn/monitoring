@@ -203,8 +203,8 @@ protocols:
       - name: "stETH Exit Liquidity"
         description: >-
           Silent alert when Curve and Uniswap both quote a discount of at least 10 bp for 100 stETH.
-          Loud alert when the best available 1,000 stETH quote across the two Curve pools exceeds
-          the configured loss budget of 50 bp by default. Exit recovery re-arms the alert.
+          Loud alert when both Curve quotes for 1,000 stETH exceed the loss budget of 50 bp by default.
+          The alert re-arms when either quote reaches the recovery threshold of 45 bp by default.
       - name: "Timelock"
         description: "Lido StartVote events via Envio with direct governance vote links"
       - name: "Safe Multisigs"

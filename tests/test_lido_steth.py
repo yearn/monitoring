@@ -50,15 +50,17 @@ def test_small_trade_discount_alert_is_silent_and_deduplicated(send_alert: Mock)
 
 
 def test_best_exit_controls_breach_and_recovery(send_alert: Mock) -> None:
-    """Use the best exit, preserve an active breach during an outage, and re-arm on recovery."""
+    """Keep the breach active during outages and until the recovery threshold is reached."""
     monitor.update_alert_state(_sell_quotes("990", "997"), 1, 50)
     monitor.update_alert_state(_sell_quotes("990", "994"), 2, 50)
     monitor.update_alert_state(_sell_quotes("988", "993"), 3, 50)
     with pytest.raises(RuntimeError, match="No 1,000 stETH exit quote"):
         monitor.update_alert_state(_sell_quotes(None, None), 4, 50)
-    monitor.update_alert_state(_sell_quotes("990", "994"), 5, 50)
-    monitor.update_alert_state(_sell_quotes(None, "995"), 6, 50)
-    monitor.update_alert_state(_sell_quotes("994", None), 7, 50)
+    monitor.update_alert_state(_sell_quotes("990", "995"), 5, 50)
+    monitor.update_alert_state(_sell_quotes("990", "994"), 6, 50)
+    monitor.update_alert_state(_sell_quotes(None, "995.4"), 7, 50)
+    monitor.update_alert_state(_sell_quotes(None, "995.5"), 8, 50)
+    monitor.update_alert_state(_sell_quotes("994", "993"), 9, 50)
 
     alerts = [call.args[0] for call in send_alert.call_args_list]
     assert [alert.severity for alert in alerts] == [
@@ -69,7 +71,32 @@ def test_best_exit_controls_breach_and_recovery(send_alert: Mock) -> None:
     ]
     assert "Best 1,000 stETH exit · Curve stETH-ng · +60.00 bp vs 50 bp budget" in alerts[1].message
     assert "back within budget" in alerts[2].message
-    assert "quote unavailable" in alerts[3].message
+    assert "quote unavailable" in alerts[2].message
+
+
+def test_missing_exit_quote_cannot_confirm_new_breach(send_alert: Mock) -> None:
+    """A missing exit quote could still be better than the quote above budget."""
+    monitor.update_alert_state(_sell_quotes("994", None), 1, 50)
+    monitor.update_alert_state(_sell_quotes(None, "994"), 2, 50)
+    monitor.update_alert_state(_sell_quotes("994", "995"), 3, 50)
+    send_alert.assert_called_once()
+    assert send_alert.call_args.args[0].severity is AlertSeverity.LOW
+
+    monitor.update_alert_state(_sell_quotes("994", "994"), 4, 50)
+    assert send_alert.call_count == 2
+    assert send_alert.call_args.args[0].severity is AlertSeverity.HIGH
+
+
+def test_exit_recovery_with_missing_cross_check_keeps_discount_latched(send_alert: Mock) -> None:
+    """A missing small quote on exit recovery does not start a second discount episode."""
+    monitor.update_alert_state(_sell_quotes(), 1, 50)
+    monitor.update_alert_state(_sell_quotes("990", "994"), 2, 50)
+    recovering = _sell_quotes()
+    recovering[UNISWAP, 100] = None
+    monitor.update_alert_state(recovering, 3, 50)
+    monitor.update_alert_state(_sell_quotes(), 4, 50)
+    assert send_alert.call_count == 3
+    assert "back within budget" in send_alert.call_args.args[0].message
 
 
 def test_failed_alert_delivery_retries(send_alert: Mock) -> None:
