@@ -22,10 +22,12 @@ Not monitoring [Easy track voting](https://docs.lido.fi/guides/easy-track-guide/
 - Funds being allocated to LEGO program
 - Funds being allocated to reward programs
 
-## Exchange rates
+## stETH exit liquidity
 
-Sending telegram message if the exchange rate on DEX is above [defined threshold](https://github.com/yearn/monitoring/blob/main/lido/steth/main.py#L7)`2%` from validator rate.
+The hourly monitor compares immediate sell quotes with 1 ETH per stETH. Quotes include pool fees and price impact and exclude gas. The monitor batches both Curve pools and the wstETH conversion with Multicall3, then uses that conversion for the Uniswap quote at the same Ethereum block.
 
-- stETH: [Curve pool](https://curve.fi/#/ethereum/pools/steth/deposit) - [0xDC24316b9AE028F1497c275EB9192a3Ea0f67022](https://etherscan.io/address/0xDC24316b9AE028F1497c275EB9192a3Ea0f67022)
+- The [Curve stETH/ETH pool](https://etherscan.io/address/0xDC24316b9AE028F1497c275EB9192a3Ea0f67022) is quoted at 1, 100, and 1,000 stETH. The [Curve stETH-ng pool](https://etherscan.io/address/0x21E27a5E5513D6e65C4f830167390997aA84843a) supplies a second 1,000 stETH exit quote.
+- The [Uniswap v3 wstETH/WETH 0.01% pool](https://etherscan.io/address/0x109830a1aaad605bbf02a9dfa7b0b92ec2fb7daa) is quoted at the equivalent of 100 stETH using Lido’s on-chain wrapper rate. A discount of at least 10 basis points on both the legacy Curve and Uniswap quotes sends one silent alert per episode.
+- A loud alert fires once when both 1,000 stETH Curve quotes exceed `LIDO_EXIT_LOSS_BUDGET_BPS`. The default is 50 basis points, equal to 5 ETH at that size. The recovery threshold is the budget minus 5 basis points or 10% of the budget, whichever reduction is smaller. One quote at or below that threshold sends a silent recovery and re-arms the alert. If both exit quotes are unavailable, the run reports an operational error and retains the alert state.
 
-[Python script code](https://github.com/yearn/monitoring/tree/main/lido)
+[Python script](steth/main.py)

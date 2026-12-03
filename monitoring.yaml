@@ -200,8 +200,11 @@ protocols:
     tasks:
       - protocols/lido/steth/main.py
     monitors:
-      - name: "stETH/ETH Exchange Rate"
-        description: "Curve stETH/ETH pool rate deviates >0.1% from Lido validator rate"
+      - name: "stETH Exit Liquidity"
+        description: >-
+          Silent alert when Curve and Uniswap both quote a discount of at least 10 bp for 100 stETH.
+          Loud alert when both Curve quotes for 1,000 stETH exceed the loss budget of 50 bp by default.
+          The alert re-arms when either quote reaches the recovery threshold of 45 bp by default.
       - name: "Timelock"
         description: "Lido StartVote events via Envio with direct governance vote links"
       - name: "Safe Multisigs"

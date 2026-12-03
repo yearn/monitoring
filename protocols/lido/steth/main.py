@@ -1,85 +1,106 @@
-from utils.abi import load_abi
+"""Monitor the discount on stETH sales and the cost of a 1,000 stETH exit."""
+
+import os
+from decimal import Decimal
+
+from protocols.lido.steth.quotes import CROSS_CHECK_SIZE, CURVE, EXIT_SIZE, UNISWAP, WEI_PER_ETH, Quotes, read_quotes
 from utils.alert import Alert, AlertSeverity, send_alert
+from utils.cache import cache_filename, get_last_value_for_key_from_file, write_last_value_to_file
 from utils.chains import Chain
+from utils.file_lock import file_lock
 from utils.logger import get_logger
-from utils.telegram import send_error_message
 from utils.web3_wrapper import ChainManager
 
 logger = get_logger("lido.steth")
 PROTOCOL = "lido"
-PEG_THRESHOLD = 0.001  # 0.1% threshold
-
-# Load ABIs
-ABI_CURVE_POOL = load_abi("common-abi/CurvePool.json")
-ABI_STETH = load_abi("protocols/lido/steth/abi/Steth.json")
-
-# Contract addresses
-STETH_ADDRESS = "0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84"
-CURVE_POOL_ADDRESS = "0xDC24316b9AE028F1497c275EB9192a3Ea0f67022"
+STATE_KEY = "lido_steth_exit_status"
+MARKET_DISCOUNT_BPS = 10
+DEFAULT_EXIT_LOSS_BUDGET_BPS = 50
+EXIT_RECOVERY_MARGIN_BPS = 5
+BASIS_POINTS = 10_000
 
 
-def check_steth_validator_rate(client, block_number: int):
-    steth = client.eth.contract(address=STETH_ADDRESS, abi=ABI_STETH)
-
-    with client.batch_requests() as batch:
-        batch.add(steth.functions.totalSupply().call(block_identifier=block_number))
-        batch.add(steth.functions.getTotalPooledEther().call(block_identifier=block_number))
-
-        responses = client.execute_batch(batch)
-        if len(responses) != 2:
-            raise ValueError(f"Expected 2 responses from batch, got: {len(responses)}")
-
-        ts, ta = responses
-        return ta / ts
+def _discount_bps(size: int, output_wei: int) -> Decimal:
+    """Return the signed discount to 1 ETH per stETH, including pool fees."""
+    input_wei = size * WEI_PER_ETH
+    return Decimal((input_wei - output_wei) * BASIS_POINTS) / input_wei
 
 
-def check_peg(validator_rate, curve_rate):
-    if curve_rate == 0:
-        return False
-    difference = abs(validator_rate - curve_rate)
-    percentage_diff = difference / validator_rate
-    logger.debug(
-        "Rate validator: %s, rate curve: %s, PEG difference: %s%%", validator_rate, curve_rate, percentage_diff
-    )
-    return percentage_diff >= PEG_THRESHOLD
+def _quote_lines(quotes: Quotes) -> list[str]:
+    """Format quote amounts and signed discounts for the alert and hourly log."""
+    lines = []
+    for (venue, size), output in quotes.items():
+        line = f"{venue} · {size:,} stETH"
+        if output is None:
+            lines.append(f"{line} → quote unavailable")
+        else:
+            discount = _discount_bps(size, output)
+            unit = "WETH" if venue == UNISWAP else "ETH"
+            lines.append(f"{line} → {Decimal(output) / WEI_PER_ETH:,.5f} {unit} ({discount:+.2f} bp discount)")
+    return lines
 
 
-def main():
-    client = ChainManager.get_client(Chain.MAINNET)
-    block_number = int(client.eth.block_number)
-    curve_pool = client.eth.contract(address=CURVE_POOL_ADDRESS, abi=ABI_CURVE_POOL)
+def update_alert_state(quotes: Quotes, block_number: int, budget_bps: int) -> None:
+    """Send at most one alert on a state change and persist confirmed delivery."""
+    lines = _quote_lines(quotes)
+    logger.info("stETH sell quotes at block %d\n%s", block_number, "\n".join(lines))
+    exit_quotes = {venue: out for (venue, size), out in quotes.items() if size == EXIT_SIZE and out is not None}
+    if not exit_quotes:
+        raise RuntimeError(f"No {EXIT_SIZE:,} stETH exit quote available at block {block_number}")
 
-    validator_rate_unscaled = check_steth_validator_rate(client, block_number)
-    message = f"🔄 1 stETH is: {validator_rate_unscaled:.5f} ETH in Lido\n"
+    best_venue = max(exit_quotes, key=exit_quotes.__getitem__)
+    exit_discount = _discount_bps(EXIT_SIZE, exit_quotes[best_venue])
+    recovery_bps = budget_bps - min(EXIT_RECOVERY_MARGIN_BPS, Decimal(budget_bps) / 10)
+    previous = str(get_last_value_for_key_from_file(cache_filename, STATE_KEY) or "normal")
+    active = set(previous.split("+")) & {"discount", "exit"}
 
-    amounts = [1e18, 100e18, 1000e18]
+    discounts = [
+        _discount_bps(CROSS_CHECK_SIZE, out)
+        for venue in (CURVE, UNISWAP)
+        if (out := quotes[venue, CROSS_CHECK_SIZE]) is not None
+    ]
+    discount_below_threshold = any(discount < MARKET_DISCOUNT_BPS for discount in discounts)
+    discount_confirmed = len(discounts) == 2 and not discount_below_threshold
+    if discount_below_threshold:
+        active.discard("discount")
 
-    with client.batch_requests() as batch:
-        for amount in amounts:
-            batch.add(curve_pool.functions.get_dy(1, 0, int(amount)).call(block_identifier=block_number))
+    notification: tuple[AlertSeverity, str] | None = None
+    if "exit" in active:
+        # A single acceptable exit proves recovery even if the other quote is missing.
+        if exit_discount <= recovery_bps:
+            active.remove("exit")
+            notification = (AlertSeverity.LOW, "stETH exit loss back within budget")
+    elif len(exit_quotes) == 2 and exit_discount > budget_bps:
+        active.add("exit")
+        notification = (AlertSeverity.HIGH, "stETH exit loss budget breached")
+    elif discount_confirmed and "discount" not in active:
+        notification = (AlertSeverity.LOW, "stETH market discount confirmed on Curve and Uniswap")
 
-        try:
-            curve_rates = client.execute_batch(batch)
-            if len(curve_rates) != len(amounts):
-                error_message = f"Batch response length mismatch. Expected: {len(amounts)}, Got: {len(curve_rates)}"
-                send_error_message(error_message, PROTOCOL)
-                return
-        except Exception as e:
-            error_message = f"Error executing batch curve pool calls: {e}"
-            send_error_message(error_message, PROTOCOL)
+    if notification is not None:
+        severity, heading = notification
+        best = f"Best {EXIT_SIZE:,} stETH exit · {best_venue} · {exit_discount:+.2f} bp vs {budget_bps} bp budget"
+        block = f"[Ethereum block {block_number}](https://etherscan.io/block/{block_number})"
+        message = "\n".join([heading, best, block, "", *lines, "", "Quotes include pool fees and exclude gas."])
+        if not send_alert(Alert(severity, message, PROTOCOL)):
             return
+        if discount_confirmed:
+            active.add("discount")
 
-        for amount, curve_rate in zip(amounts, curve_rates):
-            try:
-                validator_rate_scaled = validator_rate_unscaled * amount
-                if curve_rate is not None and check_peg(validator_rate_scaled, curve_rate):
-                    human_readable_amount = amount / 1e18
-                    human_readable_result = curve_rate / 1e18
-                    message += f"📊 Swap result for amount {human_readable_amount:.5f}: {human_readable_result:.5f}"
-                    send_alert(Alert(AlertSeverity.HIGH, message, PROTOCOL))
-            except Exception as e:
-                error_message = f"Error processing curve pool rate for amount {amount / 1e18:.2f}: {e}"
-                send_error_message(error_message, PROTOCOL)
+    status = "+".join(sorted(active)) or "normal"
+    if status != previous:
+        write_last_value_to_file(cache_filename, STATE_KEY, status)
+
+
+def main() -> None:
+    """Read same-block quotes and evaluate the configured exit loss budget."""
+    budget_bps = int(os.getenv("LIDO_EXIT_LOSS_BUDGET_BPS", str(DEFAULT_EXIT_LOSS_BUDGET_BPS)))
+    if not 0 < budget_bps < BASIS_POINTS:
+        raise ValueError("LIDO_EXIT_LOSS_BUDGET_BPS must be between 1 and 9999")
+
+    with file_lock(STATE_KEY):
+        client = ChainManager.get_client(Chain.MAINNET)
+        block_number = int(client.eth.block_number)
+        update_alert_state(read_quotes(client, block_number), block_number, budget_bps)
 
 
 if __name__ == "__main__":
