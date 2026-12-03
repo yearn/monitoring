@@ -2,14 +2,15 @@
 
 Like v1's ``governance.py`` (which polls ``pendingTimelock``/``pendingGuardian``/
 ``pendingCap`` on-chain), this monitor pulls the *current* governance state on
-every run and diffs it against the cached snapshot. No event-log polling, so
-RPC usage stays bounded to a single GraphQL query per chain.
+every run and diffs it against the cached snapshot. GraphQL provides the
+pending submission hashes. Batched RPC reads recover exact calldata from their
+receipts and check that each operation is still pending.
 
 Detected and alerted:
 
 * **Pending timelocked operations** (``vaultV2s.pendingConfigs``) — appearance,
   execution, and revocation. Each pending config is identified by
-  ``keccak256(data)`` so two adapters with identical calldata don't collide.
+  ``keccak256(data)`` within each vault.
 * **Owner / curator changes** — instant, no timelock.
 * **Sentinels / allocators / adapters** — added or removed.
 
@@ -25,6 +26,7 @@ GraphQL API; ``adapter_timelocks_v2`` reads it on-chain with a few batched calls
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List
@@ -34,6 +36,7 @@ from web3 import Web3
 from protocols.morpho import adapter_timelocks_v2
 from protocols.morpho._alerts import LiveExpectation, VaultDiff, due_loss_notice, governance_lock, send_vault_alerts
 from protocols.morpho._shared import (
+    ABI_VAULT_V2,
     PROTOCOL,
     MorphoV2MonitoringError,
     execute_graphql,
@@ -46,7 +49,13 @@ from protocols.morpho._shared import (
 from protocols.morpho.adapter_timelocks_v2 import AdapterTimelockState
 from protocols.morpho.config import VAULTS_V2_BY_CHAIN, get_vault_query_config
 from protocols.morpho.live_audit import record_daily_findings
-from protocols.morpho.v2_decoders import decode_call, decode_submit, selector_of, submit_data_key
+from protocols.morpho.v2_decoders import (
+    decode_call,
+    decode_submit,
+    selector_function_name,
+    selector_of,
+    submit_data_key,
+)
 from utils.alert import AlertSeverity
 from utils.cache import (
     get_last_value_for_key_from_file,
@@ -56,6 +65,7 @@ from utils.cache import (
 )
 from utils.chains import Chain
 from utils.logger import get_logger
+from utils.web3_wrapper import ChainManager
 
 logger = get_logger("morpho.governance_v2")
 
@@ -96,7 +106,8 @@ query GovernanceV2($addresses: [String!]!, $chainIds: [Int!]!, $first: Int!) {
       allocators { allocator { address } }
       adapters { items { address type assets } }
       pendingConfigs {
-        items { validAt functionName data txHash }
+        items { validAt txHash }
+        pageInfo { countTotal }
       }
     }
   }
@@ -111,7 +122,7 @@ query GovernanceV2($addresses: [String!]!, $chainIds: [Int!]!, $first: Int!) {
 
 @dataclass(frozen=True)
 class PendingConfig:
-    """One pending timelocked operation reported by Morpho GraphQL."""
+    """One pending timelocked operation with its original submission calldata."""
 
     valid_at: int
     function_name: str
@@ -144,6 +155,8 @@ class V2GovernanceSnapshot:
     # Checksummed adapter address → assets it holds / GraphQL adapter type.
     adapter_assets: Dict[str, int] = field(default_factory=dict)
     adapter_types: Dict[str, str] = field(default_factory=dict)
+    # Set when pending operations could not be verified; the pending diff is then skipped.
+    pending_error: str = ""
 
     @property
     def market_v1_adapters(self) -> List[str]:
@@ -156,10 +169,145 @@ class V2GovernanceSnapshot:
 # ----------------------------------------------------------------------------
 
 
-def _hex_to_bytes(value: str) -> bytes:
-    if value.startswith("0x"):
-        value = value[2:]
-    return bytes.fromhex(value)
+def _pending_submissions(chain: Chain, address: str, pending: Dict[str, Any] | None) -> Dict[str, set[int]]:
+    """Group the GraphQL pending configs of one vault by submission transaction.
+
+    Args:
+        chain: Chain the vault is on.
+        address: Vault address.
+        pending: The vault's GraphQL ``pendingConfigs`` connection.
+
+    Returns:
+        Lowercase transaction hash to the deadlines submitted in it.
+
+    Raises:
+        MorphoV2MonitoringError: If the list is missing, incomplete, or lacks a hash or deadline.
+    """
+    if not pending:
+        raise MorphoV2MonitoringError(f"Morpho API returned no pending configs for {address} on {chain.name}")
+    items = pending.get("items") or []
+    count_total = (pending.get("pageInfo") or {}).get("countTotal")
+    if count_total is None or len(items) != count_total:
+        raise MorphoV2MonitoringError(
+            f"Incomplete pending configs for {address} on {chain.name}: got {len(items)} of {count_total}"
+        )
+
+    deadlines_by_tx: Dict[str, set[int]] = defaultdict(set)
+    for item in items:
+        tx_hash, valid_at = item.get("txHash"), item.get("validAt")
+        if not tx_hash or valid_at is None:
+            raise MorphoV2MonitoringError(f"Pending config without txHash or validAt for {address} on {chain.name}")
+        deadlines_by_tx[tx_hash.lower()].add(int(valid_at))
+    return dict(deadlines_by_tx)
+
+
+def _read_pending_configs(
+    chain: Chain, submissions: Dict[str, Dict[str, set[int]]]
+) -> tuple[Dict[str, List[PendingConfig]], Dict[str, str]]:
+    """Recover pending calldata from Submit logs and verify it on-chain for one chain's vaults.
+
+    One batch fetches every submission receipt and one batch checks every
+    recovered operation with ``executableAt(data)`` at a single block. Only
+    operations whose on-chain deadline still matches are returned.
+
+    Args:
+        chain: Chain the vaults are on.
+        submissions: Lowercase vault address to its submission transactions and deadlines,
+            from ``_pending_submissions``.
+
+    Returns:
+        Pending operations per vault, and an error message per vault whose
+        submissions could not be matched to receipts.
+
+    Raises:
+        Exception: Any RPC failure, which affects every vault in ``submissions``.
+    """
+    pending_by_vault: Dict[str, List[PendingConfig]] = {address: [] for address in submissions}
+    errors: Dict[str, str] = {}
+    tx_hashes = list(dict.fromkeys(tx_hash for txs in submissions.values() for tx_hash in txs))
+    if not tx_hashes:
+        return pending_by_vault, errors
+
+    client = ChainManager.get_client(chain)
+    contracts = {
+        address: client.eth.contract(address=Web3.to_checksum_address(address), abi=ABI_VAULT_V2)
+        for address in submissions
+    }
+    submit = next(iter(contracts.values())).events.Submit()
+    topic = Web3.to_bytes(hexstr=submit.topic)
+    with client.batch_requests() as batch:
+        for tx_hash in tx_hashes:
+            batch.add(client.eth.get_transaction_receipt(tx_hash))
+        receipts = dict(zip(tx_hashes, client.execute_batch(batch), strict=True))
+    block_number = int(client.eth.block_number)
+
+    candidates: Dict[str, List[PendingConfig]] = {}
+    for address, deadlines_by_tx in submissions.items():
+        try:
+            candidates[address] = _match_submit_logs(chain, address, deadlines_by_tx, receipts, submit, topic)
+            if any(receipts[tx_hash]["blockNumber"] > block_number for tx_hash in deadlines_by_tx):
+                raise MorphoV2MonitoringError(f"RPC head precedes a Submit receipt for {address} on {chain.name}")
+        except MorphoV2MonitoringError as e:
+            candidates.pop(address, None)
+            errors[address] = str(e)
+
+    calls = list(dict.fromkeys((address, config.data) for address, configs in candidates.items() for config in configs))
+    if calls:
+        with client.batch_requests() as batch:
+            for address, calldata in calls:
+                batch.add(contracts[address].functions.executableAt(calldata).call(block_identifier=block_number))
+            executable_at = dict(zip(calls, client.execute_batch(batch), strict=True))
+        for address, configs in candidates.items():
+            pending_by_vault[address] = [
+                config for config in dict.fromkeys(configs) if executable_at[(address, config.data)] == config.valid_at
+            ]
+    return pending_by_vault, errors
+
+
+def _match_submit_logs(
+    chain: Chain,
+    address: str,
+    deadlines_by_tx: Dict[str, set[int]],
+    receipts: Dict[str, Any],
+    submit: Any,
+    topic: bytes,
+) -> List[PendingConfig]:
+    """Return the vault's Submit operations whose deadlines GraphQL reports as pending.
+
+    Args:
+        chain: Chain the vault is on.
+        address: Lowercase vault address.
+        deadlines_by_tx: Submission transaction hash to the pending deadlines in it.
+        receipts: Transaction hash to receipt, covering every hash in ``deadlines_by_tx``.
+        submit: The vault's ``Submit`` event, used to decode logs.
+        topic: The ``Submit`` event topic.
+
+    Returns:
+        Candidate pending operations, before the on-chain ``executableAt`` check.
+
+    Raises:
+        MorphoV2MonitoringError: If a receipt is missing or lacks a reported deadline.
+    """
+    candidates: List[PendingConfig] = []
+    for tx_hash, deadlines in deadlines_by_tx.items():
+        receipt = receipts.get(tx_hash)
+        if receipt is None:
+            raise MorphoV2MonitoringError(f"Missing receipt for {address} on {chain.name} in transaction {tx_hash}")
+        found_deadlines = set()
+        for log in receipt["logs"]:
+            if log["address"].lower() != address or not log["topics"] or log["topics"][0] != topic:
+                continue
+            args = submit.process_log(log)["args"]
+            deadline = int(args["executableAt"])
+            if deadline in deadlines:
+                calldata = bytes(args["data"])
+                candidates.append(
+                    PendingConfig(deadline, selector_function_name(calldata[:4]) or "", calldata, tx_hash)
+                )
+                found_deadlines.add(deadline)
+        if found_deadlines != deadlines:
+            raise MorphoV2MonitoringError(f"Missing Submit logs for {address} on {chain.name} in transaction {tx_hash}")
+    return candidates
 
 
 def _asset_decimals(item: Dict[str, Any]) -> int | None:
@@ -179,10 +327,18 @@ def _checksum_or_empty(value: str) -> str:
 
 
 def fetch_governance_snapshots() -> Dict[Chain, List[V2GovernanceSnapshot]]:
-    """GraphQL fetch of governance state for every vault in ``VAULTS_V2_BY_CHAIN``.
+    """Fetch governance state for every vault in ``VAULTS_V2_BY_CHAIN``.
 
-    Issues a single ``vaultV2s(where: { address_in })`` query and joins the
-    result back to the static list to inherit the configured risk level.
+    Joins one ``vaultV2s`` query to the configured vaults and fills in pending
+    calldata from receipts for vaults with pending submissions. A vault whose
+    pending operations cannot be verified keeps an empty list and a
+    ``pending_error``, so its other diffs still run.
+
+    Returns:
+        Snapshots per configured chain, in configuration order.
+
+    Raises:
+        MorphoV2MonitoringError: If GraphQL fails or omits a configured vault.
     """
     addr_to_meta, addresses, chain_ids = get_vault_query_config(VAULTS_V2_BY_CHAIN)
 
@@ -205,6 +361,8 @@ def fetch_governance_snapshots() -> Dict[Chain, List[V2GovernanceSnapshot]]:
     )
 
     result: Dict[Chain, List[V2GovernanceSnapshot]] = {chain: [] for chain in VAULTS_V2_BY_CHAIN}
+    submissions_by_chain: Dict[Chain, Dict[str, Dict[str, set[int]]]] = defaultdict(dict)
+    snapshots_by_addr: Dict[str, V2GovernanceSnapshot] = {}
 
     for addr_lc, (chain, config) in addr_to_meta.items():
         item = by_addr[addr_lc]
@@ -213,34 +371,41 @@ def fetch_governance_snapshots() -> Dict[Chain, List[V2GovernanceSnapshot]]:
         allocators = [_checksum_or_empty(a["allocator"]["address"]) for a in (item.get("allocators") or [])]
         adapter_items = (item.get("adapters") or {}).get("items") or []
         adapters = [_checksum_or_empty(a["address"]) for a in adapter_items]
-        pending = [
-            PendingConfig(
-                valid_at=int(pc["validAt"]),
-                function_name=pc["functionName"],
-                data=_hex_to_bytes(pc["data"]),
-                tx_hash=pc["txHash"],
-            )
-            for pc in ((item.get("pendingConfigs") or {}).get("items") or [])
-        ]
-
-        result.setdefault(chain, []).append(
-            V2GovernanceSnapshot(
-                name=config.name,
-                address=_checksum_or_empty(item["address"]),
-                chain=chain,
-                owner=_checksum_or_empty((item.get("owner") or {}).get("address") or ""),
-                curator=_checksum_or_empty((item.get("curator") or {}).get("address") or ""),
-                sentinels=sorted(sentinels),
-                allocators=sorted(allocators),
-                adapters=sorted(adapters),
-                pending_configs=pending,
-                asset_symbol=(item.get("asset") or {}).get("symbol") or "",
-                asset_decimals=_asset_decimals(item),
-                total_assets=_optional_int(item.get("totalAssets")),
-                adapter_assets={_checksum_or_empty(a["address"]): int(a.get("assets") or 0) for a in adapter_items},
-                adapter_types={_checksum_or_empty(a["address"]): a.get("type") or "" for a in adapter_items},
-            )
+        snapshot = V2GovernanceSnapshot(
+            name=config.name,
+            address=_checksum_or_empty(item["address"]),
+            chain=chain,
+            owner=_checksum_or_empty((item.get("owner") or {}).get("address") or ""),
+            curator=_checksum_or_empty((item.get("curator") or {}).get("address") or ""),
+            sentinels=sorted(sentinels),
+            allocators=sorted(allocators),
+            adapters=sorted(adapters),
+            asset_symbol=(item.get("asset") or {}).get("symbol") or "",
+            asset_decimals=_asset_decimals(item),
+            total_assets=_optional_int(item.get("totalAssets")),
+            adapter_assets={_checksum_or_empty(a["address"]): int(a.get("assets") or 0) for a in adapter_items},
+            adapter_types={_checksum_or_empty(a["address"]): a.get("type") or "" for a in adapter_items},
         )
+        result.setdefault(chain, []).append(snapshot)
+        snapshots_by_addr[addr_lc] = snapshot
+        try:
+            submissions_by_chain[chain][addr_lc] = _pending_submissions(
+                chain, config.address, item.get("pendingConfigs")
+            )
+        except MorphoV2MonitoringError as e:
+            snapshot.pending_error = str(e)
+
+    for chain, submissions in submissions_by_chain.items():
+        try:
+            pending_by_vault, errors = _read_pending_configs(chain, submissions)
+        except Exception as e:  # noqa: BLE001 - an RPC failure skips only this chain's pending diffs
+            logger.exception("Failed to verify pending V2 operations on %s", chain.name)
+            errors = {address: f"{type(e).__name__}: {e}" for address, txs in submissions.items() if txs}
+            pending_by_vault = {}
+        for address, configs in pending_by_vault.items():
+            snapshots_by_addr[address].pending_configs = configs
+        for address, error in errors.items():
+            snapshots_by_addr[address].pending_error = error
 
     for chain, snapshots in result.items():
         logger.info("Loaded governance snapshot for %d V2 vault(s) on %s", len(snapshots), chain.name)
@@ -610,7 +775,9 @@ def diff_and_alert(
     # The lock keeps the live consumer from alerting the same change in between.
     with governance_lock(snapshot.address):
         diff = VaultDiff()
-        _diff_pending(snapshot, diff)
+        if not snapshot.pending_error:
+            # An unverified pending list would report every cached operation as resolved.
+            _diff_pending(snapshot, diff)
         diff_single_role(snapshot, "owner", snapshot.owner, diff)
         diff_single_role(snapshot, "curator", snapshot.curator, diff)
         diff_set(snapshot, "sentinels", snapshot.sentinels, diff)
@@ -641,6 +808,8 @@ def main() -> None:
         if not vaults:
             continue
         for vault in vaults:
+            if vault.pending_error:
+                failures.append(f"{vault.name} pending operations on {chain.name}: {vault.pending_error}")
             adapter_states: List[AdapterTimelockState] | None = None
             try:
                 adapter_states = adapter_timelocks_v2.load_adapter_states(vault.chain, vault.market_v1_adapters)

@@ -3,11 +3,13 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 from eth_abi import encode as abi_encode
+from hexbytes import HexBytes
 from web3 import Web3
 
 from protocols.morpho import governance_v2
 from protocols.morpho._alerts import LOSS_PREFIX
-from protocols.morpho._shared import MorphoV2MonitoringError
+from protocols.morpho._shared import ABI_VAULT_V2, MorphoV2MonitoringError
+from protocols.morpho.config import VaultConfig
 from protocols.morpho.governance_v2 import PendingConfig, V2GovernanceSnapshot
 from protocols.morpho.v2_decoders import submit_data_key
 from utils.alert import AlertSeverity
@@ -38,6 +40,53 @@ def _snapshot(pending_configs: list[PendingConfig]) -> V2GovernanceSnapshot:
         adapters=[],
         pending_configs=pending_configs,
     )
+
+
+VAULT2 = "0x" + "bb" * 20
+DEADLINE = 1_800_000_000
+BLOCK = 99
+TX1 = "0x" + "12" * 32
+TX2 = "0x" + "34" * 32
+
+
+def _submit_log(address: str, data: bytes, deadline: int, index: int, tx_hash: str) -> dict[str, Any]:
+    """Build a raw vault ``Submit`` log as found in a transaction receipt."""
+    return {
+        "address": Web3.to_checksum_address(address),
+        "topics": [Web3.keccak(text="Submit(bytes4,bytes,uint256)"), HexBytes(data[:4].ljust(32, b"\x00"))],
+        "data": HexBytes(abi_encode(["bytes", "uint256"], [data, deadline])),
+        "logIndex": index,
+        "transactionIndex": 0,
+        "transactionHash": HexBytes(tx_hash),
+        "blockHash": HexBytes("0x" + "23" * 32),
+        "blockNumber": BLOCK,
+    }
+
+
+def _pending(*tx_hashes: str, deadline: int = DEADLINE) -> dict[str, Any]:
+    items = [{"validAt": deadline, "txHash": tx_hash} for tx_hash in tx_hashes]
+    return {"items": items, "pageInfo": {"countTotal": len(items)}}
+
+
+def _rpc_client() -> MagicMock:
+    client = MagicMock()
+    client.eth.contract.return_value.events = (
+        Web3().eth.contract(address=Web3.to_checksum_address(VAULT), abi=ABI_VAULT_V2).events
+    )
+    client.eth.block_number = BLOCK
+    return client
+
+
+def _fetch_snapshots(items: list[dict[str, Any]], client: MagicMock) -> dict[str, V2GovernanceSnapshot]:
+    """Run ``fetch_governance_snapshots`` for mainnet vaults built from GraphQL ``items``."""
+    configs = tuple(VaultConfig(f"Vault {index}", item["address"], 1) for index, item in enumerate(items))
+    with (
+        patch.object(governance_v2, "VAULTS_V2_BY_CHAIN", {Chain.MAINNET: configs}),
+        patch.object(governance_v2, "execute_graphql", return_value={"vaultV2s": {"items": items}}),
+        patch.object(governance_v2.ChainManager, "get_client", return_value=client),
+    ):
+        snapshots = governance_v2.fetch_governance_snapshots()
+    return {snapshot.address.lower(): snapshot for snapshot in snapshots[Chain.MAINNET]}
 
 
 class TestMorphoV2GovernancePendingLabels(unittest.TestCase):
@@ -379,6 +428,138 @@ class TestMorphoV2GovernanceFetch(unittest.TestCase):
             self.assertRaisesRegex(MorphoV2MonitoringError, "omitted configured Vault V2 governance"),
         ):
             governance_v2.fetch_governance_snapshots()
+
+
+class TestMorphoV2PendingVerification(unittest.TestCase):
+    ADD = _build("addAdapter(address)", ["address"], [A1])
+
+    def test_recovers_exact_calldata_for_pending_operations_in_one_transaction(self) -> None:
+        """Keep same-deadline operations distinct and ignore resolved submissions and other vaults."""
+        remove = _build("removeAdapter(address)", ["address"], [A1]) + b"\x00"
+        resolved = _build("removeAdapter(address)", ["address"], [VAULT])
+        logs = [
+            _submit_log(address, data, DEADLINE, index, TX1)
+            for index, (address, data) in enumerate(
+                [(VAULT, self.ADD), (VAULT, remove), (VAULT, resolved), (A1, self.ADD)]
+            )
+        ]
+        client = _rpc_client()
+        client.execute_batch.side_effect = [[{"logs": logs, "blockNumber": BLOCK}], [DEADLINE, DEADLINE, 0]]
+
+        snapshot = _fetch_snapshots([{"address": VAULT, "pendingConfigs": _pending(TX1, TX1)}], client)[VAULT]
+
+        client.eth.get_transaction_receipt.assert_called_once_with(TX1)
+        self.assertEqual(snapshot.pending_error, "")
+        self.assertEqual(
+            snapshot.pending_configs,
+            [
+                PendingConfig(DEADLINE, "addAdapter", self.ADD, TX1),
+                PendingConfig(DEADLINE, "removeAdapter", remove, TX1),
+            ],
+        )
+
+    def test_one_vault_failure_leaves_other_vaults_on_the_chain_verified(self) -> None:
+        """Receipts for every vault share one batch; a vault without its Submit log fails alone."""
+        client = _rpc_client()
+        receipts = [{"logs": [_submit_log(VAULT, self.ADD, DEADLINE, 0, TX1)], "blockNumber": BLOCK}]
+        receipts.append({"logs": [], "blockNumber": BLOCK})
+        client.execute_batch.side_effect = [receipts, [DEADLINE]]
+        items = [
+            {"address": VAULT, "pendingConfigs": _pending(TX1)},
+            {"address": VAULT2, "pendingConfigs": _pending(TX2)},
+        ]
+
+        snapshots = _fetch_snapshots(items, client)
+
+        self.assertEqual(client.execute_batch.call_count, 2)
+        self.assertEqual(snapshots[VAULT].pending_configs, [PendingConfig(DEADLINE, "addAdapter", self.ADD, TX1)])
+        self.assertEqual(snapshots[VAULT].pending_error, "")
+        self.assertEqual(snapshots[VAULT2].pending_configs, [])
+        self.assertIn(f"Missing Submit logs for {VAULT2}", snapshots[VAULT2].pending_error)
+
+    def test_rpc_failure_marks_only_vaults_with_submissions(self) -> None:
+        client = _rpc_client()
+        client.execute_batch.side_effect = ValueError("receipt batch timed out")
+        items = [
+            {"address": VAULT, "pendingConfigs": _pending(TX1)},
+            {"address": VAULT2, "pendingConfigs": _pending()},
+        ]
+
+        snapshots = _fetch_snapshots(items, client)
+
+        self.assertIn("ValueError: receipt batch timed out", snapshots[VAULT].pending_error)
+        self.assertEqual(snapshots[VAULT2].pending_error, "")
+        self.assertEqual(snapshots[VAULT2].pending_configs, [])
+
+    def test_rpc_head_behind_a_receipt_fails_the_vault(self) -> None:
+        client = _rpc_client()
+        client.eth.block_number = BLOCK - 1
+        client.execute_batch.side_effect = [
+            [{"logs": [_submit_log(VAULT, self.ADD, DEADLINE, 0, TX1)], "blockNumber": BLOCK}]
+        ]
+
+        snapshot = _fetch_snapshots([{"address": VAULT, "pendingConfigs": _pending(TX1)}], client)[VAULT]
+
+        self.assertIn("RPC head precedes a Submit receipt", snapshot.pending_error)
+        self.assertEqual(client.execute_batch.call_count, 1)
+
+    def test_invalid_pending_lists_fail_the_vault_without_rpc(self) -> None:
+        cases = {
+            "null list": None,
+            "incomplete page": {"items": [{"validAt": DEADLINE, "txHash": TX1}], "pageInfo": {"countTotal": 2}},
+            "missing count": {"items": [], "pageInfo": None},
+            "null txHash": {"items": [{"validAt": DEADLINE, "txHash": None}], "pageInfo": {"countTotal": 1}},
+        }
+        for name, pending in cases.items():
+            with self.subTest(name):
+                client = _rpc_client()
+                snapshot = _fetch_snapshots([{"address": VAULT, "pendingConfigs": pending}], client)[VAULT]
+                self.assertIn(VAULT, snapshot.pending_error)
+                client.execute_batch.assert_not_called()
+
+    def test_unverified_pending_list_does_not_resolve_cached_operations(self) -> None:
+        state: dict[str, str] = {}
+        pc = PendingConfig(valid_at=DEADLINE, function_name="addAdapter", data=self.ADD, tx_hash=TX1)
+        sent: list[Any] = []
+        with (
+            patch(
+                "protocols.morpho.governance_v2.get_last_value_for_key_from_file",
+                side_effect=lambda _filename, key: state.get(key, 0),
+            ),
+            patch(
+                "protocols.morpho.governance_v2.write_last_value_to_file",
+                side_effect=lambda _filename, key, value: state.__setitem__(key, str(value)),
+            ),
+            patch("protocols.morpho._alerts.send_alert", side_effect=sent.append),
+        ):
+            governance_v2.diff_and_alert(_snapshot([pc]))
+            cached = dict(state)
+            failed = _snapshot([])
+            failed.pending_error = "receipt batch timed out"
+            governance_v2.diff_and_alert(failed)
+
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(state, cached)
+
+    def test_pending_error_fails_the_run_after_diffing_other_categories(self) -> None:
+        snapshot = _snapshot([])
+        snapshot.pending_error = "receipt batch timed out"
+        diffed: list[Any] = []
+        with (
+            patch(
+                "protocols.morpho.governance_v2.fetch_governance_snapshots",
+                return_value={Chain.MAINNET: [snapshot]},
+            ),
+            patch("protocols.morpho.governance_v2.adapter_timelocks_v2.load_adapter_states", return_value=[]),
+            patch(
+                "protocols.morpho.governance_v2.diff_and_alert",
+                side_effect=lambda vault, states: diffed.append(vault),
+            ),
+            self.assertRaisesRegex(MorphoV2MonitoringError, "pending operations on MAINNET: receipt batch timed out"),
+        ):
+            governance_v2.main()
+
+        self.assertEqual(diffed, [snapshot])
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ from protocols.morpho.markets import (
     fetch_configured_vaults,
     get_markets_collateral_at_risk_usd,
     get_yv_collateral_liquidity_by_asset,
+    load_v1_withdraw_queues,
 )
 from protocols.morpho.markets_v2 import (
     LiquidityMarket,
@@ -369,7 +370,7 @@ class TestMorphoCollateralLiquidity(unittest.TestCase):
             },
         ]
 
-        total_assets, liquidity, names = calculate_combined_metrics(vaults)
+        total_assets, liquidity, names = calculate_combined_metrics(vaults, {})
 
         self.assertEqual(total_assets, 300_000)
         self.assertEqual(liquidity, 110_000)
@@ -386,12 +387,14 @@ class TestMorphoCollateralLiquidity(unittest.TestCase):
             {
                 "__typename": "Vault",
                 "name": "V1",
+                "address": "0x" + "11" * 20,
+                "chain": {"id": Chain.MAINNET.chain_id},
                 "state": {
                     "totalAssetsUsd": 100_000,
+                    "block": {"number": 123},
                     "allocation": [
                         {
                             "supplyAssetsUsd": 80_000,
-                            "withdrawQueueIndex": 0,
                             "market": market,
                         }
                     ],
@@ -408,9 +411,46 @@ class TestMorphoCollateralLiquidity(unittest.TestCase):
             },
         ]
 
-        _, liquidity, _ = calculate_combined_metrics(vaults)
-
+        v1_address = vaults[0]["address"]
+        _, liquidity, _ = calculate_combined_metrics(vaults, {v1_address: {market_id}})
         self.assertEqual(liquidity, 100_000)
+
+        # An allocation outside the withdrawal queue does not share the V2 market's liquidity.
+        _, liquidity, _ = calculate_combined_metrics(vaults, {v1_address: {"0x" + "cd" * 32}})
+        self.assertEqual(liquidity, 160_000)
+
+        # Without a queue read, every collateral allocation is treated as shared.
+        _, liquidity, _ = calculate_combined_metrics(vaults, {})
+        self.assertEqual(liquidity, 100_000)
+
+    def test_withdraw_queues_are_batched_per_chain_and_capped_at_rpc_head(self) -> None:
+        market_id = "0x" + "ab" * 32
+        vaults = [
+            {"address": "0x" + "11" * 20, "state": {"block": {"number": 120}}},
+            {"address": "0x" + "22" * 20, "state": {"block": {"number": 130}}},
+        ]
+        client = MagicMock()
+        client.eth.block_number = 125
+        with (
+            patch("protocols.morpho.markets.ChainManager.get_client", return_value=client),
+            patch(
+                "protocols.morpho.markets.read_v1_vault_queues",
+                return_value=[[bytes.fromhex(market_id[2:])], []],
+            ) as queue,
+        ):
+            queues = load_v1_withdraw_queues(Chain.MAINNET, vaults)
+
+        queue.assert_called_once()
+        self.assertEqual([block for _, block in queue.call_args.args[1]], [120, 125])
+        self.assertEqual(queues, {"0x" + "11" * 20: {market_id}, "0x" + "22" * 20: set()})
+
+    def test_withdraw_queue_read_failure_falls_back_to_allocations(self) -> None:
+        vaults = [{"address": "0x" + "11" * 20, "state": {"block": {"number": 120}}}]
+        with (
+            patch("protocols.morpho.markets.ChainManager.get_client"),
+            patch("protocols.morpho.markets.read_v1_vault_queues", side_effect=ValueError("header not found")),
+        ):
+            self.assertEqual(load_v1_withdraw_queues(Chain.MAINNET, vaults), {})
 
     ADAPTER = "0x" + "33" * 20
 

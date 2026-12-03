@@ -3,10 +3,11 @@
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 import requests
 
+from utils.abi import load_abi
 from utils.chains import Chain
 from utils.config import Config
 from utils.formatting import format_duration, format_token_amount, format_with_suffix
@@ -84,10 +85,68 @@ def execute_graphql(
 
 
 MORPHO_BLUE_ABI_PATH = "protocols/morpho/abi/morpho_blue.json"
+ABI_VAULT_V1 = load_abi("protocols/morpho/abi/morpho.json")
+ABI_VAULT_V2 = load_abi("protocols/morpho/abi/vault_v2.json")
 
 # Morpho Blue SharesMathLib virtual offsets, used to convert supply shares to assets.
 VIRTUAL_SHARES = 10**6
 VIRTUAL_ASSETS = 1
+
+
+def read_v1_vault_queues(
+    client: Any, vaults: Sequence[tuple[Any, int]], *, include_supply: bool = False
+) -> list[list[bytes]]:
+    """Batch-read Morpho V1 vault queues, each vault at its own block.
+
+    All queue lengths go in one batch and all queue entries in a second one,
+    however many vaults are read.
+
+    Args:
+        client: Web3 client from ``ChainManager`` for the vaults' chain.
+        vaults: ``(vault contract, block number)`` pairs to read.
+        include_supply: Also read the supply queue.
+
+    Returns:
+        One list of market IDs per vault, in input order. Each list holds the
+        supply queue (when requested) followed by the withdrawal queue.
+
+    Raises:
+        MorphoMonitoringError: If the RPC returns fewer results than requested.
+    """
+    length_reads: list[tuple[int, Any, Any, int]] = []  # (vault index, length fn, entry fn, block)
+    for vault_index, (contract, block_number) in enumerate(vaults):
+        functions = contract.functions
+        if include_supply:
+            length_reads.append((vault_index, functions.supplyQueueLength, functions.supplyQueue, block_number))
+        length_reads.append((vault_index, functions.withdrawQueueLength, functions.withdrawQueue, block_number))
+    if not length_reads:
+        return []
+
+    with client.batch_requests() as batch:
+        for _, length, _, block_number in length_reads:
+            batch.add(length().call(block_identifier=block_number))
+        lengths = client.execute_batch(batch)
+    if len(lengths) != len(length_reads):
+        raise MorphoMonitoringError(f"Expected {len(length_reads)} Morpho V1 queue lengths, got {len(lengths)}")
+
+    entry_reads = [
+        (vault_index, entry, block_number, index)
+        for (vault_index, _, entry, block_number), count in zip(length_reads, lengths, strict=True)
+        for index in range(int(count))
+    ]
+    queues: list[list[bytes]] = [[] for _ in vaults]
+    if not entry_reads:
+        return queues
+
+    with client.batch_requests() as batch:
+        for _, entry, block_number, index in entry_reads:
+            batch.add(entry(index).call(block_identifier=block_number))
+        markets = client.execute_batch(batch)
+    if len(markets) != len(entry_reads):
+        raise MorphoMonitoringError(f"Expected {len(entry_reads)} Morpho V1 queue entries, got {len(markets)}")
+    for (vault_index, _, _, _), market_id in zip(entry_reads, markets, strict=True):
+        queues[vault_index].append(bytes(market_id))
+    return queues
 
 
 def to_assets_down(shares: int, total_assets: int, total_shares: int) -> int:

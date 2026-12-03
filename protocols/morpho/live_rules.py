@@ -31,6 +31,7 @@ from web3 import Web3
 
 from protocols.morpho import governance, governance_v2
 from protocols.morpho._alerts import VaultAlert, VaultDiff
+from protocols.morpho._shared import ABI_VAULT_V1, ABI_VAULT_V2
 from protocols.morpho.config import VAULTS_V1_BY_CHAIN, VAULTS_V2_BY_CHAIN, VaultConfig
 from protocols.morpho.governance_v2 import PendingConfig, V2GovernanceSnapshot
 from protocols.morpho.v2_decoders import selector_function_name
@@ -41,7 +42,6 @@ from utils.logger import get_logger
 
 logger = get_logger("morpho.live_rules")
 
-ABI_VAULT_V2 = load_abi("protocols/morpho/abi/vault_v2.json")
 # Any V2 adapter exposes realAssets(); this ABI carries it.
 ABI_ADAPTER = load_abi("protocols/morpho/abi/morpho_vault_v1_adapter.json")
 
@@ -154,7 +154,7 @@ def _attribute(alerts: list[VaultAlert], events: list[GovernanceEvent], reasons:
 def evaluate_v1(client: Any, chain: Chain, vault: VaultConfig, events: list[GovernanceEvent]) -> VaultEvaluation:
     """Run the daily V1 checks the events point at, against the vault's current state."""
     block = _current_block(client, events)
-    contract = client.eth.contract(address=Web3.to_checksum_address(vault.address), abi=governance.ABI_MORPHO)
+    contract = client.eth.contract(address=Web3.to_checksum_address(vault.address), abi=ABI_VAULT_V1)
     diff = VaultDiff()
     result = VaultEvaluation(header=governance.vault_header(vault.name, vault.address, chain))
 
