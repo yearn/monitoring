@@ -11,13 +11,17 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Dict, List
 
+from web3 import Web3
+
 from protocols.morpho._shared import (
+    ABI_VAULT_V1,
     PROTOCOL,
     MorphoMonitoringError,
     execute_graphql,
     format_low_liquidity_message,
     get_market_url,
     get_vault_url,
+    read_v1_vault_queues,
     require_configured_keys,
 )
 from protocols.morpho.config import (
@@ -42,6 +46,7 @@ from utils.alert import Alert, AlertSeverity, send_alert
 from utils.chains import Chain
 from utils.logger import get_logger
 from utils.telegram import CURATION_CHANNEL, resolve_channel
+from utils.web3_wrapper import ChainManager
 
 # Configuration constants
 logger = get_logger(PROTOCOL)
@@ -256,16 +261,27 @@ def _get_vault_liquidity_sources(vault: Dict[str, Any], reported_liquidity: floa
         adapter_liquidity = max(reported_liquidity - idle_liquidity, 0)
         return [(market["marketId"].lower(), adapter_liquidity, float(market_liquidity))]
 
+    allocations = vault.get("state", {}).get("allocation") or []
+    if not allocations or reported_liquidity <= 0:
+        return []
+
+    chain = Chain.from_chain_id(vault["chain"]["id"])
+    client = ChainManager.get_client(chain)
+    contract = client.eth.contract(address=Web3.to_checksum_address(vault["address"]), abi=ABI_VAULT_V1)
+    block_number = int(vault["state"]["block"]["number"])
+    withdraw_markets = {Web3.to_hex(market_id) for market_id in read_v1_vault_queues(client, contract, block_number)}
+
     sources = []
-    for allocation in vault.get("state", {}).get("allocation") or []:
+    for allocation in allocations:
         market = allocation.get("market") or {}
-        market_liquidity = market.get("state", {}).get("liquidityAssetsUsd")
-        if allocation.get("withdrawQueueIndex") is None or market.get("collateralAsset") is None:
+        market_id = (market.get("marketId") or "").lower()
+        if market_id not in withdraw_markets or market.get("collateralAsset") is None:
             continue
+        market_liquidity = market.get("state", {}).get("liquidityAssetsUsd")
         if market_liquidity is None:
             continue
         supplied = float(allocation.get("supplyAssetsUsd") or 0)
-        sources.append((market["marketId"].lower(), min(supplied, float(market_liquidity)), float(market_liquidity)))
+        sources.append((market_id, min(supplied, float(market_liquidity)), float(market_liquidity)))
     return sources
 
 
@@ -605,10 +621,10 @@ _VAULTS_QUERY = """
                 }
                 state {
                     totalAssetsUsd
+                    block { number }
                     allocation {
                         supplyCap
                         supplyAssetsUsd
-                        withdrawQueueIndex
                         market {
                             marketId
                             lltv

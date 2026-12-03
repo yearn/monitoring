@@ -6,6 +6,7 @@ from web3 import Web3
 
 from protocols.morpho._alerts import LiveExpectation, VaultDiff, due_loss_notice, governance_lock, send_vault_alerts
 from protocols.morpho._shared import (
+    ABI_VAULT_V1,
     MORPHO_BLUE_ABI_PATH,
     PROTOCOL,
     MorphoMonitoringError,
@@ -17,6 +18,7 @@ from protocols.morpho._shared import (
     format_ts,
     get_market_url,
     get_vault_url,
+    read_v1_vault_queues,
     to_assets_down,
 )
 from protocols.morpho.config import VAULTS_V1_BY_CHAIN
@@ -38,7 +40,6 @@ PENDING_CAP_TYPE = "pending_cap"
 REMOVABLE_AT_TYPE = "removable_at"
 REMOVAL_LOSS_TYPE = "removable_at_loss"
 REMOVAL_REMINDER_TYPE = "removable_at_reminder"
-ABI_MORPHO = load_abi("protocols/morpho/abi/morpho.json")
 ABI_MORPHO_BLUE = load_abi(MORPHO_BLUE_ABI_PATH)
 
 
@@ -74,7 +75,6 @@ def fetch_pending_cap_market_ids(vault_address: str, chain: Chain) -> list[str]:
             state {
                 pendingConfigs {
                     items {
-                        functionName
                         decodedData {
                             __typename
                             ... on VaultSetCapPendingData {
@@ -96,13 +96,13 @@ def fetch_pending_cap_market_ids(vault_address: str, chain: Chain) -> list[str]:
         items = (((data.get("vaultByAddress") or {}).get("state") or {}).get("pendingConfigs") or {}).get("items") or []
         market_ids = []
         for item in items:
-            if item.get("functionName") != "SetCap":
-                continue
             decoded = item.get("decodedData") or {}
+            if decoded.get("__typename") != "VaultSetCapPendingData":
+                continue
             market = decoded.get("market") or {}
-            marketId = market.get("marketId")
-            if marketId:
-                market_ids.append(marketId)
+            market_id = market.get("marketId")
+            if market_id:
+                market_ids.append(market_id)
         return market_ids
     except MorphoMonitoringError as e:
         logger.warning("Failed to fetch pending caps for vault %s: %s", vault_address, e)
@@ -135,23 +135,7 @@ def _load_vault_market_ids(
     block_number: int,
 ) -> list[bytes]:
     """Load accepted and pending-cap market IDs for one V1 vault."""
-    with client.batch_requests() as batch:
-        batch.add(morpho_contract.functions.supplyQueueLength().call(block_identifier=block_number))
-        batch.add(morpho_contract.functions.withdrawQueueLength().call(block_identifier=block_number))
-        lengths = client.execute_batch(batch)
-    if len(lengths) != 2:
-        raise ValueError(f"Expected 2 queue length responses, got {len(lengths)}")
-
-    supply_length, withdraw_length = lengths
-    with client.batch_requests() as batch:
-        for index in range(supply_length):
-            batch.add(morpho_contract.functions.supplyQueue(index).call(block_identifier=block_number))
-        for index in range(withdraw_length):
-            batch.add(morpho_contract.functions.withdrawQueue(index).call(block_identifier=block_number))
-        queued_markets = client.execute_batch(batch)
-    expected_count = supply_length + withdraw_length
-    if len(queued_markets) != expected_count:
-        raise ValueError(f"Expected {expected_count} queue responses, got {len(queued_markets)}")
+    queued_markets = read_v1_vault_queues(client, morpho_contract, block_number, include_supply=True)
 
     pending_markets = {
         bytes.fromhex(market_id.removeprefix("0x"))
@@ -432,7 +416,7 @@ def get_data_for_chain(chain: Chain) -> None:
     block_number = int(client.eth.block_number)
 
     for vault in vaults:
-        morpho_contract = client.eth.contract(address=vault.address, abi=ABI_MORPHO)
+        morpho_contract = client.eth.contract(address=vault.address, abi=ABI_VAULT_V1)
         # Buffer every finding for this vault, then send them as one message and
         # only then record them as alerted. The lock keeps the live consumer from
         # alerting the same change in between.

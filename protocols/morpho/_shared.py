@@ -7,6 +7,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 import requests
 
+from utils.abi import load_abi
 from utils.chains import Chain
 from utils.config import Config
 from utils.formatting import format_duration, format_token_amount, format_with_suffix
@@ -84,10 +85,39 @@ def execute_graphql(
 
 
 MORPHO_BLUE_ABI_PATH = "protocols/morpho/abi/morpho_blue.json"
+ABI_VAULT_V1 = load_abi("protocols/morpho/abi/morpho.json")
+ABI_VAULT_V2 = load_abi("protocols/morpho/abi/vault_v2.json")
 
 # Morpho Blue SharesMathLib virtual offsets, used to convert supply shares to assets.
 VIRTUAL_SHARES = 10**6
 VIRTUAL_ASSETS = 1
+
+
+def read_v1_vault_queues(client: Any, contract: Any, block_number: int, *, include_supply: bool = False) -> list[bytes]:
+    """Batch-read the withdrawal queue and optionally the supply queue at one block."""
+    functions = contract.functions
+    queues = [(functions.withdrawQueueLength, functions.withdrawQueue)]
+    if include_supply:
+        queues.insert(0, (functions.supplyQueueLength, functions.supplyQueue))
+
+    with client.batch_requests() as batch:
+        for length, _ in queues:
+            batch.add(length().call(block_identifier=block_number))
+        lengths = client.execute_batch(batch)
+    if len(lengths) != len(queues):
+        raise MorphoMonitoringError(f"Incomplete Morpho V1 queue lengths for {contract.address}")
+
+    reads = [(entry, index) for (_, entry), count in zip(queues, lengths, strict=True) for index in range(count)]
+    if not reads:
+        return []
+
+    with client.batch_requests() as batch:
+        for entry, index in reads:
+            batch.add(entry(index).call(block_identifier=block_number))
+        markets = client.execute_batch(batch)
+    if len(markets) != len(reads):
+        raise MorphoMonitoringError(f"Incomplete Morpho V1 queues for {contract.address}")
+    return list(markets)
 
 
 def to_assets_down(shares: int, total_assets: int, total_shares: int) -> int:

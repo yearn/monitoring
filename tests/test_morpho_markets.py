@@ -386,12 +386,14 @@ class TestMorphoCollateralLiquidity(unittest.TestCase):
             {
                 "__typename": "Vault",
                 "name": "V1",
+                "address": "0x" + "11" * 20,
+                "chain": {"id": Chain.MAINNET.chain_id},
                 "state": {
                     "totalAssetsUsd": 100_000,
+                    "block": {"number": 123},
                     "allocation": [
                         {
                             "supplyAssetsUsd": 80_000,
-                            "withdrawQueueIndex": 0,
                             "market": market,
                         }
                     ],
@@ -408,9 +410,20 @@ class TestMorphoCollateralLiquidity(unittest.TestCase):
             },
         ]
 
-        _, liquidity, _ = calculate_combined_metrics(vaults)
+        with (
+            patch("protocols.morpho.markets.ChainManager.get_client"),
+            patch(
+                "protocols.morpho.markets.read_v1_vault_queues", return_value=[bytes.fromhex(market_id[2:])]
+            ) as queue,
+        ):
+            _, liquidity, _ = calculate_combined_metrics(vaults)
+            self.assertEqual(liquidity, 100_000)
+            self.assertEqual(queue.call_args.args[2], 123)
 
-        self.assertEqual(liquidity, 100_000)
+            # An allocation outside the withdrawal queue does not share the V2 market's liquidity.
+            queue.return_value = [bytes.fromhex("cd" * 32)]
+            _, liquidity, _ = calculate_combined_metrics(vaults)
+            self.assertEqual(liquidity, 160_000)
 
     ADAPTER = "0x" + "33" * 20
 

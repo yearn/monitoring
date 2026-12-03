@@ -25,6 +25,30 @@ def _state(market_id: str, **overrides: int) -> MarketGovernanceState:
 
 
 class TestMorphoV1GovernanceAlerts(unittest.TestCase):
+    def test_discovers_pending_caps_from_decoded_config_type(self) -> None:
+        """Recover unqueued cap targets and skip other pending config types."""
+        market_id = "0x" + "ab" * 32
+        response = {
+            "vaultByAddress": {
+                "state": {
+                    "pendingConfigs": {
+                        "items": [
+                            {"decodedData": {"__typename": "VaultSetGuardianPendingData"}},
+                            {
+                                "decodedData": {
+                                    "__typename": "VaultSetCapPendingData",
+                                    "market": {"marketId": market_id},
+                                }
+                            },
+                        ]
+                    }
+                }
+            }
+        }
+        with patch.object(governance, "execute_graphql", return_value=response) as execute:
+            self.assertEqual(governance.fetch_pending_cap_market_ids(VAULT, Chain.MAINNET), [market_id])
+        self.assertNotIn("functionName", execute.call_args.args[0])
+
     def test_new_pending_cap_alert_uses_shared_market_metadata(self) -> None:
         state = _state("0x" + "ab" * 32)
         diff = VaultDiff()

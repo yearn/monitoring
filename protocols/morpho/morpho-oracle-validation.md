@@ -24,11 +24,11 @@ Use this when adding or checking a row in `morpho/markets.py`: resolve the **ora
 
 Endpoint: `POST https://api.morpho.org/graphql` with `Content-Type: application/json`.
 
-Minimal query (inline `uniqueKey` and `chainId`):
+Minimal query (inline `marketId` and `chainId`):
 
 ```json
 {
-  "query": "{ marketByUniqueKey(uniqueKey: \"0xYOUR_KEY\", chainId: 1) { loanAsset { symbol address } collateralAsset { symbol address } lltv oracle { address } } }"
+  "query": "{ marketById(marketId: \"0xYOUR_KEY\", chainId: 1) { loanAsset { symbol address } collateralAsset { symbol address } lltv oracle { address } } }"
 }
 ```
 
@@ -153,13 +153,13 @@ If `cast` reverts on `BASE_FEED_1()(address)"`, the contract may be a different 
 import json, urllib.request
 
 
-def market_by_unique_key(unique_key: str, chain_id: int) -> dict:
+def market_by_id(market_id: str, chain_id: int) -> dict:
     body = {
         "query": (
-            '{ marketByUniqueKey(uniqueKey: "%s", chainId: %d) '
+            '{ marketById(marketId: "%s", chainId: %d) '
             "{ loanAsset { symbol address } collateralAsset { symbol address } lltv oracle { address } } }"
         )
-        % (unique_key, chain_id)
+        % (market_id, chain_id)
     }
     req = urllib.request.Request(
         "https://api.morpho.org/graphql",
@@ -170,7 +170,7 @@ def market_by_unique_key(unique_key: str, chain_id: int) -> dict:
         data = json.loads(r.read())
     if "errors" in data:
         raise RuntimeError(data["errors"])
-    return data["data"]["marketByUniqueKey"]
+    return data["data"]["marketById"]
 ```
 
 ## References

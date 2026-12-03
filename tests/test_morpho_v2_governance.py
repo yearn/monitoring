@@ -3,11 +3,13 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 from eth_abi import encode as abi_encode
+from hexbytes import HexBytes
 from web3 import Web3
 
 from protocols.morpho import governance_v2
 from protocols.morpho._alerts import LOSS_PREFIX
-from protocols.morpho._shared import MorphoV2MonitoringError
+from protocols.morpho._shared import ABI_VAULT_V2, MorphoV2MonitoringError
+from protocols.morpho.config import VaultConfig
 from protocols.morpho.governance_v2 import PendingConfig, V2GovernanceSnapshot
 from protocols.morpho.v2_decoders import submit_data_key
 from utils.alert import AlertSeverity
@@ -379,6 +381,54 @@ class TestMorphoV2GovernanceFetch(unittest.TestCase):
             self.assertRaisesRegex(MorphoV2MonitoringError, "omitted configured Vault V2 governance"),
         ):
             governance_v2.fetch_governance_snapshots()
+
+    def test_recovers_exact_calldata_for_pending_operations_in_one_transaction(self) -> None:
+        """Keep same-deadline operations distinct and ignore resolved submissions and other vaults."""
+        vault = Web3.to_checksum_address(VAULT)
+        other_vault = Web3.to_checksum_address(A1)
+        deadline = 1_800_000_000
+        tx_hash = "0x" + "12" * 32
+        block = 99
+        add = _build("addAdapter(address)", ["address"], [A1])
+        remove = _build("removeAdapter(address)", ["address"], [A1]) + b"\x00"
+        resolved = _build("removeAdapter(address)", ["address"], [VAULT])
+        config = VaultConfig("Example", vault, 1)
+        pending = {"items": [{"validAt": deadline, "txHash": tx_hash}] * 2, "pageInfo": {"countTotal": 2}}
+        item = {"address": vault, "pendingConfigs": pending}
+
+        logs = []
+        for index, (address, data) in enumerate([(vault, add), (vault, remove), (vault, resolved), (other_vault, add)]):
+            logs.append(
+                {
+                    "address": address,
+                    "topics": [Web3.keccak(text="Submit(bytes4,bytes,uint256)"), HexBytes(data[:4].ljust(32, b"\x00"))],
+                    "data": HexBytes(abi_encode(["bytes", "uint256"], [data, deadline])),
+                    "logIndex": index,
+                    "transactionIndex": 0,
+                    "transactionHash": HexBytes(tx_hash),
+                    "blockHash": HexBytes("0x" + "23" * 32),
+                    "blockNumber": block,
+                }
+            )
+        client = MagicMock()
+        client.eth.contract.return_value.events = Web3().eth.contract(address=vault, abi=ABI_VAULT_V2).events
+        client.eth.block_number = block
+        client.execute_batch.side_effect = [[{"logs": logs, "blockNumber": block}], [deadline, deadline, 0]]
+        with (
+            patch.object(governance_v2, "VAULTS_V2_BY_CHAIN", {Chain.MAINNET: (config,)}),
+            patch.object(governance_v2, "execute_graphql", return_value={"vaultV2s": {"items": [item]}}),
+            patch.object(governance_v2.ChainManager, "get_client", return_value=client),
+        ):
+            snapshots = governance_v2.fetch_governance_snapshots()
+
+        client.eth.get_transaction_receipt.assert_called_once_with(tx_hash)
+        self.assertEqual(
+            snapshots[Chain.MAINNET][0].pending_configs,
+            [
+                PendingConfig(deadline, "addAdapter", add, tx_hash),
+                PendingConfig(deadline, "removeAdapter", remove, tx_hash),
+            ],
+        )
 
 
 if __name__ == "__main__":
