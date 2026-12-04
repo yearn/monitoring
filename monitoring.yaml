@@ -191,7 +191,7 @@ protocols:
           or assets update stale >50h with at least $10k mirrored value. Liquidity
           transfers alone do not trigger loss alerts.
       - name: "Timelock"
-        description: "Longtimelock and Shorttimelock events via Envio"
+        description: "Long and short timelock events via Envio, with farm deposit routes, caps, and funding for registrations"
 
   lido:
     display_name: "Lido"

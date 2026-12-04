@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from utils.calldata.decoder import DecodedCall
 from utils.erc20_metadata import ERC20Metadata
-from utils.llm import infinifi_farm_context
+from utils.llm import infinifi_farm_context, infinifi_farm_registration
 from utils.llm.infinifi_farm_context import (
     AssetEnableContext,
     PendleDiscountContext,
@@ -15,6 +15,9 @@ from utils.llm.infinifi_farm_context import (
     format_infinifi_farm_prompt,
     resolve_infinifi_farm_context,
 )
+from utils.llm.infinifi_farm_registration import FarmRegistrationContext
+from utils.llm.protocol_context import resolve_protocol_context
+from utils.llm.yearn_v3_context import MAX_UINT256, StrategyState, YearnV3VaultContext
 
 ACCOUNTING = "0x7A5C5dbA4fbD0e1e1A2eCDBe752fAe55f6E842B3"
 SWAP_FARM = "0x90787c1b99F47EFfEE0db0aB9D4e33CdC3e6bFa7"
@@ -248,6 +251,190 @@ class TestGuards(unittest.TestCase):
             patch.object(infinifi_farm_context.ChainManager, "get_client", return_value=_Client({})),
         ):
             self.assertEqual(resolve_infinifi_farm_context("infinifi", 1, [(SWAP_FARM, PAIR)]), [])
+
+
+class TestFarmRegistration(unittest.TestCase):
+    """Cover the registration-only alert that originally omitted funding and caps."""
+
+    def test_registration_reads_vault_route_and_effective_limits(self) -> None:
+        """A saturated nominal cap and a practical lender cap appear as distinct facts."""
+        farm = "0xf4Fb7232840C477e77EC455E955F7811Ea56A721"
+        vault = "0x495A949d8b37AcCC28607CaFd02Cb600d9D90bfe"
+        first = "0xf57cC63fcFE95c4063bd15110bD581846a43479D"
+        second = "0x08293f210A0ad93CE3C5f11809E43AbA8007F88f"
+        lender = "0xd3e15f39a381620c1400cebd06cf92ad100e0071"
+        downstream = "0x182863131f9a4630ff9e27830d945b1413e347e8"
+        wrapper = "0xA188EEC8F81263234dA3622A406892F3D630f98c"
+        collateral = "0xDBDC1Ef57537E34680B898E1FEBD3D68c7389bCB"
+        vault_meta = ERC20Metadata("yvFlexInfiniFiUSDC", 6, "Flex InfiniFi USDC yVault")
+        yearn = YearnV3VaultContext(
+            vault_address=vault,
+            name="Flex InfiniFi USDC yVault",
+            symbol=vault_meta.symbol,
+            api_version="3.0.4",
+            asset_address=USDC,
+            asset_symbol="USDC",
+            asset_decimals=6,
+            total_assets=0,
+            total_debt=0,
+            total_idle=0,
+            is_shutdown=False,
+            deposit_limit=10**29,
+            minimum_total_idle=0,
+            use_default_queue=False,
+            default_queue=(
+                StrategyState(first, "USDC to yvUSDS-1 Depositor", 1, 0, 10**28),
+                StrategyState(second, "Flex siUSD/USDC Lender", 1, 0, 10**28),
+            ),
+            other_strategies=(),
+            auto_allocate=True,
+        )
+        reads = {
+            (farm, "assetToken()", ()): USDC,
+            (farm, "cap()", ()): MAX_UINT256,
+            (farm, "assets()", ()): 0,
+            (USDC, "balanceOf(address)", (farm,)): 0,
+            (USDC, "totalSupply()", ()): 45_446_292_996 * E6,
+            (farm, "vault()", ()): vault,
+            (vault, "asset()", ()): USDC,
+            (vault, "totalAssets()", ()): 0,
+            (vault, "maxDeposit(address)", (farm,)): 10**29,
+            (first, "maxDeposit(address)", (vault,)): 75_377_411 * E6,
+            (first, "VAULT()", ()): downstream,
+            (first, "LITE_PSM_WRAPPER()", ()): wrapper,
+            (second, "maxDeposit(address)", (vault,)): 1_739_570 * E6,
+            (second, "LENDER()", ()): lender,
+            (second, "COLLATERAL()", ()): collateral,
+        }
+        for address, signature, result in (
+            (downstream, "name()", "USDS-1 yVault"),
+            (lender, "name()", "Flex siUSD/USDC Lender"),
+            (lender, "asset()", USDC),
+            (lender, "depositLimit()", 2_000_000 * E6),
+            (collateral, "symbol()", "siUSD"),
+        ):
+            reads[(address, signature, ())] = result
+        normalized_reads = {(a.lower(), sig, args): value for (a, sig, args), value in reads.items()}
+        call = _call("addFarms", ("uint256", 2), ("address[]", [farm]))
+        with (
+            patch.object(infinifi_farm_context.ChainManager, "get_client", return_value=_Client({})),
+            patch.object(
+                infinifi_farm_registration,
+                "call_view",
+                side_effect=lambda _c, a, sig, _t, args=(): normalized_reads.get((a.lower(), sig, args)),
+            ),
+            patch.object(
+                infinifi_farm_registration,
+                "fetch_erc20_metadata",
+                side_effect=lambda _c, a: {**METADATA, vault: vault_meta}.get(a),
+            ),
+            patch.object(infinifi_farm_registration, "read_yearn_v3_vault_context", return_value=yearn),
+        ):
+            context = resolve_protocol_context("INFINIFI", 1, [(REGISTRY, call)])
+
+        for expected in (
+            "registration itself moves no funds",
+            "Farm cap = unlimited (max uint256)",
+            "Farm reported assets = 0 USDC",
+            "Destination vault totalAssets = 0 USDC",
+            "vault configured deposit limit = effectively unlimited (above the entire USDC supply)",
+            "maxDeposit for the farm = effectively unlimited (above the entire USDC supply)",
+            "configured max debt effectively unlimited (above the entire USDC supply)",
+            "Deposits go to first strategy USDC to yvUSDS-1 Depositor",
+            "downstream destination USDS-1 yVault",
+            "current debt 0 USDC",
+            "downstream lender deposit cap 2,000,000 USDC",
+            "current room for this vault (strategy maxDeposit) 1,739,570 USDC",
+        ):
+            self.assertIn(expected, context.prompt)
+        self.assertNotIn("Configured farm duration()", context.prompt)
+        self.assertIn(vault, context.addresses)
+        self.assertIn(collateral, context.addresses)
+        self.assertEqual(context.labels[collateral], "siUSD")
+        self.assertEqual(context.labels[wrapper], "LitePSM wrapper")
+        self.assertNotIn("100,000,000,000,000,000,000,000", context.prompt)
+
+    def test_failed_cap_read_is_distinct_from_zero(self) -> None:
+        """Keep known balances when another farm getter is unavailable."""
+        reads = {"assetToken()": USDC, "assets()": 0}
+        with (
+            patch.object(infinifi_farm_context.ChainManager, "get_client", return_value=_Client({})),
+            patch.object(
+                infinifi_farm_registration, "call_view", side_effect=lambda _c, _a, sig, _t, *_: reads.get(sig)
+            ),
+            patch.object(infinifi_farm_registration, "fetch_erc20_metadata", return_value=METADATA[USDC]),
+        ):
+            (context,) = resolve_infinifi_farm_context("INFINIFI", 1, [(REGISTRY, ADD_FARM)])
+        prompt = format_infinifi_farm_prompt([context])
+        self.assertIn("Farm reported assets = 0 USDC", prompt)
+        self.assertNotIn("Farm cap =", prompt)
+
+    def test_one_unreadable_farm_keeps_the_others(self) -> None:
+        """A multi-farm addFarms states the registration semantics once and skips only the failing farm."""
+        good, bad = SWAP_FARM, PENDLE_FARM
+        call = _call("addFarms", ("uint256", 1), ("address[]", [good, bad]))
+
+        def read(_client: object, _chain: int, farm: str) -> FarmRegistrationContext:
+            if farm == bad:
+                raise RuntimeError("rpc down")
+            return FarmRegistrationContext(farm, USDC, METADATA[USDC], cap=E6, assets=0, idle=0, vault=None)
+
+        with (
+            patch.object(infinifi_farm_context.ChainManager, "get_client", return_value=_Client({})),
+            patch.object(infinifi_farm_context, "read_farm_registration", side_effect=read),
+        ):
+            contexts = resolve_infinifi_farm_context("INFINIFI", 1, [(REGISTRY, call)])
+        self.assertEqual([context.farm for context in contexts], [good])
+        prompt = format_infinifi_farm_prompt([*contexts, *contexts])
+        self.assertEqual(prompt.count("registration itself moves no funds"), 1)
+        self.assertEqual(prompt.count("Farm cap = 1 USDC"), 2)
+
+    def test_add_farms_on_another_registry_still_registers_the_farm(self) -> None:
+        """Batch state follows any addFarms, while enrichment reads only the known registry."""
+        other_registry = "0x2222222222222222222222222222222222222222"
+        with patch.object(infinifi_farm_context, "read_farm_registration") as read:
+            (context,) = _resolve([(other_registry, ADD_FARM), (PENDLE_FARM, DISCOUNT)])
+        read.assert_not_called()
+        self.assertIn("the farm is registered in FarmRegistry", format_infinifi_farm_prompt([context]))
+
+
+class TestRegistrationYearnLimits(unittest.TestCase):
+    """Yearn limits that would read as uncapped or open when they are not."""
+
+    def _prompt(self, *, deposit_limit: int = 10 * E6, is_shutdown: bool = False) -> str:
+        yearn = YearnV3VaultContext(
+            vault_address=SWAP_FARM,
+            name="Vault",
+            symbol="yvUSDC",
+            api_version="3.0.4",
+            asset_address=USDC,
+            asset_symbol="USDC",
+            asset_decimals=6,
+            total_assets=0,
+            total_debt=0,
+            total_idle=0,
+            is_shutdown=is_shutdown,
+            deposit_limit=deposit_limit,
+            minimum_total_idle=0,
+            use_default_queue=False,
+            default_queue=(),
+            other_strategies=(),
+            auto_allocate=True,
+        )
+        context = FarmRegistrationContext(
+            PENDLE_FARM, USDC, METADATA[USDC], cap=None, assets=None, idle=None, vault=SWAP_FARM, yearn_vault=yearn
+        )
+        return context.prompt_line()
+
+    def test_max_deposit_limit_is_not_reported_as_uncapped(self) -> None:
+        prompt = self._prompt(deposit_limit=MAX_UINT256)
+        self.assertNotIn("configured deposit limit = unlimited", prompt)
+        self.assertIn("deposit_limit_module", prompt)
+
+    def test_shut_down_vault_has_no_deposit_route(self) -> None:
+        prompt = self._prompt(is_shutdown=True)
+        self.assertIn("SHUT DOWN: deposits into it revert", prompt)
+        self.assertNotIn("auto_allocate", prompt)
 
 
 if __name__ == "__main__":

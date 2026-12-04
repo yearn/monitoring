@@ -102,6 +102,8 @@ Governance monitoring will be monitored via Tenderly alerts on the following add
 
 For RWA escrow governance calls, the linked AI report resolves the owning farm, accounting asset, normalized `totalAssets`, custody (the off-chain receiver, or a router's `externalCall` whitelist) and keeper into a deterministic `Protocol Context` section. `setRate` is rendered as annual percentages, `governanceUpdateTotalAssets` as the profit or loss it books, and `setWhitelist` with the router's balance of any whitelisted token. Outland `govReceive` / `processMessage` messages are decoded against the source chain's vault report.
 
+For `FarmRegistry.addFarms`, alert summaries include the farm's deposit asset, current funding and caps when readable. For ERC-4626 farms, the context also reads the destination vault and its deposit capacity. Yearn V3 destinations include their configured strategy order, current debt and practical deposit limits. These are current balances and settings. The registration call itself moves no funds.
+
 **Deployer Address**:
 
 - `0xdecaDAc8778D088A30eE811b8Cc4eE72cED9Bf22`
