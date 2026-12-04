@@ -27,6 +27,7 @@ ORACLE = "0x168DF792845BA1bd80d485399de63a4110b03242"
 USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
 PEER = "0x1111111111111111111111111111111111111111"
 NEW_PEER = "0x2222222222222222222222222222222222222222"
+NOW = 1_796_385_143
 
 
 def _call(name: str, *params: tuple[str, object]) -> DecodedCall:
@@ -70,18 +71,38 @@ class TestFarmType(unittest.TestCase):
         self.assertIn("farm type 2 = FarmTypes.MATURITY", prompt)
         self.assertIn("rolling now + duration notice period", prompt)
 
-    def test_maturity_farm_terms_are_read(self) -> None:
-        """A perpetual farm's maturity() is now + duration; the old note called the principal locked."""
+    def _terms_prompt(self, reads: dict[str, object]) -> tuple[FarmTypeContext, str]:
+        """Resolve an addFarms MATURITY call whose farm answers only the getters in ``reads``."""
         call = _call("addFarms", ("uint256", 2), ("address[]", (FARM,)))
         client = MagicMock()
-        farm = client.get_contract.return_value.functions
-        farm.duration.return_value.call.return_value = 2_419_200
-        farm.perpetual.return_value.call.return_value = True
-        with patch.object(infinifi_outland_context.ChainManager, "get_client", return_value=client):
+        client.eth.get_block.return_value = {"number": 100, "timestamp": NOW}
+        with (
+            patch.object(infinifi_outland_context.ChainManager, "get_client", return_value=client),
+            patch.object(
+                infinifi_outland_context,
+                "call_view",
+                side_effect=lambda _c, _a, sig, _t, block=None: reads.get(sig) if block == 100 else None,
+            ),
+        ):
             (context,) = resolve_outland_context("infinifi", 1, [(REGISTRY, call)])
         assert isinstance(context, FarmTypeContext)
-        self.assertEqual(context.maturity_terms, ((FARM, 2_419_200, True),))
-        self.assertIn("perpetual, rolling 28-day notice period", format_outland_prompt([context]))
+        return context, format_outland_prompt([context])
+
+    def test_maturity_farm_terms_are_read(self) -> None:
+        """A perpetual farm's maturity() is now + duration; the old note called the principal locked."""
+        _, prompt = self._terms_prompt({"duration()": 2_419_200, "perpetual()": True, "maturity()": NOW + 2_419_200})
+        self.assertIn("rolling 28-day notice period (maturity() = now + 2,419,200s; perpetual() = true)", prompt)
+
+    def test_rolling_maturity_without_perpetual_getter(self) -> None:
+        """ERC4626FarmWithMaturity has no perpetual(); maturity() = now + duration still shows the notice period."""
+        context, prompt = self._terms_prompt({"duration()": 604_800, "maturity()": NOW + 604_800})
+        self.assertIsNone(context.maturity_terms[0].perpetual)
+        self.assertIn("rolling 7-day notice period", prompt)
+        self.assertIn("no perpetual() getter", prompt)
+
+    def test_fixed_maturity_shows_the_date(self) -> None:
+        _, prompt = self._terms_prompt({"duration()": 604_800, "perpetual()": False, "maturity()": 1_796_860_800})
+        self.assertIn("fixed maturity() at unix time 1796860800 (2026-12-10 00:00 UTC)", prompt)
 
     def test_unknown_farm_type_is_flagged(self) -> None:
         context = FarmTypeContext(REGISTRY, "addFarms", 7, (FARM,))

@@ -21,15 +21,17 @@ getters their verified ABI exposes, and reads the surrounding state on-chain.
 """
 
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from decimal import Decimal
 
 from eth_utils import to_checksum_address
 
 from utils.calldata.decoder import DecodedCall
 from utils.chains import Chain
+from utils.eth_view import call_view
 from utils.llm.abi_exposure import exposes
 from utils.logger import get_logger
-from utils.web3_wrapper import ChainManager
+from utils.web3_wrapper import ChainManager, Web3Client
 
 logger = get_logger("utils.llm.infinifi_outland_context")
 
@@ -60,10 +62,6 @@ _CONNECTOR_CHAIN_CALLS = {"enableChainAsset", "disableChainAsset", "setCctpDomai
 _ADDRESS_OUT = [{"name": "", "type": "address"}]
 _UINT_OUT = [{"name": "", "type": "uint256"}]
 
-_MATURITY_ABI = [
-    {"name": name, "type": "function", "stateMutability": "view", "inputs": [], "outputs": [{"name": "", "type": kind}]}
-    for name, kind in (("duration", "uint256"), ("perpetual", "bool"))
-]
 _MIN_DELAY_ABI = [
     {"name": "getMinDelay", "type": "function", "stateMutability": "view", "inputs": [], "outputs": _UINT_OUT}
 ]
@@ -111,6 +109,51 @@ _CONNECTOR_ABI = [
 
 
 @dataclass(frozen=True)
+class MaturityTerms:
+    """A MATURITY farm's withdrawal terms, each getter read on its own at one block.
+
+    ``ERC4626FarmWithMaturity`` has ``duration()`` and ``maturity()`` but no ``perpetual()``,
+    so a missing getter drops only its own fact.
+    """
+
+    farm: str
+    duration: int | None
+    maturity: int | None
+    perpetual: bool | None
+    block_timestamp: int | None
+
+    @property
+    def rolling(self) -> bool | None:
+        """Whether maturity() rolls forward as now + duration; None when the reads cannot tell."""
+        if self.perpetual is not None:
+            return self.perpetual
+        if self.duration is None or self.maturity is None or self.block_timestamp is None:
+            return None
+        return self.maturity == self.block_timestamp + self.duration
+
+    def describe(self) -> str | None:
+        """One prompt line for the terms, or None when nothing was readable."""
+        if self.rolling and self.duration is not None:
+            source = (
+                "perpetual() = true"
+                if self.perpetual
+                else "no perpetual() getter; maturity() equals block time + duration()"
+            )
+            return (
+                f"{self.farm}: rolling {self.duration / 86400:g}-day notice period "
+                f"(maturity() = now + {self.duration:,}s; {source})"
+            )
+        if self.rolling is False and self.maturity is not None:
+            date = datetime.fromtimestamp(self.maturity, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            return f"{self.farm}: fixed maturity() at unix time {self.maturity} ({date})"
+        if self.duration is not None:
+            return f"{self.farm}: duration() = {self.duration:,}s; fixed or rolling maturity could not be determined"
+        if self.maturity is not None:
+            return f"{self.farm}: maturity() = unix time {self.maturity}; duration() unavailable"
+        return None
+
+
+@dataclass(frozen=True)
 class FarmTypeContext:
     """A FarmRegistry farm-type number resolved to its FarmTypes name."""
 
@@ -118,20 +161,12 @@ class FarmTypeContext:
     function_name: str
     farm_type: int
     farms: tuple[str, ...]
-    # (farm, duration seconds, perpetual) for MATURITY farms whose terms could be read.
-    maturity_terms: tuple[tuple[str, int, bool], ...] = ()
+    # Withdrawal terms of the MATURITY farms being added.
+    maturity_terms: tuple[MaturityTerms, ...] = ()
 
     def terms_lines(self) -> list[str]:
         """Each MATURITY farm's notice terms, since perpetual farms roll their maturity forward."""
-        lines = []
-        for farm, duration, perpetual in self.maturity_terms:
-            if perpetual:
-                lines.append(
-                    f"{farm}: perpetual, rolling {duration / 86400:g}-day notice period (maturity() = now + {duration:,}s)"
-                )
-            else:
-                lines.append(f"{farm}: fixed maturity at unix time {duration}")
-        return lines
+        return [line for terms in self.maturity_terms if (line := terms.describe())]
 
     @property
     def addresses(self) -> list[str]:
@@ -357,19 +392,43 @@ def _farm_type_context(target: str, call: DecodedCall) -> FarmTypeContext | None
     )
 
 
+def _read_maturity_terms(client: Web3Client, farm: str, block: int, timestamp: int) -> MaturityTerms:
+    """Read a MATURITY farm's terms at one block, tolerating each missing getter.
+
+    Args:
+        client: Chain client to read through.
+        farm: The farm being added.
+        block: Block to pin every read to, so maturity() and the timestamp agree.
+        timestamp: That block's timestamp.
+
+    Returns:
+        The readable terms; unreadable getters are None.
+    """
+    duration = call_view(client, farm, "duration()", "uint256", block=block)
+    maturity = call_view(client, farm, "maturity()", "uint256", block=block)
+    perpetual = call_view(client, farm, "perpetual()", "bool", block=block)
+    return MaturityTerms(
+        farm=farm,
+        duration=duration if isinstance(duration, int) else None,
+        maturity=maturity if isinstance(maturity, int) else None,
+        perpetual=perpetual if isinstance(perpetual, bool) else None,
+        block_timestamp=timestamp,
+    )
+
+
 def _with_maturity_terms(chain_id: int, context: FarmTypeContext) -> FarmTypeContext:
-    """Read duration/perpetual for added MATURITY farms; farms without the getters are skipped."""
+    """Read the withdrawal terms of added MATURITY farms; unreadable getters are left out."""
     if context.farm_type != 2 or context.function_name != "addFarms":
         return context
-    terms = []
     try:
         client = ChainManager.get_client(Chain.from_chain_id(chain_id))
-        for farm in context.farms:
-            contract = client.get_contract(farm, _MATURITY_ABI)
-            terms.append((farm, int(contract.functions.duration().call()), bool(contract.functions.perpetual().call())))
+        block = client.eth.get_block("latest")
+        number, timestamp = int(block["number"]), int(block["timestamp"])
     except Exception as error:  # noqa: BLE001 - terms are enrichment; the farm type still renders
         logger.info("Outland maturity terms unavailable: %s", error)
-    return replace(context, maturity_terms=tuple(terms))
+        return context
+    terms = tuple(_read_maturity_terms(client, farm, number, timestamp) for farm in context.farms)
+    return replace(context, maturity_terms=terms)
 
 
 def _message_context(chain_id: int, target: str, call: DecodedCall) -> OutlandMessageContext | None:
