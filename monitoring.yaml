@@ -172,6 +172,7 @@ protocols:
       - protocols/infinifi/l2_vaults.py
       - protocols/infinifi/losses.py
       - protocols/infinifi/pendle.py
+      - protocols/infinifi/junior.py
     monitors:
       - name: "Liquid Coverage"
         description: "Sum of liquid-farm liquidity() / iUSD outside locking and unwinding <10% (HIGH), or liquidity <5% of on-chain TVL for 7 days (HIGH, no emergency dispatch)"
@@ -185,8 +186,8 @@ protocols:
         description: "Farm allocation ratio change >30% vs prior run"
       - name: "Farm Activation"
         description: "Farm previously at 0 ratio moves above 3% of TVL"
-      - name: "Junior TVL Coverage"
-        description: "Junior TVL <50% of risky farm exposure; re-armed after a monitoring gap >3 hours"
+      - name: "Junior Floor"
+        description: "4-week slashable junior below 30% of RWA escrow book or 50% of the largest issuer (HIGH, no emergency dispatch). A single unwind above $500k, or more than 10% of junior unwinding within 7 days, alerts separately. Re-armed after a monitoring gap >3 hours"
       - name: "L2 Vault Reports"
         description: >-
           Finalized assets update books a farm-share value loss >50% and at least $10k,
