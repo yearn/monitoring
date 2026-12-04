@@ -4,6 +4,7 @@ from math import isfinite
 from web3 import Web3
 
 from protocols.infinifi.liquidity import check_liquid_coverage, fetch_liquid_snapshot
+from protocols.infinifi.redemptions import check_redemption_queue, fetch_redemption_queue
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.cache import (
@@ -295,6 +296,16 @@ def main():
                 clear_breach_state(cache_key_backing)
 
         # Alert 5: Pending redemptions too high relative to liquid reserves
+        try:
+            queue_length, pending_claims, enqueued = fetch_redemption_queue(client, supply_block_number)
+            check_redemption_queue(queue_length, pending_claims, enqueued)
+        except Exception as error:
+            logger.error("Redemption queue read failed: %s", error)
+            send_error_message(
+                f"Infinifi redemption queue read failed at block {supply_block_number}: {error}",
+                PROTOCOL,
+            )
+
         if onchain_liquidity is not None and pending_redemptions >= 0:
             cache_key_redemption = f"{PROTOCOL}_redemption_pressure_breach"
             if onchain_liquidity > 0:
