@@ -168,13 +168,13 @@ class TestRendering(unittest.TestCase):
 class TestResolve(unittest.TestCase):
     """The adapter keys on call shape, not protocol, and never blocks an alert."""
 
-    @patch.object(yearn_v3_context, "_read_vault_context")
+    @patch.object(yearn_v3_context, "read_yearn_v3_vault_context")
     def test_ignores_unrelated_calls_without_rpc(self, mock_read: MagicMock) -> None:
         calls = [(VAULT, _call("setOwner", ["address"], [PEER]))]
         self.assertEqual(resolve_yearn_v3_context("aave", 1, calls), [])
         mock_read.assert_not_called()
 
-    @patch.object(yearn_v3_context, "_read_vault_context")
+    @patch.object(yearn_v3_context, "read_yearn_v3_vault_context")
     def test_groups_calls_per_vault_for_any_protocol(self, mock_read: MagicMock) -> None:
         mock_read.return_value = _context([ADD_LOOPER, CAP_LOOPER])
         calls = [(VAULT, ADD_LOOPER), (VAULT, CAP_LOOPER)]
@@ -183,7 +183,7 @@ class TestResolve(unittest.TestCase):
         self.assertEqual(len(context.proposal_lines()), 2)
         mock_read.assert_called_once_with(1, VAULT, [ADD_LOOPER, CAP_LOOPER], queue_limits=False)
 
-    @patch.object(yearn_v3_context, "_read_vault_context", side_effect=RuntimeError("rpc down"))
+    @patch.object(yearn_v3_context, "read_yearn_v3_vault_context", side_effect=RuntimeError("rpc down"))
     def test_read_failure_is_swallowed(self, _mock_read: MagicMock) -> None:
         self.assertEqual(resolve_yearn_v3_context("yearn", 1, [(VAULT, ADD_LOOPER)]), [])
 
@@ -201,14 +201,14 @@ class TestReadVaultContext(unittest.TestCase):
     def test_non_v3_vault_is_skipped(self, mock_cm: MagicMock) -> None:
         # A V2 vault answers apiVersion() with 0.4.x.
         mock_cm.get_client.return_value = _client([["0.4.6", WETH, "yvWETH", "yvWETH", 0, 0, 0, [], False]])
-        self.assertIsNone(yearn_v3_context._read_vault_context(1, VAULT, [ADD_LOOPER]))
+        self.assertIsNone(yearn_v3_context.read_yearn_v3_vault_context(1, VAULT, [ADD_LOOPER]))
 
     @patch.object(yearn_v3_context, "ChainManager")
     def test_non_vault_target_is_skipped(self, mock_cm: MagicMock) -> None:
         client = _client([])
         client.execute_batch.side_effect = ValueError("execution reverted")
         mock_cm.get_client.return_value = client
-        self.assertIsNone(yearn_v3_context._read_vault_context(1, VAULT, [ADD_LOOPER]))
+        self.assertIsNone(yearn_v3_context.read_yearn_v3_vault_context(1, VAULT, [ADD_LOOPER]))
 
     @patch.object(yearn_v3_context, "_read_strategy_details")
     @patch.object(yearn_v3_context, "fetch_erc20_metadata")
@@ -228,7 +228,7 @@ class TestReadVaultContext(unittest.TestCase):
         mock_meta.side_effect = lambda _chain, address: names.get(address, ERC20Metadata("ysWETH", 18, "Looper"))
         mock_details.return_value = {"asset": WETH, "total_assets": 5 * E18, "is_vault": False, "sub_strategies": ()}
 
-        context = yearn_v3_context._read_vault_context(1, VAULT, [ADD_LOOPER, CAP_LOOPER])
+        context = yearn_v3_context.read_yearn_v3_vault_context(1, VAULT, [ADD_LOOPER, CAP_LOOPER])
 
         assert context is not None
         self.assertEqual(context.asset_symbol, "WETH")
@@ -518,7 +518,7 @@ class TestDebtAllocatorRebalance(unittest.TestCase):
         patches = [
             patch.object(
                 yearn_v3_context,
-                "_read_vault_context",
+                "read_yearn_v3_vault_context",
                 side_effect=lambda _chain, vault, calls, queue_limits=False: replace(reads[vault], calls=tuple(calls)),
             ),
             patch.object(yearn_v3_context, "_allocator_losses", return_value={ALLOCATOR: 1}),
@@ -597,7 +597,7 @@ class TestInnerVaultOnlyHeld(unittest.TestCase):
             return replace(reads[vault], calls=tuple(calls), other_strategies=others)
 
         with (
-            patch.object(yearn_v3_context, "_read_vault_context", side_effect=read) as mock_read,
+            patch.object(yearn_v3_context, "read_yearn_v3_vault_context", side_effect=read) as mock_read,
             patch.object(yearn_v3_context, "_allocator_losses", return_value={ALLOCATOR: 1}),
             patch.object(yearn_v3_context, "_allocator_configs", return_value={}),
         ):
@@ -761,7 +761,7 @@ class TestInnerVaultLiquidityChanges(unittest.TestCase):
             return replace(reads[vault], calls=tuple(calls))
 
         with (
-            patch.object(yearn_v3_context, "_read_vault_context", side_effect=read),
+            patch.object(yearn_v3_context, "read_yearn_v3_vault_context", side_effect=read),
             patch.object(yearn_v3_context, "_allocator_losses", return_value={}),
             patch.object(yearn_v3_context, "_allocator_configs", return_value={}),
         ):

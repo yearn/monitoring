@@ -546,7 +546,7 @@ def _read_withdraw_limit(client: Any, address: str, vault: str) -> int | None:
     return int(assets) if isinstance(assets, int) else None
 
 
-def _read_vault_context(
+def read_yearn_v3_vault_context(
     chain_id: int, vault: str, calls: list[DecodedCall], queue_limits: bool = False
 ) -> YearnV3VaultContext | None:
     """Read a V3 vault's state and the strategies its calls touch; None if not a V3 vault.
@@ -970,7 +970,7 @@ def resolve_yearn_v3_context(
         try:
             # What each queue strategy can return is read whenever debt moves, for exit liquidity.
             moves = any(call.function_name == "update_debt" for call in calls)
-            context = _read_vault_context(chain_id, vault, calls, queue_limits=moves or vault.lower() in named)
+            context = read_yearn_v3_vault_context(chain_id, vault, calls, queue_limits=moves or vault.lower() in named)
         except Exception as error:  # noqa: BLE001 - enrichment must never block an alert
             logger.info("Yearn V3 context resolution failed for %s: %s", vault, error)
             continue
@@ -986,7 +986,7 @@ def resolve_yearn_v3_context(
             key = strategy.address.lower()
             if strategy.is_vault and key in named and key not in contexts and key not in support:
                 try:
-                    inner = _read_vault_context(chain_id, strategy.address, [], queue_limits=True)
+                    inner = read_yearn_v3_vault_context(chain_id, strategy.address, [], queue_limits=True)
                 except Exception as error:  # noqa: BLE001 - enrichment must never block an alert
                     logger.info("Yearn V3 inner vault read failed for %s: %s", strategy.address, error)
                     continue

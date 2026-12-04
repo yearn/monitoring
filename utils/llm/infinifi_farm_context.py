@@ -1,6 +1,7 @@
-"""Resolve Infinifi farm-configuration context: swap pairs, enabled assets, Pendle PT discounts.
+"""Resolve Infinifi farm registration and configuration context.
 
-Three calls reached the LLM with only their natspec, and each was misread:
+FarmRegistry registrations include current farm funding, caps, and vault routes.
+The other calls need context beyond their NatSpec:
 
 - ``SwapFarmV2.setPairConfig(tokenIn, tokenOut, cooldown, slippage)`` documents
   ``_slippage`` as "the maximum slippage tolerance (in WAD)", but the code
@@ -30,6 +31,7 @@ from utils.calldata.decoder import DecodedCall
 from utils.chains import Chain
 from utils.erc20_metadata import fetch_erc20_metadata
 from utils.llm.abi_exposure import exposes
+from utils.llm.infinifi_farm_registration import FarmRegistrationContext, read_farm_registration
 from utils.logger import get_logger
 from utils.web3_wrapper import ChainManager
 
@@ -260,7 +262,7 @@ class PendleDiscountContext:
         return "; ".join(parts) + "."
 
 
-FarmContext = SwapPairContext | AssetEnableContext | PendleDiscountContext
+FarmContext = SwapPairContext | AssetEnableContext | PendleDiscountContext | FarmRegistrationContext
 
 
 def _percent(wad: int) -> str:
@@ -428,11 +430,24 @@ class _Resolver:
             maturity_value=int(contract.ptToAssetsAtMaturity(total_pts).call()) if total_pts else 0,
         )
 
+    def register_farms(self, call: DecodedCall) -> list[FarmRegistrationContext]:
+        """Record the proposed registrations and read each farm independently."""
+        farms = _address_list(call, 1)
+        self.state.registered.update(farm.lower() for farm in farms)
+        maturity = _uint_param(call, 0) == 2
+        contexts = []
+        for farm in farms:
+            try:
+                context = read_farm_registration(self.client, self.chain_id, farm, maturity=maturity)
+            except Exception as error:  # noqa: BLE001 - one unreadable farm must not hide the rest
+                logger.info("Infinifi farm registration context unavailable for %s: %s", farm, error)
+                continue
+            if context is not None:
+                contexts.append(context)
+        return contexts
+
     def resolve(self, target: str, call: DecodedCall) -> FarmContext | None:
         name = call.function_name
-        if name == "addFarms":
-            self.state.registered.update(farm.lower() for farm in _address_list(call, 1))
-            return None
         if name == "setOracle":
             asset, oracle = _address_param(call, 0), _address_param(call, 1)
             if asset and oracle and oracle != ZERO_ADDRESS:
@@ -449,7 +464,7 @@ class _Resolver:
         return None
 
 
-# Calls this adapter explains; addFarms and setOracle only update the batch state.
+# Calls this adapter explains; setOracle only updates the batch state.
 _EXPLAINED = {"setPairConfig", "enableAssets", "setMaturityPTDiscount"}
 
 
@@ -461,13 +476,21 @@ def resolve_infinifi_farm_context(
     """Resolve farm-configuration context for an Infinifi alert on Ethereum, in batch order."""
     if protocol.lower() != PROTOCOL or chain_id != Chain.MAINNET.chain_id:
         return []
-    if not any(call.function_name in _EXPLAINED for _, call in targets_and_calls):
+    if not any(
+        call.function_name in _EXPLAINED
+        or (call.function_name == "addFarms" and target.lower() == FARM_REGISTRY.lower())
+        for target, call in targets_and_calls
+    ):
         return []
     resolver = _Resolver(chain_id)
     contexts: list[FarmContext] = []
     for target, call in targets_and_calls:
         try:
-            context = resolver.resolve(to_checksum_address(target), call)
+            address = to_checksum_address(target)
+            if address == FARM_REGISTRY and call.function_name == "addFarms":
+                contexts.extend(resolver.register_farms(call))
+                continue
+            context = resolver.resolve(address, call)
         except Exception as error:  # noqa: BLE001 - enrichment must never block an alert
             logger.info("Infinifi farm context failed for %s.%s: %s", target, call.function_name, error)
             continue
