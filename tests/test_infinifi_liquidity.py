@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from protocols.infinifi import liquidity
+from protocols.infinifi import liquidity, redemptions
 from protocols.infinifi import main as infinifi
 from protocols.infinifi.liquidity import LiquidSnapshot, check_liquid_coverage
 from utils.alert import AlertSeverity
@@ -31,7 +31,7 @@ def reserve_state(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     def write(_filename: str, key: str, value: object) -> None:
         state["values"][key] = value
 
-    for module in (infinifi, liquidity):
+    for module in (infinifi, liquidity, redemptions):
         monkeypatch.setattr(module, "get_fresh_last_value_for_key_from_file", fresh, raising=False)
         monkeypatch.setattr(module, "get_last_value_for_key_from_file", last, raising=False)
         monkeypatch.setattr(module, "write_last_value_with_timestamp_to_file", write, raising=False)
@@ -71,6 +71,7 @@ def run_main(
     else:
         chosen = snapshot or _snapshot("20000000", "80000000", "100000000", 23_456_789)
         monkeypatch.setattr(infinifi, "fetch_liquid_snapshot", lambda _client, _block: chosen)
+    monkeypatch.setattr(infinifi, "fetch_redemption_queue", lambda _client, _block: (0, 0, 0))
     infinifi.main()
     return client
 

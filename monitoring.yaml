@@ -166,20 +166,23 @@ protocols:
   infinifi:
     display_name: "Infinifi"
     description: "Infinifi iUSD reserves, backing, and farm monitoring"
-    cadence: "Hourly"
+    cadence: "Hourly; issuer prices daily"
     tasks:
       - protocols/infinifi/main.py
       - protocols/infinifi/l2_vaults.py
       - protocols/infinifi/losses.py
       - protocols/infinifi/pendle.py
       - protocols/infinifi/junior.py
+      - protocols/infinifi/escrow.py
+      - protocols/infinifi/access.py
+      - protocols/infinifi/issuer_prices.py
     monitors:
       - name: "Liquid Coverage"
         description: "Sum of liquid-farm liquidity() / iUSD outside locking and unwinding <10% (HIGH), or liquidity <5% of on-chain TVL for 7 days (HIGH, no emergency dispatch)"
       - name: "Backing Per iUSD"
         description: "On-chain Accounting.totalAssetsValue() / iUSD supply < 0.999, both read at the same block (CRITICAL); block included in alerts"
       - name: "Redemption Pressure"
-        description: "Pending redemptions / liquid reserves >80% (any pending with zero reserves); re-armed after a monitoring gap >3 hours"
+        description: "API pending redemptions / withdrawable liquidity >80%; re-armed after a monitoring gap >3 hours. A non-empty on-chain queue alerts separately"
       - name: "Large iUSD Mints"
         description: "totalSupply delta >5% vs a cached prior no older than 3 hours"
       - name: "Farm Allocation Shift"
@@ -201,6 +204,16 @@ protocols:
         description: "After 10 Dec 2026 maturity, PT still held 7 days later (MEDIUM) or farm assets drop >1% and $10k (HIGH, no emergency dispatch)"
       - name: "Timelock"
         description: "Long and short timelock events via Envio, with farm deposit routes, caps, and funding for registrations"
+      - name: "Escrow Balances"
+        description: "Decrease in a router escrow's position token (HIGH, no dispatch). Midas redemptions lower the balance too. TokensSent and TokensWithdrawn (MEDIUM). lastUpdatedAt older than 48h (MEDIUM)"
+      - name: "Issuer Prices"
+        description: "Daily. GDADF book more than 5% above its issuer price, or mF-ONE / New Silver 2 diverging by more than 2% (HIGH, no dispatch)"
+      - name: "Roles and Pause"
+        description: "Core role changes, pause/unpause, INFI mints, and a gateway locking-controller change. Critical roles do not emergency-dispatch. EmergencyWithdraw does (CRITICAL)"
+      - name: "Redemption Queue"
+        description: "RedeemController queue length or pending claims non-zero (MEDIUM), once per breach"
+      - name: "Team Safe"
+        description: "Queued transactions on the InfiniFi team Safe, via the Safe queue monitor"
 
   lido:
     display_name: "Lido"
