@@ -172,6 +172,8 @@ def test_state_round_trip_preserves_amounts_above_53_bits() -> None:
 def test_malformed_cache_is_refused() -> None:
     with pytest.raises(ValueError, match="unreadable"):
         decode_state("{")
+    with pytest.raises(ValueError, match="unreadable"):
+        decode_state('{"positions":[],"starts":[]}')
     assert decode_state(0).cursor == 0
 
 

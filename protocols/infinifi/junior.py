@@ -423,9 +423,9 @@ def decode_state(raw: object) -> JuniorState:
             for user, start, to_epoch in payload["positions"]
         }
         starts = [Start(int(timestamp), int(amount)) for timestamp, amount in payload["starts"]]
+        return JuniorState(int(payload["cursor"]), positions, starts)
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
         raise ValueError(f"InfiniFi junior cache is unreadable: {error}") from error
-    return JuniorState(int(payload["cursor"]), positions, starts)
 
 
 def _event_names() -> list[str]:
@@ -636,8 +636,6 @@ def main() -> None:
             unwinding.totalReceiptTokens().call(block_identifier=block_number)
         )
         books, secondary = read_books(client, block_number)
-        # Persist before alerting so a crash after the alert does not replay the same starts.
-        write_last_value_with_timestamp_to_file(cache_filename, _STATE_KEY, encode_state(state))
         logger.info(
             "Junior floor %s, junior %s, %s open unwinds, RWA book %s",
             usd(token_amount(floor_wei, 18)),
@@ -645,8 +643,11 @@ def main() -> None:
             len(state.positions),
             usd(sum((book.book_usd for book in books), start=Decimal(0))),
         )
+        # Alerts go out before the cursor moves. A crash during send leaves the
+        # cursor in place, so the next run scans the same events again.
         check_floor(token_amount(floor_wei, 18), books, secondary, epoch_start(current + FLOOR_HORIZON_WEEKS))
         check_flights(opened, state.starts, junior_wei, now)
+        write_last_value_with_timestamp_to_file(cache_filename, _STATE_KEY, encode_state(state))
     except Exception as error:
         logger.error("Junior floor failed: %s", error)
         send_error_message(f"Infinifi junior floor failed at block {block_number}: {error}", PROTOCOL)
