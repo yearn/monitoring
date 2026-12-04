@@ -294,6 +294,7 @@ class TestFarmRegistration(unittest.TestCase):
             (farm, "cap()", ()): MAX_UINT256,
             (farm, "assets()", ()): 0,
             (USDC, "balanceOf(address)", (farm,)): 0,
+            (USDC, "totalSupply()", ()): 45_446_292_996 * E6,
             (farm, "vault()", ()): vault,
             (vault, "asset()", ()): USDC,
             (vault, "totalAssets()", ()): 0,
@@ -336,7 +337,9 @@ class TestFarmRegistration(unittest.TestCase):
             "Farm cap = unlimited (max uint256)",
             "Farm reported assets = 0 USDC",
             "Destination vault totalAssets = 0 USDC",
-            "vault configured deposit limit = 100,000,000,000,000,000,000,000 USDC",
+            "vault configured deposit limit = effectively unlimited (above the entire USDC supply)",
+            "maxDeposit for the farm = effectively unlimited (above the entire USDC supply)",
+            "configured max debt effectively unlimited (above the entire USDC supply)",
             "Deposits go to first strategy USDC to yvUSDS-1 Depositor",
             "downstream destination USDS-1 yVault",
             "current debt 0 USDC",
@@ -348,6 +351,8 @@ class TestFarmRegistration(unittest.TestCase):
         self.assertIn(vault, context.addresses)
         self.assertIn(collateral, context.addresses)
         self.assertEqual(context.labels[collateral], "siUSD")
+        self.assertEqual(context.labels[wrapper], "LitePSM wrapper")
+        self.assertNotIn("100,000,000,000,000,000,000,000", context.prompt)
 
     def test_failed_cap_read_is_distinct_from_zero(self) -> None:
         """Keep known balances when another farm getter is unavailable."""

@@ -29,6 +29,23 @@ def _amount(raw: int, asset: ERC20Metadata | None) -> str:
     return format_asset_amount(raw, asset.decimals, asset.symbol) if asset else f"{raw:,} raw units"
 
 
+def _limit(raw: int, asset: ERC20Metadata | None, supply: int | None) -> str:
+    """Format a cap or capacity, naming one above the asset's whole supply as effectively unlimited.
+
+    Args:
+        raw: The limit in token units.
+        asset: Token metadata, when readable.
+        supply: The asset's ``totalSupply()``, when readable.
+
+    Returns:
+        The formatted limit; a placeholder such as ``10**29`` USDC reads as unlimited, not as a huge number.
+    """
+    if raw != MAX_UINT256 and supply and raw > supply:
+        symbol = asset.symbol if asset else "asset"
+        return f"effectively unlimited (above the entire {symbol} supply)"
+    return _amount(raw, asset)
+
+
 def _address(value: object) -> str | None:
     """Convert a decoded nonzero address to checksum form."""
     return to_checksum_address(value) if isinstance(value, str) and int(value, 16) else None
@@ -47,8 +64,16 @@ class StrategyRoute:
     psm_wrapper: str | None = None
     lender_cap: int | None = None
 
-    def describe(self, asset: ERC20Metadata | None) -> str:
-        """Describe only the routing and capacity supported by the reads."""
+    def describe(self, asset: ERC20Metadata | None, supply: int | None = None) -> str:
+        """Describe only the routing and capacity supported by the reads.
+
+        Args:
+            asset: The vault asset's metadata, when readable.
+            supply: The asset's total supply, to name placeholder limits as unlimited.
+
+        Returns:
+            Sentences joined by periods; empty when nothing was readable.
+        """
         parts = []
         if self.destination:
             name = f"{self.destination_name} " if self.destination_name else ""
@@ -59,9 +84,9 @@ class StrategyRoute:
             name = f"{self.collateral_symbol} " if self.collateral_symbol else ""
             parts.append(f"lending collateral {name}{self.collateral}")
         if self.lender_cap is not None:
-            parts.append(f"downstream lender deposit cap {_amount(self.lender_cap, asset)}")
+            parts.append(f"downstream lender deposit cap {_limit(self.lender_cap, asset, supply)}")
         if self.capacity is not None:
-            parts.append(f"current room for this vault (strategy maxDeposit) {_amount(self.capacity, asset)}")
+            parts.append(f"current room for this vault (strategy maxDeposit) {_limit(self.capacity, asset, supply)}")
         return ". ".join(parts)
 
 
@@ -81,6 +106,8 @@ class FarmRegistrationContext:
     vault_room: int | None = None
     yearn_vault: YearnV3VaultContext | None = None
     routes: tuple[StrategyRoute, ...] = ()
+    # The asset's totalSupply(): a limit above it is a placeholder, not a cap.
+    asset_supply: int | None = None
 
     @property
     def addresses(self) -> list[str]:
@@ -105,17 +132,18 @@ class FarmRegistrationContext:
                 labels[route.destination] = route.destination_name
             if route.collateral and route.collateral_symbol:
                 labels[route.collateral] = route.collateral_symbol
+            if route.psm_wrapper:
+                # The wrapper has no name(); the strategy's LITE_PSM_WRAPPER() getter identifies it.
+                labels[route.psm_wrapper] = "LitePSM wrapper"
         return labels
 
     def prompt_line(self) -> str:
         """Render the registration facts read for this farm."""
         token = f"{self.asset_meta.symbol} ({self.asset})" if self.asset_meta else self.asset
         lines = [f"FarmRegistry.addFarms registers {self.farm} for {token}."]
-        for label, amount in (
-            ("Farm cap", self.cap),
-            ("Farm reported assets", self.assets),
-            ("Farm idle balance", self.idle),
-        ):
+        if self.cap is not None:
+            lines.append(f"Farm cap = {self._limit(self.cap)}.")
+        for label, amount in (("Farm reported assets", self.assets), ("Farm idle balance", self.idle)):
             if amount is not None:
                 lines.append(f"{label} = {_amount(amount, self.asset_meta)}.")
         if self.vault:
@@ -124,13 +152,15 @@ class FarmRegistrationContext:
         if self.vault_assets is not None:
             lines.append(f"Destination vault totalAssets = {_amount(self.vault_assets, self.asset_meta)}.")
         if self.vault_room is not None:
-            lines.append(
-                f"Destination vault current maxDeposit for the farm = {_amount(self.vault_room, self.asset_meta)}."
-            )
+            lines.append(f"Destination vault current maxDeposit for the farm = {self._limit(self.vault_room)}.")
         vault = self.yearn_vault
         if vault:
             lines.extend(self._yearn_lines(vault))
         return "\n".join(lines)
+
+    def _limit(self, raw: int) -> str:
+        """Format a cap in the farm asset, naming placeholder values as effectively unlimited."""
+        return _limit(raw, self.asset_meta, self.asset_supply)
 
     def _yearn_lines(self, vault: YearnV3VaultContext) -> list[str]:
         """Describe the Yearn V3 destination's limits, deposit route and queue strategies.
@@ -149,7 +179,7 @@ class FarmRegistrationContext:
                 "do not call the vault uncapped: the vault's maxDeposit is the effective limit."
             )
         elif vault.deposit_limit is not None:
-            lines.append(f"Yearn vault configured deposit limit = {vault.amount(vault.deposit_limit)}.")
+            lines.append(f"Yearn vault configured deposit limit = {self._limit(vault.deposit_limit)}.")
         if vault.is_shutdown:
             lines.append("Yearn vault is SHUT DOWN: deposits into it revert.")
         elif vault.auto_allocate and vault.default_queue:
@@ -164,9 +194,9 @@ class FarmRegistrationContext:
         for strategy, route in zip(vault.default_queue, self.routes, strict=True):
             line = (
                 f"Yearn queue strategy {strategy.display} ({strategy.address}) has current debt "
-                f"{vault.amount(strategy.current_debt)} and configured max debt {vault.amount(strategy.max_debt)}."
+                f"{vault.amount(strategy.current_debt)} and configured max debt {self._limit(strategy.max_debt)}."
             )
-            if details := route.describe(self.asset_meta):
+            if details := route.describe(self.asset_meta, self.asset_supply):
                 line += f" {details}."
             lines.append(line)
         return lines
@@ -230,6 +260,7 @@ def read_farm_registration(client: Web3Client, chain_id: int, farm: str) -> Farm
     cap = call_view(client, farm, "cap()", "uint256")
     assets = call_view(client, farm, "assets()", "uint256")
     idle = call_view(client, asset, "balanceOf(address)", "uint256", (farm,))
+    supply = call_view(client, asset, "totalSupply()", "uint256")
     vault = _address(call_view(client, farm, "vault()", "address"))
     vault_meta = None
     vault_assets = vault_room = None
@@ -259,4 +290,5 @@ def read_farm_registration(client: Web3Client, chain_id: int, farm: str) -> Farm
         vault_room=vault_room if isinstance(vault_room, int) else None,
         yearn_vault=yearn,
         routes=routes,
+        asset_supply=supply if isinstance(supply, int) else None,
     )
