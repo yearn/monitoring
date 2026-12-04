@@ -12,6 +12,8 @@ watched the same way. Mints are supposed to wait out a 90-day timelock, so an
 observed mint means that path was not the one used.
 """
 
+from collections.abc import Callable
+
 from eth_utils import to_checksum_address
 from web3 import Web3
 
@@ -29,8 +31,10 @@ from protocols.infinifi.common import (
     address_link,
     chunk_ranges,
     event,
+    token_amount,
     transaction_hash,
     tx_link,
+    usd,
     view,
 )
 from utils.alert import Alert, AlertSeverity, send_alert
@@ -50,6 +54,8 @@ logger = get_logger(f"{PROTOCOL}.access")
 ZERO = "0x0000000000000000000000000000000000000000"
 MINT_CONTROLLER = to_checksum_address("0x49877d937B9a00d50557bdC3D87287b5c3a4C256")
 YIELD_SHARING = to_checksum_address("0x0D5DBF208A9A7540018D204A9A0Ad08A091407E5")
+# Proxy in front of YIELD_SHARING. Pause events emit from whichever address was called.
+YIELD_SHARING_PROXY = to_checksum_address("0x90E91f5bfD9a0a4d925BF30b512add8cD2bbAE3b")
 
 _ROLE_NAMES = (
     "GOVERNOR",
@@ -149,6 +155,7 @@ _SYSTEM_CONTRACTS = (
     GATEWAY,
     MINT_CONTROLLER,
     YIELD_SHARING,
+    YIELD_SHARING_PROXY,
 )
 
 
@@ -230,20 +237,49 @@ def args_account(log: dict) -> str:
     return to_checksum_address(log["args"]["account"])
 
 
-def emergency_message(log: dict) -> str:
+def emergency_amount(client: Web3Client, farm: str, raw: int, block_number: int) -> str:
+    """Format an emergency-withdraw amount in the farm asset's decimals.
+
+    Args:
+        client: Ethereum RPC client.
+        farm: Farm the assets were pulled from.
+        raw: ``amount`` from the event.
+        block_number: Block to read the asset's decimals at.
+
+    Returns:
+        A dollar figure when the farm's asset token can be read, otherwise the
+        raw integer so a failed metadata read still shows the size.
+    """
+    try:
+        asset = (
+            client.get_contract(farm, [view("assetToken", ["address"])])
+            .functions.assetToken()
+            .call(block_identifier=block_number)
+        )
+        decimals = int(
+            client.get_contract(asset, [view("decimals", ["uint8"])])
+            .functions.decimals()
+            .call(block_identifier=block_number)
+        )
+    except Exception as error:
+        logger.warning("Could not read decimals for farm %s: %s", farm, error)
+        return f"{raw} raw units"
+    return usd(token_amount(raw, decimals))
+
+
+def emergency_message(log: dict, amount: str) -> str:
     """Describe an ``EmergencyWithdraw``.
 
     Args:
-        log: Decoded event. ``amount`` is the farm asset's raw units; farms
-            here hold USDC, so six decimals are one dollar.
+        log: Decoded event.
+        amount: Already formatted amount, from :func:`emergency_amount`.
 
     Returns:
         Alert text.
     """
-    amount = int(log["args"]["amount"]) / 10**6
     return (
         "🚨 *Infinifi Emergency Withdraw*\n\n"
-        f"EmergencyWithdrawal pulled ${amount:,.2f} from {address_link(log['args']['farm'])}.\n"
+        f"EmergencyWithdrawal pulled {amount} from {address_link(log['args']['farm'])}.\n"
         f"Contract: {address_link(EMERGENCY_WITHDRAWAL)}\n"
         f"Transaction: {tx_link(transaction_hash(log))}"
     )
@@ -278,10 +314,13 @@ def scan_events(
     abi: list[dict],
     block_number: int,
     cursor_suffix: str,
-) -> list[dict]:
-    """Return events since the cursor and advance it.
+    on_log: Callable[[dict], None],
+) -> None:
+    """Alert on events since the cursor, then advance it.
 
-    The first observation records the cursor and returns nothing.
+    The first observation records the cursor and calls nothing. Later runs call
+    ``on_log`` for each log and move the cursor only after every call returns,
+    so a failed alert is retried next run.
 
     Args:
         client: Ethereum RPC client.
@@ -289,9 +328,7 @@ def scan_events(
         abi: ABI containing only the events to read.
         block_number: Finalized block to scan through.
         cursor_suffix: Distinguishes two cursors on one contract.
-
-    Returns:
-        Decoded logs in execution order.
+        on_log: Called once per decoded log, in execution order.
 
     Raises:
         ValueError: The cached cursor is ahead of the finalized block.
@@ -300,15 +337,18 @@ def scan_events(
     previous = int(get_last_value_for_key_from_file(cache_filename, cursor_key) or 0)
     if previous > block_number:
         raise ValueError(f"{address} {cursor_suffix} cursor {previous} is ahead of block {block_number}")
+    if not previous:
+        write_last_value_with_timestamp_to_file(cache_filename, cursor_key, block_number)
+        return
+    contract = client.get_contract(address, abi)
     logs: list[dict] = []
-    if previous:
-        contract = client.get_contract(address, abi)
-        for start, end in chunk_ranges(previous + 1, block_number):
-            for name in _names(abi):
-                logs.extend(getattr(contract.events, name)().get_logs(from_block=start, to_block=end))
-        logs.sort(key=lambda entry: (entry["blockNumber"], entry["logIndex"]))
+    for start, end in chunk_ranges(previous + 1, block_number):
+        for name in _names(abi):
+            logs.extend(getattr(contract.events, name)().get_logs(from_block=start, to_block=end))
+    logs.sort(key=lambda entry: (entry["blockNumber"], entry["logIndex"]))
+    for log in logs:
+        on_log(log)
     write_last_value_with_timestamp_to_file(cache_filename, cursor_key, block_number)
-    return logs
 
 
 def pause_contracts(client: Web3Client, block_number: int) -> list[str]:
@@ -361,18 +401,33 @@ def main() -> None:
     client = ChainManager.get_client(Chain.MAINNET)
     block_number = int(client.eth.get_block("finalized")["number"])
     try:
-        for log in scan_events(client, CORE, _ROLE_ABI, block_number, "roles"):
+
+        def on_role(log: dict) -> None:
             message, severity = role_message(log)
             send_alert(Alert(severity, message, PROTOCOL, dispatch=False))
-        for contract in pause_contracts(client, block_number):
-            for log in scan_events(client, contract, _PAUSE_ABI, block_number, "pause"):
-                send_alert(Alert(AlertSeverity.HIGH, pause_message(contract, log), PROTOCOL, dispatch=False))
-        for log in scan_events(client, EMERGENCY_WITHDRAWAL, _EMERGENCY_ABI, block_number, "withdraw"):
-            send_alert(Alert(AlertSeverity.CRITICAL, emergency_message(log), PROTOCOL))
-        for log in scan_events(client, GOVERNANCE_TOKEN, _TRANSFER_ABI, block_number, "mint"):
+
+        def on_pause(log: dict, contract: str = "") -> None:
+            send_alert(Alert(AlertSeverity.HIGH, pause_message(contract, log), PROTOCOL, dispatch=False))
+
+        def on_withdraw(log: dict) -> None:
+            farm = to_checksum_address(log["args"]["farm"])
+            amount = emergency_amount(client, farm, int(log["args"]["amount"]), block_number)
+            send_alert(Alert(AlertSeverity.CRITICAL, emergency_message(log, amount), PROTOCOL))
+
+        def on_transfer(log: dict) -> None:
             sender = to_checksum_address(log["args"]["from"])
             if sender == ZERO:
                 send_alert(Alert(AlertSeverity.HIGH, mint_message(log), PROTOCOL, dispatch=False))
+
+        scan_events(client, CORE, _ROLE_ABI, block_number, "roles", on_role)
+        for contract in pause_contracts(client, block_number):
+
+            def on_this_pause(log: dict, contract: str = contract) -> None:
+                on_pause(log, contract)
+
+            scan_events(client, contract, _PAUSE_ABI, block_number, "pause", on_this_pause)
+        scan_events(client, EMERGENCY_WITHDRAWAL, _EMERGENCY_ABI, block_number, "withdraw", on_withdraw)
+        scan_events(client, GOVERNANCE_TOKEN, _TRANSFER_ABI, block_number, "mint", on_transfer)
         check_gateway(client, block_number)
     except Exception as error:
         logger.error("Access monitor failed: %s", error)

@@ -1,6 +1,11 @@
 from decimal import Decimal
+from unittest.mock import MagicMock
 
+import pytest
+
+from protocols.infinifi import access
 from protocols.infinifi.access import role_hash, role_label, role_message, role_severity
+from protocols.infinifi.common import CORE
 from protocols.infinifi.escrow import (
     STALE_SECONDS,
     balance_drop_message,
@@ -65,6 +70,33 @@ def test_role_admin_change_is_critical() -> None:
     assert severity == AlertSeverity.CRITICAL
     assert "PAUSE" in text
     assert "MINOR_ROLES_MANAGER" in text
+
+
+def test_access_cursor_advances_only_after_every_log_is_handled(monkeypatch: pytest.MonkeyPatch) -> None:
+    state: dict[str, object] = {}
+    monkeypatch.setattr(access, "get_last_value_for_key_from_file", lambda _file, key: state.get(key, 0))
+    monkeypatch.setattr(
+        access, "write_last_value_with_timestamp_to_file", lambda _file, key, value: state.__setitem__(key, value)
+    )
+    client = MagicMock()
+    access.scan_events(client, CORE, access._ROLE_ABI, 50, "roles", lambda _log: None)
+    key = f"infinifi_access_block_{CORE.lower()}_roles"
+    assert state[key] == 50
+    client.get_contract.assert_not_called()
+
+    events = client.get_contract.return_value.events
+    events.RoleGranted.return_value.get_logs.return_value = [
+        {"event": "RoleGranted", "blockNumber": 55, "logIndex": 0}
+    ]
+    events.RoleRevoked.return_value.get_logs.return_value = []
+    events.RoleAdminChanged.return_value.get_logs.return_value = []
+
+    def fail(_log: dict) -> None:
+        raise RuntimeError("alert failed")
+
+    with pytest.raises(RuntimeError, match="alert failed"):
+        access.scan_events(client, CORE, access._ROLE_ABI, 60, "roles", fail)
+    assert state[key] == 50
 
 
 def test_queue_alerts_only_when_something_is_waiting() -> None:

@@ -146,7 +146,7 @@ sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
 
 - **Roles**: `RoleGranted`, `RoleRevoked`, and `RoleAdminChanged` on InfiniFiCore. Minters, burners, `GOVERNOR`, `PROTOCOL_PARAMETERS`, `OUTLAND_PORTAL`, `OUTLAND_KEEPER`, `LOCKED_TOKEN_MANAGER`, `GOVERNANCE_TOKEN_MINTER`, `GOVERNANCE_TOKEN_BURNER`, and the default admin are critical. Other roles are high. Changing a role's admin is critical. None of these emergency-dispatch.
 - **Pause**: HIGH alert when a farm or a system contract emits `Paused` or `Unpaused`.
-- **Emergency withdraw**: CRITICAL alert, with emergency dispatch, on `EmergencyWithdraw`. The amount is shown as 6-decimal units because these farms hold USDC.
+- **Emergency withdraw**: CRITICAL alert, with emergency dispatch, on `EmergencyWithdraw`. The amount is scaled by the farm asset's decimals.
 - **INFI mint**: HIGH alert on `Transfer` from the zero address of the governance token.
 - **Gateway**: CRITICAL alert, without emergency dispatch, when `getAddress("lockingController")` changes. The first reading is stored.
 
