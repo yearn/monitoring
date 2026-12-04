@@ -15,6 +15,7 @@ from utils.llm.infinifi_farm_context import (
     format_infinifi_farm_prompt,
     resolve_infinifi_farm_context,
 )
+from utils.llm.infinifi_farm_registration import FarmRegistrationContext
 from utils.llm.protocol_context import resolve_protocol_context
 from utils.llm.yearn_v3_context import MAX_UINT256, StrategyState, YearnV3VaultContext
 
@@ -292,11 +293,9 @@ class TestFarmRegistration(unittest.TestCase):
             (farm, "assetToken()", ()): USDC,
             (farm, "cap()", ()): MAX_UINT256,
             (farm, "assets()", ()): 0,
-            (farm, "duration()", ()): 604800,
             (USDC, "balanceOf(address)", (farm,)): 0,
             (farm, "vault()", ()): vault,
             (vault, "asset()", ()): USDC,
-            (vault, "apiVersion()", ()): "3.0.4",
             (vault, "totalAssets()", ()): 0,
             (vault, "maxDeposit(address)", (farm,)): 10**29,
             (first, "maxDeposit(address)", (vault,)): 75_377_411 * E6,
@@ -345,6 +344,7 @@ class TestFarmRegistration(unittest.TestCase):
             "current room for this vault (strategy maxDeposit) 1,739,570 USDC",
         ):
             self.assertIn(expected, context.prompt)
+        self.assertNotIn("Configured farm duration()", context.prompt)
         self.assertIn(vault, context.addresses)
         self.assertIn(collateral, context.addresses)
         self.assertEqual(context.labels[collateral], "siUSD")
@@ -363,6 +363,73 @@ class TestFarmRegistration(unittest.TestCase):
         prompt = format_infinifi_farm_prompt([context])
         self.assertIn("Farm reported assets = 0 USDC", prompt)
         self.assertNotIn("Farm cap =", prompt)
+
+    def test_one_unreadable_farm_keeps_the_others(self) -> None:
+        """A multi-farm addFarms states the registration semantics once and skips only the failing farm."""
+        good, bad = SWAP_FARM, PENDLE_FARM
+        call = _call("addFarms", ("uint256", 1), ("address[]", [good, bad]))
+
+        def read(_client: object, _chain: int, farm: str) -> FarmRegistrationContext:
+            if farm == bad:
+                raise RuntimeError("rpc down")
+            return FarmRegistrationContext(farm, USDC, METADATA[USDC], cap=E6, assets=0, idle=0, vault=None)
+
+        with (
+            patch.object(infinifi_farm_context.ChainManager, "get_client", return_value=_Client({})),
+            patch.object(infinifi_farm_context, "read_farm_registration", side_effect=read),
+        ):
+            contexts = resolve_infinifi_farm_context("INFINIFI", 1, [(REGISTRY, call)])
+        self.assertEqual([context.farm for context in contexts], [good])
+        prompt = format_infinifi_farm_prompt([*contexts, *contexts])
+        self.assertEqual(prompt.count("registration itself moves no funds"), 1)
+        self.assertEqual(prompt.count("Farm cap = 1 USDC"), 2)
+
+    def test_add_farms_on_another_registry_still_registers_the_farm(self) -> None:
+        """Batch state follows any addFarms, while enrichment reads only the known registry."""
+        other_registry = "0x2222222222222222222222222222222222222222"
+        with patch.object(infinifi_farm_context, "read_farm_registration") as read:
+            (context,) = _resolve([(other_registry, ADD_FARM), (PENDLE_FARM, DISCOUNT)])
+        read.assert_not_called()
+        self.assertIn("the farm is registered in FarmRegistry", format_infinifi_farm_prompt([context]))
+
+
+class TestRegistrationYearnLimits(unittest.TestCase):
+    """Yearn limits that would read as uncapped or open when they are not."""
+
+    def _prompt(self, *, deposit_limit: int = 10 * E6, is_shutdown: bool = False) -> str:
+        yearn = YearnV3VaultContext(
+            vault_address=SWAP_FARM,
+            name="Vault",
+            symbol="yvUSDC",
+            api_version="3.0.4",
+            asset_address=USDC,
+            asset_symbol="USDC",
+            asset_decimals=6,
+            total_assets=0,
+            total_debt=0,
+            total_idle=0,
+            is_shutdown=is_shutdown,
+            deposit_limit=deposit_limit,
+            minimum_total_idle=0,
+            use_default_queue=False,
+            default_queue=(),
+            other_strategies=(),
+            auto_allocate=True,
+        )
+        context = FarmRegistrationContext(
+            PENDLE_FARM, USDC, METADATA[USDC], cap=None, assets=None, idle=None, vault=SWAP_FARM, yearn_vault=yearn
+        )
+        return context.prompt_line()
+
+    def test_max_deposit_limit_is_not_reported_as_uncapped(self) -> None:
+        prompt = self._prompt(deposit_limit=MAX_UINT256)
+        self.assertNotIn("configured deposit limit = unlimited", prompt)
+        self.assertIn("deposit_limit_module", prompt)
+
+    def test_shut_down_vault_has_no_deposit_route(self) -> None:
+        prompt = self._prompt(is_shutdown=True)
+        self.assertIn("SHUT DOWN: deposits into it revert", prompt)
+        self.assertNotIn("auto_allocate", prompt)
 
 
 if __name__ == "__main__":

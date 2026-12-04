@@ -6,12 +6,20 @@ from eth_utils import to_checksum_address
 
 from utils.erc20_metadata import ERC20Metadata, fetch_erc20_metadata
 from utils.eth_view import call_view
-from utils.formatting import format_asset_amount, format_duration
+from utils.formatting import format_asset_amount
 from utils.llm.yearn_v3_context import MAX_UINT256, YearnV3VaultContext, read_yearn_v3_vault_context
 from utils.logger import get_logger
 from utils.web3_wrapper import Web3Client
 
 logger = get_logger("utils.llm.infinifi_farm_registration")
+
+# Stated once per prompt, however many farms one addFarms registers.
+REGISTRATION_SEMANTICS = (
+    "FarmRegistry.addFarms only registers farms; the registration itself moves no funds. Summarize the verified "
+    "deposit destination, practical caps and existing funding of each registered farm in the short summary. These "
+    "readings describe current state and cannot establish past seed deposits or future allocation sizes. A MATURITY "
+    "farm's duration()/maturity terms are given separately with the farm type."
+)
 
 
 def _amount(raw: int, asset: ERC20Metadata | None) -> str:
@@ -67,7 +75,6 @@ class FarmRegistrationContext:
     cap: int | None
     assets: int | None
     idle: int | None
-    duration: int | None
     vault: str | None
     vault_meta: ERC20Metadata | None = None
     vault_assets: int | None = None
@@ -101,13 +108,9 @@ class FarmRegistrationContext:
         return labels
 
     def prompt_line(self) -> str:
-        """Render the registration facts and request their inclusion in the short summary."""
+        """Render the registration facts read for this farm."""
         token = f"{self.asset_meta.symbol} ({self.asset})" if self.asset_meta else self.asset
-        lines = [
-            f"FarmRegistry.addFarms registers {self.farm} for {token}. The registration itself moves no funds.",
-            "Summarize the verified deposit destination, practical caps and existing funding in the short summary. "
-            "These readings describe current state and cannot establish past seed deposits or future allocation sizes.",
-        ]
+        lines = [f"FarmRegistry.addFarms registers {self.farm} for {token}."]
         for label, amount in (
             ("Farm cap", self.cap),
             ("Farm reported assets", self.assets),
@@ -115,8 +118,6 @@ class FarmRegistrationContext:
         ):
             if amount is not None:
                 lines.append(f"{label} = {_amount(amount, self.asset_meta)}.")
-        if self.duration is not None:
-            lines.append(f"Configured farm duration() = {self.duration:,} seconds ({format_duration(self.duration)}).")
         if self.vault:
             name = f"{self.vault_meta.name or self.vault_meta.symbol} " if self.vault_meta else ""
             lines.append(f"Farm vault() points to {name}{self.vault}.")
@@ -128,30 +129,64 @@ class FarmRegistrationContext:
             )
         vault = self.yearn_vault
         if vault:
-            if vault.deposit_limit is not None:
-                lines.append(f"Yearn vault configured deposit limit = {vault.amount(vault.deposit_limit)}.")
-            if vault.auto_allocate and vault.default_queue:
-                first = vault.default_queue[0]
-                lines.append(
-                    f"Yearn auto_allocate is enabled. Deposits go to first strategy {first.display} "
-                    f"({first.address}), subject to its max debt, maxDeposit and the vault's minimum idle. "
-                    "Any remainder stays idle."
-                )
-            elif vault.auto_allocate is False:
-                lines.append("Yearn auto_allocate is disabled. Deposits stay idle until a debt allocation.")
-            for strategy, route in zip(vault.default_queue, self.routes, strict=True):
-                line = (
-                    f"Yearn queue strategy {strategy.display} ({strategy.address}) has current debt "
-                    f"{vault.amount(strategy.current_debt)} and configured max debt {vault.amount(strategy.max_debt)}."
-                )
-                if details := route.describe(self.asset_meta):
-                    line += f" {details}."
-                lines.append(line)
+            lines.extend(self._yearn_lines(vault))
         return "\n".join(lines)
+
+    def _yearn_lines(self, vault: YearnV3VaultContext) -> list[str]:
+        """Describe the Yearn V3 destination's limits, deposit route and queue strategies.
+
+        Args:
+            vault: The destination vault's state.
+
+        Returns:
+            Prompt lines; a shut-down vault gets no deposit route, since deposits into it revert.
+        """
+        lines = []
+        if vault.deposit_limit == MAX_UINT256:
+            # A deposit_limit_module requires deposit_limit at max uint256 and then sets the real cap.
+            lines.append(
+                "Yearn vault deposit_limit is max uint256, its value whenever a deposit_limit_module sets the cap; "
+                "do not call the vault uncapped: the vault's maxDeposit is the effective limit."
+            )
+        elif vault.deposit_limit is not None:
+            lines.append(f"Yearn vault configured deposit limit = {vault.amount(vault.deposit_limit)}.")
+        if vault.is_shutdown:
+            lines.append("Yearn vault is SHUT DOWN: deposits into it revert.")
+        elif vault.auto_allocate and vault.default_queue:
+            first = vault.default_queue[0]
+            lines.append(
+                f"Yearn auto_allocate is enabled. Deposits go to first strategy {first.display} "
+                f"({first.address}), subject to its max debt, maxDeposit and the vault's minimum idle. "
+                "Any remainder stays idle."
+            )
+        elif vault.auto_allocate is False:
+            lines.append("Yearn auto_allocate is disabled. Deposits stay idle until a debt allocation.")
+        for strategy, route in zip(vault.default_queue, self.routes, strict=True):
+            line = (
+                f"Yearn queue strategy {strategy.display} ({strategy.address}) has current debt "
+                f"{vault.amount(strategy.current_debt)} and configured max debt {vault.amount(strategy.max_debt)}."
+            )
+            if details := route.describe(self.asset_meta):
+                line += f" {details}."
+            lines.append(line)
+        return lines
 
 
 def _strategy_route(client: Web3Client, strategy: str, vault: str, asset: str) -> StrategyRoute:
-    """Read strategy capacity and recognize named downstream vault or lender getters."""
+    """Read strategy capacity and recognize named downstream vault or lender getters.
+
+    The getters are probed one by one: most strategies lack some of them, and a revert
+    must only drop that one fact.
+
+    Args:
+        client: Chain client to read through.
+        strategy: Strategy in the destination vault's default queue.
+        vault: The Yearn V3 vault, the depositor whose room ``maxDeposit`` measures.
+        asset: The farm's asset; a lender cap is reported only in this unit.
+
+    Returns:
+        The strategy's capacity and whatever downstream venue its getters expose.
+    """
     capacity = call_view(client, strategy, "maxDeposit(address)", "uint256", (vault,))
     lender = _address(call_view(client, strategy, "LENDER()", "address"))
     destination = lender or _address(call_view(client, strategy, "VAULT()", "address"))
@@ -176,10 +211,18 @@ def _strategy_route(client: Web3Client, strategy: str, vault: str, asset: str) -
     )
 
 
-def read_farm_registration(
-    client: Web3Client, chain_id: int, farm: str, *, maturity: bool
-) -> FarmRegistrationContext | None:
-    """Resolve farm state and look through compatible ERC-4626 deposit destinations."""
+def read_farm_registration(client: Web3Client, chain_id: int, farm: str) -> FarmRegistrationContext | None:
+    """Resolve farm state and look through compatible ERC-4626 deposit destinations.
+
+    Args:
+        client: Chain client to read through.
+        chain_id: Chain the farm is on.
+        farm: Farm being registered.
+
+    Returns:
+        The farm's current funding, caps and deposit route, or None when ``assetToken()``
+        is unreadable (not an InfiniFi farm).
+    """
     asset = _address(call_view(client, farm, "assetToken()", "address"))
     if asset is None:
         return None
@@ -187,7 +230,6 @@ def read_farm_registration(
     cap = call_view(client, farm, "cap()", "uint256")
     assets = call_view(client, farm, "assets()", "uint256")
     idle = call_view(client, asset, "balanceOf(address)", "uint256", (farm,))
-    duration = call_view(client, farm, "duration()", "uint256") if maturity else None
     vault = _address(call_view(client, farm, "vault()", "address"))
     vault_meta = None
     vault_assets = vault_room = None
@@ -197,16 +239,13 @@ def read_farm_registration(
         vault_meta = fetch_erc20_metadata(chain_id, vault)
         vault_assets = call_view(client, vault, "totalAssets()", "uint256")
         vault_room = call_view(client, vault, "maxDeposit(address)", "uint256", (farm,))
-        version = call_view(client, vault, "apiVersion()", "string")
-        if isinstance(version, str) and version.startswith("3."):
-            try:
-                yearn = read_yearn_v3_vault_context(chain_id, vault, [])
-            except Exception as error:  # noqa: BLE001 - retain the farm and vault reads if strategy enrichment fails
-                logger.info("Yearn strategy context unavailable for InfiniFi farm %s: %s", farm, error)
-            if yearn:
-                routes = tuple(
-                    _strategy_route(client, strategy.address, vault, asset) for strategy in yearn.default_queue
-                )
+        try:
+            # Returns None for any vault that is not Yearn V3; its batch reads apiVersion() itself.
+            yearn = read_yearn_v3_vault_context(chain_id, vault, [])
+        except Exception as error:  # noqa: BLE001 - retain the farm and vault reads if strategy enrichment fails
+            logger.info("Yearn strategy context unavailable for InfiniFi farm %s: %s", farm, error)
+        if yearn:
+            routes = tuple(_strategy_route(client, strategy.address, vault, asset) for strategy in yearn.default_queue)
     return FarmRegistrationContext(
         farm=farm,
         asset=asset,
@@ -214,7 +253,6 @@ def read_farm_registration(
         cap=cap if isinstance(cap, int) else None,
         assets=assets if isinstance(assets, int) else None,
         idle=idle if isinstance(idle, int) else None,
-        duration=duration if isinstance(duration, int) else None,
         vault=vault,
         vault_meta=vault_meta,
         vault_assets=vault_assets if isinstance(vault_assets, int) else None,

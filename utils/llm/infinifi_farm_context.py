@@ -31,7 +31,11 @@ from utils.calldata.decoder import DecodedCall
 from utils.chains import Chain
 from utils.erc20_metadata import fetch_erc20_metadata
 from utils.llm.abi_exposure import exposes
-from utils.llm.infinifi_farm_registration import FarmRegistrationContext, read_farm_registration
+from utils.llm.infinifi_farm_registration import (
+    REGISTRATION_SEMANTICS,
+    FarmRegistrationContext,
+    read_farm_registration,
+)
 from utils.logger import get_logger
 from utils.web3_wrapper import ChainManager
 
@@ -430,15 +434,32 @@ class _Resolver:
             maturity_value=int(contract.ptToAssetsAtMaturity(total_pts).call()) if total_pts else 0,
         )
 
-    def register_farms(self, call: DecodedCall) -> list[FarmRegistrationContext]:
-        """Record the proposed registrations and read each farm independently."""
+    def record_registration(self, call: DecodedCall) -> list[str]:
+        """Mark an ``addFarms`` call's farms as registered for later calls in the batch.
+
+        Args:
+            call: The decoded ``addFarms(type, farms)`` call.
+
+        Returns:
+            The farms it registers, checksummed.
+        """
         farms = _address_list(call, 1)
         self.state.registered.update(farm.lower() for farm in farms)
-        maturity = _uint_param(call, 0) == 2
+        return farms
+
+    def register_farms(self, call: DecodedCall) -> list[FarmRegistrationContext]:
+        """Record the proposed registrations and read each farm independently.
+
+        Args:
+            call: The decoded ``FarmRegistry.addFarms(type, farms)`` call.
+
+        Returns:
+            One context per farm whose state could be read; unreadable farms are skipped.
+        """
         contexts = []
-        for farm in farms:
+        for farm in self.record_registration(call):
             try:
-                context = read_farm_registration(self.client, self.chain_id, farm, maturity=maturity)
+                context = read_farm_registration(self.client, self.chain_id, farm)
             except Exception as error:  # noqa: BLE001 - one unreadable farm must not hide the rest
                 logger.info("Infinifi farm registration context unavailable for %s: %s", farm, error)
                 continue
@@ -448,6 +469,10 @@ class _Resolver:
 
     def resolve(self, target: str, call: DecodedCall) -> FarmContext | None:
         name = call.function_name
+        if name == "addFarms":
+            # Enrichment reads only the known registry, but any addFarms registers for later calls.
+            self.record_registration(call)
+            return None
         if name == "setOracle":
             asset, oracle = _address_param(call, 0), _address_param(call, 1)
             if asset and oracle and oracle != ZERO_ADDRESS:
@@ -464,7 +489,7 @@ class _Resolver:
         return None
 
 
-# Calls this adapter explains; setOracle only updates the batch state.
+# Calls this adapter explains; setOracle and addFarms outside FARM_REGISTRY only update the batch state.
 _EXPLAINED = {"setPairConfig", "enableAssets", "setMaturityPTDiscount"}
 
 
@@ -513,5 +538,7 @@ PAIR_SEMANTICS = (
 def format_infinifi_farm_prompt(contexts: list[FarmContext]) -> str:
     """Render verified farm-configuration context for the LLM prompt; pair semantics are stated once."""
     lines = [PAIR_SEMANTICS] if any(isinstance(context, SwapPairContext) for context in contexts) else []
+    if any(isinstance(context, FarmRegistrationContext) for context in contexts):
+        lines.append(REGISTRATION_SEMANTICS)
     lines.extend(context.prompt_line() for context in contexts)
     return "\n".join(lines)
