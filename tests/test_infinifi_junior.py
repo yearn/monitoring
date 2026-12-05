@@ -6,11 +6,13 @@ import pytest
 from protocols.infinifi.common import token_amount
 from protocols.infinifi.junior import (
     FASANARA_ESCROWS,
+    NEW_SILVER_ESCROWS,
     EscrowBook,
     JuniorState,
     Position,
     Start,
     apply_logs,
+    check_floor,
     decode_state,
     encode_state,
     epoch_of,
@@ -122,6 +124,18 @@ def test_fasanara_is_one_issuer_and_the_largest() -> None:
     assert issuers[1][1] == Decimal(12)
 
 
+def test_both_new_silver_escrows_are_one_issuer() -> None:
+    silver = list(NEW_SILVER_ESCROWS)
+    books = [
+        EscrowBook("0x" + "11" * 20, silver[0], Decimal(5)),
+        EscrowBook("0x" + "22" * 20, silver[1], Decimal(10)),
+        EscrowBook("0x" + "33" * 20, next(iter(FASANARA_ESCROWS)), Decimal(21)),
+    ]
+    issuers = issuer_books(books)
+    assert ("New Silver", Decimal(15)) in issuers
+    assert issuers[0][0] == "Fasanara"
+
+
 def test_floor_alert_names_the_line_that_failed() -> None:
     escrows = list(FASANARA_ESCROWS)
     books = [
@@ -175,6 +189,33 @@ def test_malformed_cache_is_refused() -> None:
     with pytest.raises(ValueError, match="unreadable"):
         decode_state('{"positions":[],"starts":[]}')
     assert decode_state(0).cursor == 0
+
+
+def test_issuer_breach_alerts_while_the_book_breach_is_already_open(monkeypatch) -> None:
+    state: dict[str, object] = {}
+    alerts: list = []
+    monkeypatch.setattr(
+        "protocols.infinifi.junior.get_fresh_last_value_for_key_from_file",
+        lambda _file, key, _age: state.get(key, 0),
+    )
+    monkeypatch.setattr(
+        "protocols.infinifi.junior.write_last_value_with_timestamp_to_file",
+        lambda _file, key, value: state.__setitem__(key, value),
+    )
+    monkeypatch.setattr("protocols.infinifi.junior.send_alert", alerts.append)
+    books = [
+        EscrowBook("0x" + "11" * 20, next(iter(FASANARA_ESCROWS)), Decimal(50)),
+        EscrowBook("0x" + "22" * 20, "0x" + "55" * 20, Decimal(50)),
+    ]
+    # 29% of the book and 58% of the largest issuer: only the book line fails.
+    check_floor(Decimal(29), books, Decimal(0), SUNDAY)
+    assert len(alerts) == 1
+    assert "Issuer Floor" not in alerts[0].message
+    # The book line stays open. The issuer line crosses 50% on its own.
+    alerts.clear()
+    check_floor(Decimal(20), books, Decimal(0), SUNDAY)
+    assert len(alerts) == 1
+    assert "Issuer Floor" in alerts[0].message
 
 
 def test_floor_amount_is_whole_dollars() -> None:

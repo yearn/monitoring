@@ -51,13 +51,16 @@ stays slashable for about `n + 1` weeks. An open position counts while its
 
 The RWA book is every maturity farm that exposes `escrow()` and has a non-zero
 `assets()`, priced in its USD stable. Fasanara is the GDADF, mF-ONE, and Genesis
-escrows. Every other escrow is its own issuer. Pendle, outland, and other
-maturity farms are reported beside the book and are not part of the ratio.
+escrows. Both New Silver escrows are one issuer. Every other escrow is its own
+issuer. Pendle, outland, and other maturity farms are reported beside the book
+and are not part of the ratio.
 
 - **Floor**: HIGH alert, without emergency dispatch, when junior still slashable
   in 4 weeks is below 30% of the RWA book or below 50% of the largest issuer.
-  Once per breach, re-armed after recovery or a monitoring gap over 3 hours.
-  At the December 2026 reassessment this line was already close to firing.
+  The two lines keep separate latches, so an open book breach does not hide a
+  later issuer breach. Each re-arms after that line recovers or a monitoring
+  gap over 3 hours. At the December 2026 reassessment the book line was already
+  close to firing.
 - **Single unwind**: HIGH alert, without emergency dispatch, when one
   `UnwindingStarted` in the last 7 days is at least $500,000 of iUSD.
 - **Wave**: HIGH alert, without emergency dispatch, when starts over the last

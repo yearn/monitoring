@@ -60,17 +60,28 @@ SINGLE_UNWIND_WEI = 500_000 * 10**18
 WAVE_FRACTION = Decimal("0.10")
 WAVE_SECONDS = 7 * 24 * 60 * 60
 
-# Fasanara is GDADF, mF-ONE, and Genesis. Other funded escrows are their own issuer.
+# Escrows that are one issuer. Every other funded escrow is its own issuer.
 FASANARA_ESCROWS = frozenset(
     {
-        to_checksum_address("0x7912Eaff92B2f5Bc64Cdd21C76d79FFC12eA855E"),
-        to_checksum_address("0x88026cd3A7f9Ea4232db0Bc77dAEeeDe3e79C927"),
-        to_checksum_address("0x868C82b7BAa3675f9Da1404510DB60c1f6A7741A"),
+        to_checksum_address("0x7912Eaff92B2f5Bc64Cdd21C76d79FFC12eA855E"),  # GDADF
+        to_checksum_address("0x88026cd3A7f9Ea4232db0Bc77dAEeeDe3e79C927"),  # mF-ONE
+        to_checksum_address("0x868C82b7BAa3675f9Da1404510DB60c1f6A7741A"),  # Genesis
     }
+)
+NEW_SILVER_ESCROWS = frozenset(
+    {
+        to_checksum_address("0x1532f095F8daa79d22a2475FD50c7109add394bB"),
+        to_checksum_address("0x6439eb9DADC7977BC1ADC027B10Fb1749AF869A5"),  # New Silver 2 Senior
+    }
+)
+ISSUER_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
+    ("Fasanara", FASANARA_ESCROWS),
+    ("New Silver", NEW_SILVER_ESCROWS),
 )
 
 _STATE_KEY = f"{PROTOCOL}_junior_state"
-_FLOOR_KEY = f"{PROTOCOL}_junior_floor_breach"
+_FLOOR_RWA_KEY = f"{PROTOCOL}_junior_floor_rwa_breach"
+_FLOOR_ISSUER_KEY = f"{PROTOCOL}_junior_floor_issuer_breach"
 _WAVE_KEY = f"{PROTOCOL}_junior_wave_breach"
 
 _LOCK_ABI = [
@@ -261,14 +272,24 @@ def issuer_books(books: list[EscrowBook]) -> list[tuple[str, Decimal]]:
         books: Funded RWA escrow farms.
 
     Returns:
-        ``(label, book)`` pairs. Fasanara's three escrows are one issuer.
-        Every other escrow is its own issuer, labeled by address.
+        ``(label, book)`` pairs. Fasanara's three escrows are one issuer, and
+        both New Silver escrows are one issuer. Every other escrow is its own
+        issuer, labeled by address.
     """
     grouped: dict[str, Decimal] = {}
     for book in books:
-        label = "Fasanara" if book.escrow in FASANARA_ESCROWS else book.escrow
+        label = book.escrow
+        for name, group in ISSUER_GROUPS:
+            if book.escrow in group:
+                label = name
+                break
         grouped[label] = grouped.get(label, Decimal(0)) + book.book_usd
     return sorted(grouped.items(), key=lambda item: item[1], reverse=True)
+
+
+def _issuer_text(label: str) -> str:
+    """Return a named issuer as text and an address issuer as an Etherscan link."""
+    return label if not label.startswith("0x") else address_link(label)
 
 
 def floor_message(
@@ -304,10 +325,8 @@ def floor_message(
     if not failed:
         return None
     date = datetime.fromtimestamp(when, UTC).strftime("%d/%m/%Y")
-    largest = largest_label if largest_label == "Fasanara" else address_link(largest_label)
-    lines = "\n".join(
-        f"- {label if label == 'Fasanara' else address_link(label)}: {usd(book)}" for label, book in issuers
-    )
+    largest = _issuer_text(largest_label)
+    lines = "\n".join(f"- {_issuer_text(label)}: {usd(book)}" for label, book in issuers)
     return (
         "🚨 *Infinifi Junior Floor*\n\n"
         f"If every locked holder started unwinding now, {usd(floor_usd)} of junior would still "
@@ -534,13 +553,80 @@ def read_books(client: Web3Client, block_number: int) -> tuple[list[EscrowBook],
     return books, secondary
 
 
+def _line_messages(
+    floor_usd: Decimal,
+    rwa_book: Decimal,
+    issuers: list[tuple[str, Decimal]],
+    secondary_usd: Decimal,
+    when: int,
+) -> tuple[str | None, str | None]:
+    """Return the RWA-book alert and the largest-issuer alert, each or neither.
+
+    Args:
+        floor_usd: Junior still slashable at the horizon, in dollars.
+        rwa_book: Sum of funded RWA escrow books.
+        issuers: Issuer books, largest first.
+        secondary_usd: Maturity farms that are not RWA escrows.
+        when: Unix time the horizon falls on.
+
+    Returns:
+        The book-line message and the issuer-line message. A line that holds is None.
+    """
+    if rwa_book <= 0 or not issuers:
+        return None, None
+    largest_label, largest_book = issuers[0]
+    rwa_ratio = floor_usd / rwa_book
+    issuer_ratio = floor_usd / largest_book if largest_book > 0 else Decimal(0)
+    date = datetime.fromtimestamp(when, UTC).strftime("%d/%m/%Y")
+    header = (
+        f"If every locked holder started unwinding now, {usd(floor_usd)} of junior would still be slashable on {date}."
+    )
+    rwa_message = None
+    if rwa_ratio < RWA_COVERAGE_MIN:
+        rwa_message = (
+            "🚨 *Infinifi Junior Floor*\n\n"
+            f"{header}\n"
+            f"- {rwa_ratio:.1%} of the RWA book, below {RWA_COVERAGE_MIN:.0%}\n"
+            f"RWA book: {usd(rwa_book)}\n"
+            f"Other maturity farms, excluded from the book: {usd(secondary_usd)}"
+        )
+    issuer_message = None
+    if largest_book > 0 and issuer_ratio < ISSUER_COVERAGE_MIN:
+        issuer_message = (
+            "🚨 *Infinifi Junior Issuer Floor*\n\n"
+            f"{header}\n"
+            f"- {issuer_ratio:.1%} of {_issuer_text(largest_label)}, below {ISSUER_COVERAGE_MIN:.0%}\n"
+            f"Largest issuer: {_issuer_text(largest_label)} at {usd(largest_book)}"
+        )
+    return rwa_message, issuer_message
+
+
+def _latch_breach(cache_key: str, message: str | None) -> None:
+    """Alert the first time ``message`` is set, and clear the latch when it is not.
+
+    Each coverage line has its own key, so a book breach that is already open
+    does not hide a later issuer breach.
+
+    Args:
+        cache_key: Dedupe key for this line.
+        message: Alert text while the line is breached, otherwise None.
+    """
+    last = int(get_fresh_last_value_for_key_from_file(cache_filename, cache_key, HOURLY_CACHE_STALE_AFTER_SECONDS))
+    if message is not None and last == 0:
+        send_alert(Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False))
+    write_last_value_with_timestamp_to_file(cache_filename, cache_key, 1 if message is not None else 0)
+
+
 def check_floor(
     floor_usd: Decimal,
     books: list[EscrowBook],
     secondary_usd: Decimal,
     when: int,
 ) -> None:
-    """Alert once while the 4-week floor is under either coverage line.
+    """Alert once per coverage line while the 4-week floor is under that line.
+
+    The RWA-book line and the largest-issuer line keep separate latches. A book
+    breach that is already open still lets a newly breached issuer line alert.
 
     Args:
         floor_usd: Junior still slashable at the horizon.
@@ -549,11 +635,10 @@ def check_floor(
         when: Unix time the horizon falls on.
     """
     rwa_book = sum((book.book_usd for book in books), start=Decimal(0))
-    message = floor_message(floor_usd, rwa_book, issuer_books(books), secondary_usd, when)
-    last = int(get_fresh_last_value_for_key_from_file(cache_filename, _FLOOR_KEY, HOURLY_CACHE_STALE_AFTER_SECONDS))
-    if message is not None and last == 0:
-        send_alert(Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False))
-    write_last_value_with_timestamp_to_file(cache_filename, _FLOOR_KEY, 1 if message is not None else 0)
+    issuers = issuer_books(books)
+    rwa_message, issuer_message = _line_messages(floor_usd, rwa_book, issuers, secondary_usd, when)
+    _latch_breach(_FLOOR_RWA_KEY, rwa_message)
+    _latch_breach(_FLOOR_ISSUER_KEY, issuer_message)
 
 
 def check_flights(opened: list[tuple[str, Start]], starts: list[Start], junior_wei: int, now: int) -> None:
