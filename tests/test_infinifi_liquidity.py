@@ -8,6 +8,7 @@ from protocols.infinifi import liquidity
 from protocols.infinifi import main as infinifi
 from protocols.infinifi.liquidity import LiquidSnapshot, check_liquid_coverage
 from utils.alert import AlertSeverity
+from utils.cache import HOURLY_CACHE_STALE_AFTER_SECONDS
 
 DAY = 24 * 60 * 60
 
@@ -114,18 +115,33 @@ def test_seven_day_tvl_line_waits_then_alerts_once_without_dispatch(reserve_stat
     # 6M / 50M free = 12% coverage, so only the TVL line can fire. 6M / 130M TVL is under 5%.
     snapshot = _snapshot("6000000", tvl="130000000")
     start = 1_700_000_000
-    check_liquid_coverage(snapshot, now=start)
-    check_liquid_coverage(snapshot, now=start + 6 * DAY)
+    step = 2 * 60 * 60
+    now = start
+    while now < start + 7 * DAY:
+        check_liquid_coverage(snapshot, now=now)
+        now += step
     assert reserve_state["alerts"] == []
 
     check_liquid_coverage(snapshot, now=start + 7 * DAY)
-    check_liquid_coverage(snapshot, now=start + 8 * DAY)
+    check_liquid_coverage(snapshot, now=start + 7 * DAY + step)
 
     assert len(reserve_state["alerts"]) == 1
     alert = reserve_state["alerts"][0]
     assert alert.severity == AlertSeverity.HIGH
     assert alert.dispatch is False
     assert "seven days" in alert.message
+
+
+def test_monitoring_gap_restarts_the_seven_day_clock(reserve_state: dict[str, Any]) -> None:
+    snapshot = _snapshot("6000000", tvl="130000000")
+    start = 1_700_000_000
+    check_liquid_coverage(snapshot, now=start)
+    gap = start + HOURLY_CACHE_STALE_AFTER_SECONDS + 1
+    check_liquid_coverage(snapshot, now=gap)
+    check_liquid_coverage(snapshot, now=start + 7 * DAY)
+
+    assert reserve_state["alerts"] == []
+    assert reserve_state["values"][liquidity._TVL_SINCE_KEY] == start + 7 * DAY
 
 
 def test_seven_day_clock_clears_on_recovery(reserve_state: dict[str, Any]) -> None:
@@ -172,10 +188,25 @@ def test_main_zero_liquidity_alerts_coverage_and_redemption_pressure(
 def test_main_zero_liquidity_without_pending_redemptions_clears_pressure(
     monkeypatch: pytest.MonkeyPatch, reserve_state: dict[str, Any]
 ) -> None:
-    run_main(monkeypatch, {}, snapshot=_snapshot("0", "80000000", "100000000"))
+    run_main(
+        monkeypatch,
+        {"pendingRedemptionsAssetNormalized": 0},
+        snapshot=_snapshot("0", "80000000", "100000000"),
+    )
 
     assert [alert.severity for alert in reserve_state["alerts"]] == [AlertSeverity.HIGH]
     assert reserve_state["values"][f"{infinifi.PROTOCOL}_redemption_pressure_breach"] == 0
+
+
+def test_missing_pending_redemptions_do_not_clear_an_open_breach(
+    monkeypatch: pytest.MonkeyPatch, reserve_state: dict[str, Any]
+) -> None:
+    key = f"{infinifi.PROTOCOL}_redemption_pressure_breach"
+    reserve_state["values"][key] = 1
+    run_main(monkeypatch, {}, snapshot=_snapshot("0", "80000000", "100000000"))
+
+    assert reserve_state["values"][key] == 1
+    assert not any("Redemption Pressure" in alert.message for alert in reserve_state["alerts"])
 
 
 def test_infinifi_backing_uses_same_block_accounting_not_lagging_api_tvl(

@@ -175,7 +175,7 @@ protocols:
       - protocols/infinifi/junior.py
     monitors:
       - name: "Liquid Coverage"
-        description: "Sum of liquid-farm liquidity() / iUSD outside locking and unwinding <10% (HIGH), or liquidity <5% of on-chain TVL for 7 days (HIGH, no emergency dispatch)"
+        description: "Sum of liquid-farm liquidity() / iUSD outside locking and unwinding <10% (HIGH), or liquidity <5% of on-chain TVL across 7 days of readings at most 3h apart (HIGH, no emergency dispatch). A longer gap restarts the streak"
       - name: "Backing Per iUSD"
         description: "On-chain Accounting.totalAssetsValue() / iUSD supply < 0.999, both read at the same block (CRITICAL); block included in alerts"
       - name: "Redemption Pressure"
@@ -198,7 +198,7 @@ protocols:
       - name: "Loss Waterfall"
         description: "LossesApplied, Unwinding CriticalLoss, siUSD VaultLoss, or iUSD oracle price below 1 (CRITICAL). Cursors start at the current finalized block"
       - name: "PT-reUSD Maturity"
-        description: "After 10 Dec 2026 maturity, PT still held 7 days later (MEDIUM) or farm assets drop >1% and $10k (HIGH, no emergency dispatch)"
+        description: "After 10 Dec 2026 maturity, PT still held 7 days later (MEDIUM) or farm assets drop >1% and $10k beyond USDC that left the farm (HIGH, no emergency dispatch)"
       - name: "Timelock"
         description: "Long and short timelock events via Envio, with farm deposit routes, caps, and funding for registrations"
 

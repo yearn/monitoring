@@ -47,6 +47,7 @@ TVL_RATIO_DURATION_SECONDS = 7 * 24 * 60 * 60
 
 _COVERAGE_KEY = f"{PROTOCOL}_liquid_coverage_breach"
 _TVL_SINCE_KEY = f"{PROTOCOL}_liquid_tvl_below_since"
+_TVL_SEEN_KEY = f"{PROTOCOL}_liquid_tvl_below_seen"
 _TVL_BREACH_KEY = f"{PROTOCOL}_liquid_tvl_breach"
 
 _REGISTRY_ABI = [view("getTypeFarms", ["address[]"], ["uint256"])]
@@ -153,9 +154,10 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
     """Alert when withdrawable liquidity fails either coverage line.
 
     The 10% free-iUSD line alerts once per breach and re-arms after recovery or
-    a monitoring gap. The 5%-of-TVL line alerts once the breach has lasted seven
-    days, and stays quiet until liquidity recovers. It does not emergency-dispatch:
-    a week of thin liquidity is a reassessment, not a confirmed loss.
+    a monitoring gap. The 5%-of-TVL line alerts once the breach has been observed
+    for seven days of readings at most three hours apart, and stays quiet until
+    liquidity recovers. A longer gap restarts that clock. It does not
+    emergency-dispatch: a week of thin liquidity is a reassessment, not a confirmed loss.
 
     Args:
         snapshot: Liquidity, free supply, and TVL from one block.
@@ -187,14 +189,19 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
 
     below_tvl = snapshot.tvl_usd > 0 and snapshot.liquidity_usd < snapshot.tvl_usd * TVL_RATIO_MIN
     since = int(get_last_value_for_key_from_file(cache_filename, _TVL_SINCE_KEY) or 0)
+    last_seen = int(get_last_value_for_key_from_file(cache_filename, _TVL_SEEN_KEY) or 0)
     alerted = int(get_last_value_for_key_from_file(cache_filename, _TVL_BREACH_KEY) or 0)
     if not below_tvl:
         write_last_value_with_timestamp_to_file(cache_filename, _TVL_SINCE_KEY, 0)
+        write_last_value_with_timestamp_to_file(cache_filename, _TVL_SEEN_KEY, 0)
         write_last_value_with_timestamp_to_file(cache_filename, _TVL_BREACH_KEY, 0)
         return
-    if since <= 0:
+    # A gap longer than the hourly freshness window is time we did not observe.
+    # It does not count toward the seven days.
+    if last_seen <= 0 or since <= 0 or now - last_seen > HOURLY_CACHE_STALE_AFTER_SECONDS:
         since = now
     write_last_value_with_timestamp_to_file(cache_filename, _TVL_SINCE_KEY, since)
+    write_last_value_with_timestamp_to_file(cache_filename, _TVL_SEEN_KEY, now)
     if now - since >= TVL_RATIO_DURATION_SECONDS and alerted == 0:
         send_alert(Alert(AlertSeverity.HIGH, _tvl_message(snapshot, since), PROTOCOL, dispatch=False))
         write_last_value_with_timestamp_to_file(cache_filename, _TVL_BREACH_KEY, 1)

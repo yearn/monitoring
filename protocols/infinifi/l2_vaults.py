@@ -16,7 +16,8 @@ For every chain the PortalHub lists, this script alerts (MEDIUM) when:
   and at least ``INFINIFI_L2_VAULT_MIN_VALUE`` USD (default 10,000);
 - an executed assets update raises farm-share value by more than
   ``INFINIFI_L2_VAULT_INFLATE_THRESHOLD`` (default 20%) and at least the same
-  minimum. An OutlandVault can mint iUSD, so an inflated report is a mint;
+  minimum. That jump is a signal to investigate. The vault computes the iUSD
+  it mints separately from the reported asset change;
 - the vault has not received a report for ``INFINIFI_L2_VAULT_STALE_HOURS``
   (default 50h) while it holds at least the minimum value.
 
@@ -233,8 +234,9 @@ def inflate_message(report: VaultReport, update: VaultUpdate) -> str | None:
         f"(+{rise / update.previous_value:.1%})\n"
         f"Assets update: {_time(update.timestamp)}\n"
         f"Transaction: [{update.transaction_hash}](https://etherscan.io/tx/{update.transaction_hash})\n\n"
-        "This assets update minted vault shares. An OutlandVault holds RECEIPT_TOKEN_MINTER, "
-        "so an inflated report mints iUSD. Check whether the increase is a real deposit."
+        "The booked farm value jumped. OutlandVault computes the iUSD it mints separately "
+        "from this asset change, so the jump is a signal to investigate the report. "
+        "Check whether the increase is a real deposit or an inflated update."
     )
 
 
