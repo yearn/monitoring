@@ -89,7 +89,7 @@ class TestInflateMessage(unittest.TestCase):
         text = inflate_message(_report("70000"), _update("50000", "70000"))
         assert text is not None
         self.assertIn("$50,000.00 → $70,000.00 (+40.0%)", text)
-        self.assertIn("minted vault shares", text)
+        self.assertIn("signal to investigate", text)
         self.assertIn(TX_HASH, text)
 
     def test_exactly_twenty_percent_is_quiet(self) -> None:

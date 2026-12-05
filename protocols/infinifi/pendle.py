@@ -34,6 +34,7 @@ LOSS_FRACTION = Decimal("0.01")
 HOLD_MIN_USD = Decimal(1_000)
 
 _ASSETS_KEY = f"{PROTOCOL}_pendle_reusd_assets"
+_LIQUIDITY_KEY = f"{PROTOCOL}_pendle_reusd_liquidity"
 _HOLD_KEY = f"{PROTOCOL}_pendle_reusd_held"
 
 _FARM_ABI = [
@@ -50,28 +51,45 @@ _ERC20_ABI = [
 ]
 
 
-def loss_message(previous: Decimal, current: Decimal, maturity: int, block_number: int) -> str | None:
-    """Describe a post-maturity drop in the farm's booked assets.
+def loss_message(
+    previous: Decimal,
+    current: Decimal,
+    previous_liquidity: Decimal,
+    liquidity: Decimal,
+    maturity: int,
+    block_number: int,
+) -> str | None:
+    """Describe a post-maturity drop in booked assets that USDC leaving the farm does not explain.
+
+    Withdrawing USDC lowers ``assets()`` and ``liquidity()`` together. That is a
+    withdrawal, not a loss. A loss is the part of the asset drop that remains
+    after subtracting the USDC that left.
 
     Args:
         previous: Last ``assets()`` reading, in dollars.
         current: Current ``assets()`` reading, in dollars.
+        previous_liquidity: Last ``liquidity()`` reading, in dollars.
+        liquidity: Current ``liquidity()`` reading, in dollars.
         maturity: Farm maturity as a Unix timestamp.
         block_number: Block of the current reading.
 
     Returns:
-        Alert text when the drop exceeds both the dollar and percentage floors.
+        Alert text when the unexplained drop exceeds both the dollar and percentage floors.
     """
     if previous <= 0 or current >= previous:
         return None
-    fall = previous - current
-    if fall < LOSS_MIN_USD or fall / previous <= LOSS_FRACTION:
+    withdrawn = previous_liquidity - liquidity
+    if withdrawn < 0:
+        withdrawn = Decimal(0)
+    unexplained = (previous - current) - withdrawn
+    if unexplained < LOSS_MIN_USD or unexplained / previous <= LOSS_FRACTION:
         return None
     when = datetime.fromtimestamp(maturity, UTC).strftime("%d/%m/%Y %H:%M UTC")
     return (
         "🚨 *Infinifi PT-reUSD Unwind Loss*\n\n"
-        f"Farm assets fell from {usd(previous)} to {usd(current)} (−{fall / previous:.2%}) "
-        f"after maturity {when}.\n"
+        f"Farm assets fell from {usd(previous)} to {usd(current)}. "
+        f"{usd(unexplained)} of that drop is not explained by USDC leaving the farm "
+        f"(−{unexplained / previous:.2%}) after maturity {when}.\n"
         f"Farm: {address_link(FARM)}\n"
         f"Block: {block_number}"
     )
@@ -126,6 +144,7 @@ def _read(client: Web3Client, block_number: int) -> tuple[int, Decimal, Decimal,
 def check_pendle(
     maturity: int,
     assets: Decimal,
+    liquidity: Decimal,
     pt_balance: Decimal,
     pt_symbol: str,
     block_number: int,
@@ -133,12 +152,14 @@ def check_pendle(
 ) -> None:
     """Alert on a post-maturity loss or a position still held a week later.
 
-    Readings before maturity only refresh the asset baseline. The baseline does
-    not expire, so a drop across a monitoring gap is still visible.
+    Readings before maturity only refresh the baselines. The baselines do not
+    expire, so a drop across a monitoring gap is still visible. A fall in
+    ``assets()`` that matches USDC leaving ``liquidity()`` is a withdrawal.
 
     Args:
         maturity: Farm maturity as a Unix timestamp.
         assets: Current ``assets()`` in dollars.
+        liquidity: Current ``liquidity()`` in dollars.
         pt_balance: Farm PT balance in whole tokens.
         pt_symbol: PT symbol.
         block_number: Block of this reading.
@@ -147,8 +168,9 @@ def check_pendle(
     if now is None:
         now = int(datetime.now(UTC).timestamp())
     previous = Decimal(str(get_last_value_for_key_from_file(cache_filename, _ASSETS_KEY) or 0))
+    previous_liquidity = Decimal(str(get_last_value_for_key_from_file(cache_filename, _LIQUIDITY_KEY) or 0))
     if now >= maturity:
-        message = loss_message(previous, assets, maturity, block_number)
+        message = loss_message(previous, assets, previous_liquidity, liquidity, maturity, block_number)
         if message is not None:
             send_alert(Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False))
         held = hold_message(pt_balance, pt_symbol, maturity, now)
@@ -157,6 +179,7 @@ def check_pendle(
             send_alert(Alert(AlertSeverity.MEDIUM, held, PROTOCOL))
         write_last_value_with_timestamp_to_file(cache_filename, _HOLD_KEY, 1 if held is not None else 0)
     write_last_value_with_timestamp_to_file(cache_filename, _ASSETS_KEY, str(assets))
+    write_last_value_with_timestamp_to_file(cache_filename, _LIQUIDITY_KEY, str(liquidity))
 
 
 def main() -> None:
@@ -177,7 +200,7 @@ def main() -> None:
         f"{pt_balance:,.2f}",
         pt_symbol,
     )
-    check_pendle(maturity, assets, pt_balance, pt_symbol, block_number)
+    check_pendle(maturity, assets, liquidity, pt_balance, pt_symbol, block_number)
 
 
 if __name__ == "__main__":

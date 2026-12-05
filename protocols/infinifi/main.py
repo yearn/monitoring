@@ -131,7 +131,7 @@ def main():
         # --- 2. Fetch API Data ---
         liquid_reserves: float | None = None
         total_backing = 0.0
-        pending_redemptions = 0
+        pending_redemptions: float | None = None
         farms = []
         # target_reserve_ratio = 0
         # target_illiquid_ratio = 0
@@ -151,7 +151,7 @@ def main():
                 total_backing = parse_amount(asset_stats.get("totalTVLAssetNormalized")) or 0.0
 
                 if "pendingRedemptionsAssetNormalized" in asset_stats:
-                    pending_redemptions = to_float(asset_stats["pendingRedemptionsAssetNormalized"])
+                    pending_redemptions = parse_amount(asset_stats.get("pendingRedemptionsAssetNormalized"))
 
             farms = api_data["data"].get("farms", [])
 
@@ -185,7 +185,7 @@ def main():
                 "Liquid Ratio:    %.2f%%\nIlliquid Ratio:  %.2f%%", reserve_ratio * 100, (1 - reserve_ratio) * 100
             )
 
-        if pending_redemptions > 0:
+        if pending_redemptions is not None and pending_redemptions > 0:
             logger.info("Pending Redeems: $%s", f"{pending_redemptions:,.2f}")
 
         if onchain_backing is not None and onchain_backing > 0 and iusd_supply > 0:
@@ -295,7 +295,8 @@ def main():
             else:
                 clear_breach_state(cache_key_backing)
 
-        # Alert 5: Pending redemptions too high relative to liquid reserves
+        # Alert 5: Pending redemptions too high relative to withdrawable liquidity.
+        # A missing API figure is not zero: clearing the breach would hide an outage.
         try:
             queue_length, pending_claims, enqueued = fetch_redemption_queue(client, supply_block_number)
             check_redemption_queue(queue_length, pending_claims, enqueued)
@@ -306,7 +307,9 @@ def main():
                 PROTOCOL,
             )
 
-        if onchain_liquidity is not None and pending_redemptions >= 0:
+        if onchain_liquidity is not None and pending_redemptions is None:
+            logger.warning("Pending redemptions unavailable; redemption pressure breach left unchanged")
+        elif onchain_liquidity is not None and pending_redemptions is not None:
             cache_key_redemption = f"{PROTOCOL}_redemption_pressure_breach"
             if onchain_liquidity > 0:
                 redemption_to_liquid = pending_redemptions / onchain_liquidity
