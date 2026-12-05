@@ -85,9 +85,7 @@ def test_access_cursor_advances_only_after_every_log_is_handled(monkeypatch: pyt
     client.get_contract.assert_not_called()
 
     events = client.get_contract.return_value.events
-    events.RoleGranted.return_value.get_logs.return_value = [
-        {"event": "RoleGranted", "blockNumber": 55, "logIndex": 0}
-    ]
+    events.RoleGranted.return_value.get_logs.return_value = [{"event": "RoleGranted", "blockNumber": 55, "logIndex": 0}]
     events.RoleRevoked.return_value.get_logs.return_value = []
     events.RoleAdminChanged.return_value.get_logs.return_value = []
 
@@ -100,8 +98,9 @@ def test_access_cursor_advances_only_after_every_log_is_handled(monkeypatch: pyt
 
 
 def test_queue_alerts_only_when_something_is_waiting() -> None:
-    assert queue_message(0, 0, 0) is None
-    text = queue_message(2, 0, 5 * 10**18)
+    assert queue_message(0, 0, 0, 6) is None
+    text = queue_message(2, 5_000_000, 5 * 10**18, 6)
     assert text is not None
     assert "Queue length: 2" in text
-    assert "$5.00" in text
+    assert "Enqueued: $5.00" in text
+    assert "Pending claims: $5.00" in text

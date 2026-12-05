@@ -305,7 +305,9 @@ def check_escrow_books(client: Web3Client, block_number: int, now: int) -> None:
         ValueError: A cached cursor is ahead of the finalized block, or an
             escrow's asset is not a known USD stable.
     """
-    books, _secondary = read_books(client, block_number)
+    # Keep zero-book escrows. The withdrawal that empties one is the event we need,
+    # and a later transfer must not wait for the book to be funded again.
+    books, _secondary = read_books(client, block_number, include_empty=True)
     for book in books:
         escrow = client.get_contract(book.escrow, _ESCROW_ABI)
         updated = int(escrow.functions.lastUpdatedAt().call(block_identifier=block_number))
@@ -316,7 +318,7 @@ def check_escrow_books(client: Web3Client, block_number: int, now: int) -> None:
             raise ValueError(f"Escrow {book.escrow} asset {symbol} is not a known USD stable")
         decimals = int(token.decimals().call(block_identifier=block_number))
         stale_key = f"{PROTOCOL}_escrow_stale_{book.escrow.lower()}"
-        message = stale_message(book.escrow, updated, now, book.book_usd)
+        message = stale_message(book.escrow, updated, now, book.book_usd) if book.book_usd > 0 else None
         last = int(get_fresh_last_value_for_key_from_file(cache_filename, stale_key, HOURLY_CACHE_STALE_AFTER_SECONDS))
         if message is not None and last == 0:
             send_alert(Alert(AlertSeverity.MEDIUM, message, PROTOCOL))

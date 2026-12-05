@@ -298,8 +298,8 @@ def main():
         # Alert 5: Pending redemptions too high relative to withdrawable liquidity.
         # A missing API figure is not zero: clearing the breach would hide an outage.
         try:
-            queue_length, pending_claims, enqueued = fetch_redemption_queue(client, supply_block_number)
-            check_redemption_queue(queue_length, pending_claims, enqueued)
+            queue_length, pending_claims, enqueued, claim_decimals = fetch_redemption_queue(client, supply_block_number)
+            check_redemption_queue(queue_length, pending_claims, enqueued, claim_decimals)
         except Exception as error:
             logger.error("Redemption queue read failed: %s", error)
             send_error_message(

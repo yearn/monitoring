@@ -518,16 +518,21 @@ def _asset_usd(client: Web3Client, farm_contract: Any, block_number: int) -> Dec
     return token_amount(raw, decimals)
 
 
-def read_books(client: Web3Client, block_number: int) -> tuple[list[EscrowBook], Decimal]:
-    """Split maturity farms into funded RWA escrows and everything else.
+def read_books(
+    client: Web3Client, block_number: int, *, include_empty: bool = False
+) -> tuple[list[EscrowBook], Decimal]:
+    """Split maturity farms into RWA escrows and everything else.
 
     Args:
         client: Ethereum RPC client.
         block_number: Block to read at.
+        include_empty: When True, escrow farms with a zero book are included.
+            The junior floor leaves them out. The escrow event scan keeps them
+            so a book that falls to zero is still watched.
 
     Returns:
-        Funded escrow farms, and the booked assets of maturity farms that have
-        no escrow. A farm whose ``escrow()`` reverts is in the second group.
+        Escrow farms, and the booked assets of maturity farms that have no
+        escrow. A farm whose ``escrow()`` reverts is in the second group.
 
     Raises:
         ValueError: An escrow farm's asset is not a known USD stable, or its
@@ -548,7 +553,7 @@ def read_books(client: Web3Client, block_number: int) -> tuple[list[EscrowBook],
                 logger.warning("Skipping maturity farm %s: %s", farm, error)
             continue
         book = _asset_usd(client, farm_contract, block_number)
-        if book > 0:
+        if book > 0 or include_empty:
             books.append(EscrowBook(to_checksum_address(farm), escrow, book))
     return books, secondary
 

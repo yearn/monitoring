@@ -281,7 +281,9 @@ def emergency_message(log: dict, amount: str) -> str:
         "🚨 *Infinifi Emergency Withdraw*\n\n"
         f"EmergencyWithdrawal pulled {amount} from {address_link(log['args']['farm'])}.\n"
         f"Contract: {address_link(EMERGENCY_WITHDRAWAL)}\n"
-        f"Transaction: {tx_link(transaction_hash(log))}"
+        f"Transaction: {tx_link(transaction_hash(log))}\n\n"
+        "This does not emergency-dispatch. Confirm the withdrawal before zeroing Morpho caps. "
+        "Routine farm recovery uses this function."
     )
 
 
@@ -412,7 +414,7 @@ def main() -> None:
         def on_withdraw(log: dict) -> None:
             farm = to_checksum_address(log["args"]["farm"])
             amount = emergency_amount(client, farm, int(log["args"]["amount"]), block_number)
-            send_alert(Alert(AlertSeverity.CRITICAL, emergency_message(log, amount), PROTOCOL))
+            send_alert(Alert(AlertSeverity.CRITICAL, emergency_message(log, amount), PROTOCOL, dispatch=False))
 
         def on_transfer(log: dict) -> None:
             sender = to_checksum_address(log["args"]["from"])

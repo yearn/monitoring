@@ -143,7 +143,7 @@ sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
 
 - **Position-token balance**: HIGH alert, without emergency dispatch, when mGLO, mF-ONE, NS2DRP, or jsUSDC held by its router escrow decreases. The first reading is a baseline and the baseline does not expire. A Midas redemption lowers the balance too, so the alert asks for a look rather than treating it as a theft. `externalCall` can move these tokens without changing the escrow's stored `totalAssets()`.
 - **Stale book**: MEDIUM alert when a funded RWA escrow's `lastUpdatedAt()` is older than 48 hours. Once per breach.
-- **Cash events**: MEDIUM alert on `TokensSent` and `TokensWithdrawn`. The first run records a cursor and does not replay history.
+- **Cash events**: MEDIUM alert on `TokensSent` and `TokensWithdrawn`, including after the escrow book falls to zero. The first run records a cursor and does not replay history. A zero book does not raise the staleness alert.
 
 `issuer_prices.py` runs daily. It values each escrow's position-token balance at the issuer feed and compares it with `totalAssets()`. GDADF alerts when the book is more than 5% above that value. mF-ONE and New Silver 2 alert when the two differ by more than 2% in either direction. HIGH, without emergency dispatch.
 
@@ -151,11 +151,11 @@ sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
 
 - **Roles**: `RoleGranted`, `RoleRevoked`, and `RoleAdminChanged` on InfiniFiCore. Minters, burners, `GOVERNOR`, `PROTOCOL_PARAMETERS`, `OUTLAND_PORTAL`, `OUTLAND_KEEPER`, `LOCKED_TOKEN_MANAGER`, `GOVERNANCE_TOKEN_MINTER`, `GOVERNANCE_TOKEN_BURNER`, and the default admin are critical. Other roles are high. Changing a role's admin is critical. None of these emergency-dispatch.
 - **Pause**: HIGH alert when a farm or a system contract emits `Paused` or `Unpaused`.
-- **Emergency withdraw**: CRITICAL alert, with emergency dispatch, on `EmergencyWithdraw`. The amount is scaled by the farm asset's decimals.
+- **Emergency withdraw**: CRITICAL alert on `EmergencyWithdraw`, without emergency dispatch. Routine farm recovery uses this function, so Morpho caps are not reduced until someone confirms the withdrawal. The amount is scaled by the farm asset's decimals.
 - **INFI mint**: HIGH alert on `Transfer` from the zero address of the governance token.
 - **Gateway**: CRITICAL alert, without emergency dispatch, when `getAddress("lockingController")` changes. The first reading is stored.
 
-`main.py` also alerts MEDIUM, once per breach, when `RedeemController.queueLength()` or `totalPendingClaims()` is non-zero. The 80% pressure ratio still uses the API's pending figure.
+`main.py` also alerts MEDIUM, once per breach, when `RedeemController.queueLength()` or `totalPendingClaims()` is non-zero. Enqueued redemptions are 18-decimal iUSD. Pending claims are the asset token, so they are scaled by that token's decimals. The 80% pressure ratio still uses the API's pending figure.
 
 ## Governance Monitoring
 

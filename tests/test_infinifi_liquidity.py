@@ -72,7 +72,7 @@ def run_main(
     else:
         chosen = snapshot or _snapshot("20000000", "80000000", "100000000", 23_456_789)
         monkeypatch.setattr(infinifi, "fetch_liquid_snapshot", lambda _client, _block: chosen)
-    monkeypatch.setattr(infinifi, "fetch_redemption_queue", lambda _client, _block: (0, 0, 0))
+    monkeypatch.setattr(infinifi, "fetch_redemption_queue", lambda _client, _block: (0, 0, 0, 6))
     infinifi.main()
     return client
 
