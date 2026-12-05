@@ -76,6 +76,8 @@ profiles:
       - { name: "infinifi-losses",    script: protocols/infinifi/losses.py }
       - { name: "infinifi-pendle",    script: protocols/infinifi/pendle.py }
       - { name: "infinifi-junior",    script: protocols/infinifi/junior.py }
+      - { name: "infinifi-escrow",    script: protocols/infinifi/escrow.py }
+      - { name: "infinifi-access",    script: protocols/infinifi/access.py }
       - { name: "usdai",                  script: protocols/usdai/main.py }
       - { name: "usdai-large-mints",      script: protocols/usdai/large_mints.py }
       - { name: "stables-oracles",         script: protocols/stables/oracles.py }
@@ -114,6 +116,7 @@ profiles:
       - { name: "yearn-check-timelock-delay", script: protocols/yearn/check_timelock_delay.py }
       - { name: "timelock-stale-operations", script: protocols/timelock/stale_operations.py }
       - { name: "prune-alerts",         script: utils/prune_alerts.py }
+      - { name: "infinifi-issuer-prices", script: protocols/infinifi/issuer_prices.py }
 
   ten_minute:
     cron: "0/10 * * * *"

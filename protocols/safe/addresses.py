@@ -97,12 +97,12 @@ ALL_SAFE_ADDRESSES = [
         "0xAeE017052DF6Ac002647229D58B786E380B9721A",
         "Bedrock admin Safe (3/5)",
     ],
-    # [
-    #     "INFINIFI",
-    #     "mainnet",
-    #     "0x80608f852D152024c0a2087b16939235fEc2400c",
-    #     "Infinifi Team Multisig",
-    # ],
+    [
+        "INFINIFI",
+        "mainnet",
+        "0x80608f852D152024c0a2087b16939235fEc2400c",
+        "Infinifi Team Multisig",
+    ],
 ]
 
 # Yearn bots/EOAs that routinely propose txs on monitored multisigs.
