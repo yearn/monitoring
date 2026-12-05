@@ -13,6 +13,7 @@ from protocols.infinifi.l2_vaults import (
     drop_message,
     fetch_reports,
     fetch_updates,
+    inflate_message,
     stale_message,
 )
 from utils.chains import Chain
@@ -83,6 +84,29 @@ class TestDropMessage(unittest.TestCase):
                 self.assertEqual(drop_message(_report(value), _update(previous, value)) is not None, alerts)
 
 
+class TestInflateMessage(unittest.TestCase):
+    def test_increase_above_both_thresholds_alerts(self) -> None:
+        text = inflate_message(_report("70000"), _update("50000", "70000"))
+        assert text is not None
+        self.assertIn("$50,000.00 → $70,000.00 (+40.0%)", text)
+        self.assertIn("signal to investigate", text)
+        self.assertIn(TX_HASH, text)
+
+    def test_exactly_twenty_percent_is_quiet(self) -> None:
+        self.assertIsNone(inflate_message(_report("120000"), _update("100000", "120000")))
+
+    def test_small_absolute_increase_is_quiet(self) -> None:
+        self.assertIsNone(inflate_message(_report("14000"), _update("10000", "14000")))
+
+    def test_first_report_is_quiet(self) -> None:
+        self.assertIsNone(inflate_message(_report("50000"), _update("0", "50000")))
+
+    def test_boundary_just_over_twenty_percent_and_minimum(self) -> None:
+        text = inflate_message(_report("60001"), _update("50000", "60001"))
+        assert text is not None
+        self.assertIn("+20.0%", text)
+
+
 class TestStaleMessage(unittest.TestCase):
     def test_old_report_with_value_alerts(self) -> None:
         text = stale_message(_report("76368.80", hours_ago=51), NOW)
@@ -150,6 +174,14 @@ class TestCheckReport(unittest.TestCase):
             check_report(report, NOW, client, block)
         return send, client
 
+    def test_inflation_alerts_and_advances_cursor(self) -> None:
+        cache = _Cache(NOW)
+        cache.set(self.CURSOR_KEY, BLOCK - 300, HOUR)
+        send, _ = self._run(cache, _report("70000"), [_event("50000", "70000")])
+        send.assert_called_once()
+        self.assertIn("Value Increase", send.call_args.args[0].message)
+        self.assertEqual(cache.values[self.CURSOR_KEY], BLOCK)
+
     def test_loss_alerts_and_advances_cursor(self) -> None:
         cache = _Cache(NOW)
         cache.set(self.CURSOR_KEY, BLOCK - 300, HOUR)
@@ -199,8 +231,10 @@ class TestCheckReport(unittest.TestCase):
             _report("1035033.709146", hours_ago=0),
             [_event("1035033.709146", "235033.709146", BLOCK - 1), _event("235033.709146", "1035033.709146")],
         )
-        send.assert_called_once()
-        self.assertIn("−77.3%", send.call_args.args[0].message)
+        messages = [call.args[0].message for call in send.call_args_list]
+        self.assertEqual(len(messages), 2)
+        self.assertIn("−77.3%", messages[0])
+        self.assertIn("+340.4%", messages[1])
 
     def test_first_run_initializes_cursor_without_replaying_history(self) -> None:
         cache = _Cache(NOW)

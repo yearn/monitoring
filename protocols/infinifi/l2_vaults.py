@@ -14,6 +14,10 @@ For every chain the PortalHub lists, this script alerts (MEDIUM) when:
 - an executed assets update books a farm-share value loss exceeding
   ``INFINIFI_L2_VAULT_DROP_THRESHOLD`` (default 50%), including a fall to 0,
   and at least ``INFINIFI_L2_VAULT_MIN_VALUE`` USD (default 10,000);
+- an executed assets update raises farm-share value by more than
+  ``INFINIFI_L2_VAULT_INFLATE_THRESHOLD`` (default 20%) and at least the same
+  minimum. That jump is a signal to investigate. The vault computes the iUSD
+  it mints separately from the reported asset change;
 - the vault has not received a report for ``INFINIFI_L2_VAULT_STALE_HOURS``
   (default 50h) while it holds at least the minimum value.
 
@@ -53,6 +57,7 @@ PORTAL_HUB = "0x13025F34C1ec2A16bF68f3a3c4e986a3E85CED61"
 EXPLORER = "https://etherscan.io/address"
 
 DROP_THRESHOLD = Decimal(Config.get_env("INFINIFI_L2_VAULT_DROP_THRESHOLD", "0.5") or "0.5")
+INFLATE_THRESHOLD = Decimal(Config.get_env("INFINIFI_L2_VAULT_INFLATE_THRESHOLD", "0.2") or "0.2")
 MIN_VALUE = Decimal(Config.get_env("INFINIFI_L2_VAULT_MIN_VALUE", "10000") or "10000")
 STALE_HOURS = Config.get_env_int("INFINIFI_L2_VAULT_STALE_HOURS", 50)
 LOG_BLOCK_RANGE = 2000
@@ -207,6 +212,34 @@ def drop_message(report: VaultReport, update: VaultUpdate) -> str | None:
     )
 
 
+def inflate_message(report: VaultReport, update: VaultUpdate) -> str | None:
+    """Describe an assets update that increases farm-share value past both thresholds.
+
+    Args:
+        report: Identifies the chain and mainnet vault.
+        update: The event's before/after farm-share values and transaction.
+
+    Returns:
+        The inflation alert, or None when the increase does not breach both thresholds.
+        A first report, whose previous value is 0, is not an inflation of an existing book.
+    """
+    rise = update.value - update.previous_value
+    if update.previous_value <= 0 or rise < MIN_VALUE or rise / update.previous_value <= INFLATE_THRESHOLD:
+        return None
+    return (
+        "⚠️ *Infinifi L2 Vault Value Increase*\n\n"
+        f"Chain: {_chain_name(report.chain_id)}\n"
+        f"Vault: {_link(report.vault)}\n"
+        f"Booked farm value: ${update.previous_value:,.2f} → ${update.value:,.2f} "
+        f"(+{rise / update.previous_value:.1%})\n"
+        f"Assets update: {_time(update.timestamp)}\n"
+        f"Transaction: [{update.transaction_hash}](https://etherscan.io/tx/{update.transaction_hash})\n\n"
+        "The booked farm value jumped. OutlandVault computes the iUSD it mints separately "
+        "from this asset change, so the jump is a signal to investigate the report. "
+        "Check whether the increase is a real deposit or an inflated update."
+    )
+
+
 def stale_message(report: VaultReport, now: int) -> str | None:
     """Alert text when a vault holding real value has not been updated recently, else None."""
     age_hours = (now - report.last_update) / 3600
@@ -253,15 +286,15 @@ def check_report(report: VaultReport, now: int, client: Web3Client, block_number
         )
     if previous_block:
         for update in fetch_updates(client, report.vault, previous_block + 1, block_number):
-            message = drop_message(report, update)
-            if message is not None:
-                send_alert(Alert(AlertSeverity.MEDIUM, message, PROTOCOL))
+            for message in (drop_message(report, update), inflate_message(report, update)):
+                if message is not None:
+                    send_alert(Alert(AlertSeverity.MEDIUM, message, PROTOCOL))
     write_last_value_with_timestamp_to_file(cache_filename, cursor_key, block_number)
     _alert_once(f"{PROTOCOL}_l2_vault_stale_{report.vault.lower()}", stale_message(report, now))
 
 
 def main() -> None:
-    """Read finalized mainnet vault state and alert on booked losses and stale reports."""
+    """Read finalized mainnet vault state and alert on booked losses, inflated updates, and stale reports."""
     client = ChainManager.get_client(Chain.MAINNET)
     block_number = int(client.eth.get_block("finalized")["number"])
     now = int(datetime.now(UTC).timestamp())
