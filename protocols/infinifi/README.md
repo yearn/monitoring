@@ -20,7 +20,7 @@ This folder contains monitoring scripts for the Infinifi protocol.
 - **Redemption Pressure**: Alert if `pending redemptions / withdrawable liquidity` exceeds `80%`, including any pending redemptions while withdrawable liquidity is zero. Pending redemptions come from the API. If that figure is missing, the check is skipped and an open breach stays open.
 - **Farm Allocation Shift**: Alert if any farm allocation ratio (`farm assets / total TVL`) changes by more than `FARM_RATIO_CHANGE_ALERT_THRESHOLD` versus cached ratio. Farms below 1% of total TVL are excluded.
 - **Farm Activation**: Alert if a farm previously at `0` cached ratio moves above `FARM_RATIO_ACTIVATION_ALERT_THRESHOLD` of total TVL.
-- **Junior TVL Below Risky Exposure**: Alert if junior TVL (locked iUSD) covers less than 50% of risky farm TVL. Risky farms are all farms NOT in the `SAFE_FARM_IDENTIFIERS` whitelist.
+- **Junior floor**: see [Junior floor](#junior-floor). `junior.py` runs hourly.
 
 ## RWA Monitoring Scope
 
@@ -36,8 +36,39 @@ terms would need to be verified for each position before such a comparison could
 
 infiniFi's [slashing mechanics](https://docs.infinifi.xyz/slashing-mechanics) describe locked
 iUSD as the first-loss tranche protecting senior siUSD until that junior capital is depleted.
-The junior coverage alert tracks reported locked capital relative to risky farm exposure;
-it does not establish the recoverable value of any individual RWA position.
+The junior floor tracks how much of that tranche is still slashable after holders start
+unwinding. It does not establish the recoverable value of any individual RWA position.
+
+## Junior floor
+
+`junior.py` reads lock buckets and rebuilds open unwinding positions from
+`UnwindingStarted`, `UnwindingCanceled`, and `Withdrawal`, starting at the
+module's deployment block. A position's live balance comes from `balanceOf`,
+so accrued rewards and applied losses are included. Bucket `n` is still
+slashable `h` weeks out while `n + 1 > h`: a holder who starts unwinding now
+stays slashable for about `n + 1` weeks. An open position counts while its
+`toEpoch` is still ahead of the horizon.
+
+The RWA book is every maturity farm that exposes `escrow()` and has a non-zero
+`assets()`, priced in its USD stable. Fasanara is the GDADF, mF-ONE, and Genesis
+escrows. Both New Silver escrows are one issuer. Every other escrow is its own
+issuer. Pendle, outland, and other maturity farms are reported beside the book
+and are not part of the ratio.
+
+- **Floor**: HIGH alert, without emergency dispatch, when junior still slashable
+  in 4 weeks is below 30% of the RWA book or below 50% of the largest issuer.
+  The two lines keep separate latches, so an open book breach does not hide a
+  later issuer breach. Each re-arms after that line recovers or a monitoring
+  gap over 3 hours. At the December 2026 reassessment the book line was already
+  close to firing.
+- **Single unwind**: HIGH alert, without emergency dispatch, when one
+  `UnwindingStarted` in the last 7 days is at least $500,000 of iUSD.
+- **Wave**: HIGH alert, without emergency dispatch, when starts over the last
+  7 days exceed 10% of junior (locked plus unwinding). Same once-per-breach rule.
+
+The cursor and open positions are stored together. A malformed cache fails the
+run instead of replaying history. The first successful run scans from deployment,
+which takes well under a minute, and only alerts on starts from the last 7 days.
 
 ## L2 Vault Reports
 
