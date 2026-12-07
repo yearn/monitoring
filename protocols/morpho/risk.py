@@ -180,6 +180,7 @@ MARKETS_RISK_3 = {
         "0xdc113d1b16fb070de093b7e7beac43c02022d52dd04181cf59312417338a280d",  # PT-siUSD-22OCT2026/USDC -> lltv 86%, oracle: MorphoChainlinkOracleV2 — wrapper over PendleSparkLinearDiscountOracle 15%/yr, no AMM TWAP. Answer = linear * min(SY.exchangeRate(), YT.pyIndexStored()) / YT.pyIndexStored(), so a siUSD loss below the saved index scales the price down and yield above the index is ignored. InfiniFi RT (baseFeedTwo) and dummy USDC (quote, $1).
         "0x0c93c623fd2a78a2ffa36b019f74c400c3f3d81fcb22851c88e0c96e510f9689",  # PT-siUSD-7JAN2027/USDC -> lltv 86%, oracle: same stack as PT-siUSD-22OCT2026. Different PT and YT, same SY, same 15%/yr linear discount, InfiniFi RT and dummy USDC.
         "0xe3df58f9d3011b7481ff36b939fa5f8da642f34ea5792d25d3958dbf1efa26d7",  # USD3/USDC -> lltv 91.5%, oracle: MorphoChainlinkOracleV2, USD3 ERC4626 vault rate (underlying USDC). No price feeds; USDC = $1.
+        "0xd10718e2454aab539f7b128f46fd4248347bf3da0b360f5e5496709b29d3a4b3",  # USD3/USDT -> lltv 91.5%, oracle: MorphoChainlinkOracleV2 — USD3 ERC4626 vault rate (underlying USDC) + Chainlink USDC/USD; quote Chainlink USDT/USD.
         "0xf8c5aa31ea6b2a068a9eddb46dd110cae57bf0f12be9583a3f9a818effecba89",  # PT-USD3-17DEC2026/USDC -> lltv 86%, oracle: MorphoChainlinkOracleV2, PendleLinearDiscountOracleWrapper over a linear discount PT feed for PT-USD3, no AMM TWAP. No quote feed (USDC = $1). Discount 30% per year.
     ],
     Chain.BASE: [
@@ -195,6 +196,7 @@ MARKETS_RISK_3 = {
     Chain.KATANA: [
         "0xd8a93a4cd16f843c385391e208a9a9f2fd75aedfcca05e4810e5fbfcaa6baec6",  # wsrUSD/vbUSDC -> lltv 91.5%, oracle: API3 wsrUSD/rUSD Exchange Rate, rUSD = vbUSDC.
         "0xf7fc5cc82200ddf8f23188ddbd6727eda2c8bc41863e91fb767bbc6e4f71890e",  # siUSD/vbUSDC -> lltv 86%, oracle: MorphoChainlinkOracleV2, Chainlink SIUSD/USD; no quote feed (vbUSDC = USD).
+        "0xc715b319c48d69c9b176297a1ae175d61e4facb4e9a2c00ffd00026c5a54a5da",  # PT-siUSD-7JAN2027-(ETH)/vbUSDC -> lltv 86%, oracle: MorphoChainlinkOracleV2 — linear discount feed (15%/yr to 1 at 7 Jan 2027, no AMM TWAP, no InfiniFi exchange rate). No quote feed (vbUSDC = $1). Bridged Ethereum PT. A siUSD loss does not scale this price down, unlike the mainnet PT-siUSD oracle.
         "0xea8f588be62079a1ad874bf7c7217166b323e0fe8ea3e59b584430ed1b859ace",  # stcUSD/vbUSDC -> lltv 86%, oracle: MorphoChainlinkOracleV2, Chainlink STCAPUSD/CAPUSD exchange rate, Chainlink CAPUSD/USD and Chainlink USDC/USD.
     ],
     Chain.ARBITRUM: [
