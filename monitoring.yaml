@@ -74,20 +74,29 @@ protocols:
 
   cap:
     display_name: "CAP"
-    description: "CAP cUSD liquidity and governance monitoring on Mainnet"
-    cadence: "Hourly / Daily"
+    description: "CAP cUSD liquidity, agent health and governance monitoring on Mainnet"
+    cadence: "Hourly"
     tasks:
       - protocols/cap/status.py
       - protocols/cap/liquidity.py
+      - protocols/cap/agents.py
     monitors:
       - name: "stcUSD Backing"
         description: "Same-block cUSD balance covers stcUSD totalAssets plus lockedProfit"
       - name: "stcUSD Assets Per Share"
         description: "Critical alert if convertToAssets(1 stcUSD) decreases"
       - name: "Withdrawable Liquidity"
-        description: "Total withdrawable / same-block total supplied backing TVL <10% (HIGH) or <3% (CRITICAL)"
+        description: "Total or any single asset's withdrawable / same-block supplied <10% (HIGH) or <3% (CRITICAL)"
+      - name: "Reserve Assets & Pauses"
+        description: "cUSD reserve asset list changes; cUSD (HIGH) or Lender reserve (MEDIUM) pauses"
+      - name: "Oracle Staleness"
+        description: "Cap oracle price for a reserve asset older than its staleness limit"
+      - name: "Agent Health"
+        description: "Borrowing agent health <1.10 (HIGH) or <1.0 liquidatable (CRITICAL)"
+      - name: "Agent Liquidations"
+        description: "Active liquidation opened against an agent with debt"
       - name: "Large cUSD Mints"
-        description: "totalSupply delta >5% vs a cached prior no older than 36 hours"
+        description: "totalSupply growth >5% vs a baseline refreshed daily"
       - name: "Timelock"
         description: "CAP TimelockController events via Envio"
       - name: "Safe Multisig"

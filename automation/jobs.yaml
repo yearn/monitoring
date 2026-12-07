@@ -77,6 +77,10 @@ profiles:
       - { name: "usdai-large-mints",      script: protocols/usdai/large_mints.py }
       - { name: "stables-oracles",         script: protocols/stables/oracles.py }
       - { name: "cap-status",              script: protocols/cap/status.py }
+      # Moved from daily: its alerts latch, and the large-mint baseline is kept for a day.
+      # Its cache rows now live in the default cache-id.txt, so the first hourly run re-baselines.
+      - { name: "cap-liquidity",           script: protocols/cap/liquidity.py }
+      - { name: "cap-agents",              script: protocols/cap/agents.py }
       - { name: "yearn-alert-large-flows", script: protocols/yearn/alert_large_flows.py }
       - { name: "yearn-alert-small-parent-flows", script: protocols/yearn/alert_small_parent_flows.py }
       - { name: "yearn-check-strategy-keepers", script: protocols/yearn/check_strategy_keepers.py }
@@ -104,7 +108,6 @@ profiles:
       - { name: "morpho-governance-v2", script: protocols/morpho/governance_v2.py }
       - { name: "ethena",               script: protocols/ethena/ethena.py }
       - { name: "strata",               script: protocols/strata/main.py }
-      - { name: "cap-liquidity",        script: protocols/cap/liquidity.py }
       - { name: "tenderly",             script: utils/tenderly/tenderly.py }
       - { name: "yearn-check-shadow-debt", script: protocols/yearn/check_shadow_debt.py, enabled: false }
       - { name: "compound",             script: protocols/compound/main.py }
