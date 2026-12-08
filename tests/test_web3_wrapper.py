@@ -1,5 +1,6 @@
 """Tests for web3_wrapper."""
 
+import json
 import os
 import unittest
 from unittest.mock import patch
@@ -260,3 +261,56 @@ class TestProviderCredentialsStayOutOfDiagnostics(unittest.TestCase):
 
         self.assertEqual(valid, [])
         self._assert_no_keys("\n".join(logs.output))
+
+
+class TestChainIdCaching(unittest.TestCase):
+    """web3's validation middleware asks for eth_chainId on every eth_call; the provider caches it."""
+
+    URLS = ["https://rpc-a.example", "https://rpc-b.example"]
+    ABI = [
+        {
+            "name": "decimals",
+            "type": "function",
+            "stateMutability": "view",
+            "inputs": [],
+            "outputs": [{"type": "uint8", "name": ""}],
+        }
+    ]
+
+    def _serve(self, provider: MultiHTTPProvider) -> list[str]:
+        """Answer the provider's HTTP posts locally and return the methods sent."""
+        sent: list[str] = []
+
+        def post(_uri: object, data: bytes | dict, **_kwargs: object) -> bytes:
+            body = json.loads(data) if isinstance(data, bytes) else data
+            replies = []
+            for request in body if isinstance(body, list) else [body]:
+                sent.append(request["method"])
+                result = {"eth_chainId": "0x1", "eth_call": "0x" + "00" * 31 + "06"}[request["method"]]
+                replies.append({"jsonrpc": "2.0", "id": request["id"], "result": result})
+            return json.dumps(replies if isinstance(body, list) else replies[0]).encode()
+
+        setattr(provider._request_session_manager, "make_post_request", post)
+        return sent
+
+    def test_repeated_calls_fetch_chain_id_once(self):
+        provider = MultiHTTPProvider(self.URLS)
+        sent = self._serve(provider)
+        token = Web3(provider).eth.contract(
+            address=Web3.to_checksum_address("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"), abi=self.ABI
+        )
+
+        results = [token.functions.decimals().call() for _ in range(5)]
+        provider._rotate_provider()
+        results.append(token.functions.decimals().call())
+
+        self.assertEqual(results, [6] * 6)
+        self.assertEqual(sent.count("eth_call"), 6)
+        self.assertEqual(sent.count("eth_chainId"), 1)
+
+    def test_only_chain_id_is_cached(self):
+        provider = MultiHTTPProvider(self.URLS)
+
+        self.assertTrue(provider.cache_allowed_requests)
+        self.assertEqual(provider.cacheable_requests, {"eth_chainId"})
+        self.assertIsNone(provider.request_cache_validation_threshold)

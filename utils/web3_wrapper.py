@@ -28,6 +28,14 @@ DEFAULT_PROVIDER_URLS: Dict[int, str] = PUBLIC_RPC_URLS
 # rate-limited public RPC that accepts but never answers) so retries can rotate.
 REQUEST_TIMEOUT_SECONDS = 60
 
+# web3's validation middleware asks for eth_chainId twice per eth_call (request
+# and response), so without a cache it outnumbers the real calls. Every URL a
+# provider rotates through serves the same chain, so the answer never changes.
+# Block-based methods stay uncached: web3 validates those against the finalized
+# block, which costs extra requests. web3 keys the cache by thread, so each
+# thread fetches the chain ID once.
+CACHEABLE_REQUESTS = {RPCEndpoint("eth_chainId")}
+
 T = TypeVar("T")  # Generic type for return values
 
 # Cap on the per-attempt backoff sleep so exponential growth cannot stall a run
@@ -110,7 +118,15 @@ class MultiHTTPProvider(HTTPProvider, RetryProviders):
         RetryProviders.__init__(self, providers, max_retries, backoff_factor)
         self.request_kwargs = request_kwargs or {}
         self.request_kwargs.setdefault("timeout", REQUEST_TIMEOUT_SECONDS)
-        super().__init__(endpoint_uri=self.endpoint_uri, request_kwargs=self.request_kwargs)
+        super().__init__(
+            endpoint_uri=self.endpoint_uri,
+            request_kwargs=self.request_kwargs,
+            cache_allowed_requests=True,
+            cacheable_requests=CACHEABLE_REQUESTS,
+            # Only eth_chainId is cached and it needs no block validation. Leaving
+            # this unset makes web3 fetch eth_chainId once more to pick a threshold.
+            request_cache_validation_threshold=None,
+        )
 
     def _validate_urls(self, urls: List[str]) -> List[str]:
         """Validate and filter provider URLs"""
