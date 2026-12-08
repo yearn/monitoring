@@ -1,4 +1,3 @@
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 from decimal import localcontext
 from types import SimpleNamespace
@@ -8,6 +7,7 @@ import pytest
 import protocols.cap.liquidity as liquidity
 import utils.alert_latch as latch
 from utils.alert import Alert, AlertSeverity
+from utils.multicall import Call, MulticallError
 
 type RpcCall = tuple[str, tuple[object, ...], int]
 
@@ -41,6 +41,7 @@ class Harness:
     # Supply cache rows written with a timestamp: key -> (value, timestamp)
     supply: dict[str, tuple[int, int]] = field(default_factory=dict)
     now: int = NOW
+    multicalls: int = 0
 
 
 @pytest.fixture
@@ -81,67 +82,58 @@ def run_monitor(
     protocol_paused: bool = False,
     oracle_reverts: bool = False,
 ) -> None:
-    """Run the monitor once against mocked RPC responses."""
+    """Run the monitor once against mocked direct calls and multicalls."""
     assets = [f"0x{i:040x}" for i in range(1, len(specs) + 1)]
-    asset_rows: list[object] = []
-    oracle_rows: list[object] = []
-    for spec in specs:
-        reserve_data = (0, "vault", "debt", "receiver", spec.decimals, spec.lender_paused, 0)
-        asset_rows += [spec.withdrawable, spec.direct_balance, spec.decimals, spec.symbol, spec.tvl]
-        asset_rows += [spec.cusd_paused, reserve_data]
-        oracle_rows += [(10**8, harness.now - spec.price_age), spec.staleness]
-    batches: Iterator[list[object] | None] = iter(
-        [
-            [*(f"vault-{i}" for i in range(len(specs))), protocol_paused],
-            asset_rows,
-            None if oracle_reverts else oracle_rows,
-        ]
-    )
+    by_asset = dict(zip(assets, specs, strict=True))
+    by_vault = {f"vault-{i}": spec for i, spec in enumerate(specs)}
+    multicall3 = SimpleNamespace(address="multicall3")
 
-    class ContractCall:
-        def __init__(self, name: str, args: tuple[object, ...]) -> None:
-            self.name = name
-            self.args = args
-
-        def call(self, *, block_identifier: int) -> object:
-            call = (self.name, self.args, block_identifier)
-            if self.name in {"assets", "totalSupply"}:
-                harness.calls.append(call)
-                return assets if self.name == "assets" else current_supply
-            return call
-
-    class Batch:
-        def __enter__(self) -> "Batch":
-            return self
-
-        def __exit__(self, *_args: object) -> None:
+    def answer(call: Call) -> object:
+        address, name = call.contract.address, call.function
+        arg = str(call.args[0]) if call.args else ""
+        if name == "fractionalReserveVault":
+            return f"vault-{assets.index(arg)}"
+        if name == "getCurrentBlockTimestamp":
+            return harness.now
+        if name == "paused()":
+            return protocol_paused
+        if name == "totalSupply":
+            return current_supply
+        if name == "maxWithdraw(address)":
+            return by_vault[address].withdrawable
+        if name in {"balanceOf", "decimals", "symbol"}:
+            spec = by_asset[address]
+            return {"balanceOf": spec.direct_balance, "decimals": spec.decimals, "symbol": spec.symbol}[name]
+        spec = by_asset[arg]
+        if name == "totalSupplies":
+            if spec.tvl is None:
+                raise MulticallError(f"Multicall subcall reverted: totalSupplies({arg})")
+            return spec.tvl
+        if name == "paused(address)":
+            return spec.cusd_paused
+        if name == "reservesData":
+            return (0, "vault", "debt", "receiver", spec.decimals, spec.lender_paused, 0)
+        if oracle_reverts:
             return None
+        return (10**8, harness.now - spec.price_age) if name == "getPrice" else spec.staleness
 
-        def add(self, call: RpcCall) -> None:
-            harness.calls.append(call)
+    def fake_aggregate3(_client: object, calls: list[Call], block: int) -> list[object]:
+        harness.multicalls += 1
+        harness.calls += [(call.function, call.args, block) for call in calls]
+        return [answer(call) for call in calls]
 
-        def execute(self) -> list[object]:
-            rows = next(batches)
-            if rows is None:
-                raise ValueError("execution reverted")
-            return rows
+    class AssetsCall:
+        def call(self, *, block_identifier: int) -> list[str]:
+            harness.calls.append(("assets", (), block_identifier))
+            return assets
 
-    names = ["assets", "fractionalReserveVault", "maxWithdraw", "balanceOf", "decimals", "symbol"]
-    names += ["totalSupplies", "totalSupply", "reservesData", "getPrice", "staleness"]
-    functions = SimpleNamespace(**{name: lambda *args, name=name: ContractCall(name, args) for name in names})
-    contract = SimpleNamespace(
-        functions=functions,
-        get_function_by_signature=lambda signature: lambda *args: ContractCall(signature, args),
-    )
-    client = SimpleNamespace(
-        eth=SimpleNamespace(
-            block_number=BLOCK,
-            get_block=lambda _block: {"timestamp": harness.now},
-            contract=lambda **_kwargs: contract,
-        ),
-        batch_requests=Batch,
-    )
+    def contract(*, address: str, abi: object) -> SimpleNamespace:
+        return SimpleNamespace(address=address, functions=SimpleNamespace(assets=AssetsCall))
+
+    client = SimpleNamespace(eth=SimpleNamespace(block_number=BLOCK, contract=contract))
     monkeypatch.setattr(liquidity.ChainManager, "get_client", lambda _chain: client)
+    monkeypatch.setattr(liquidity, "aggregate3", fake_aggregate3)
+    monkeypatch.setattr(liquidity, "block_timestamp_call", lambda _client: Call(multicall3, "getCurrentBlockTimestamp"))
 
     liquidity.main()
 
@@ -202,6 +194,7 @@ def test_liquidity_aggregates_assets_with_different_decimals_at_one_block(
     assert "Total TVL: 100.000000" in message
     assert "Withdrawable / TVL: 6.00%" in message
     assert {call[2] for call in harness.calls} == {BLOCK}
+    assert harness.multicalls == 2
     assert [call[1] for call in harness.calls if call[0] == "totalSupplies"] == [
         ("0x0000000000000000000000000000000000000001",),
         ("0x0000000000000000000000000000000000000002",),
@@ -263,7 +256,7 @@ def test_zero_tvl_skips_liquidity_alert_and_updates_supply(
 
 
 def test_missing_total_supplies_is_rejected(monkeypatch: pytest.MonkeyPatch, harness: Harness) -> None:
-    with pytest.raises(RuntimeError, match="USDC totalSupplies"):
+    with pytest.raises(MulticallError, match="totalSupplies"):
         run_monitor(monkeypatch, harness, [AssetSpec(1_000_000, None, decimals=6)])
 
 

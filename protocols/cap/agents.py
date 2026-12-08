@@ -2,12 +2,12 @@
 
 Agents borrow cUSD reserve assets against collateral that restakers delegate to
 them. The Lender reports each agent's debt, coverage and health (liquidation
-threshold times coverage over debt, in ray). Below 1.0 anyone can open a
-liquidation; after the Lender's grace period it can be executed.
+threshold times coverage over debt, in ray). The Lender only lets anyone open or
+execute a liquidation while health is below 1.0, so the CRITICAL health alert is
+also the liquidation alert; reading ``liquidationStart`` would add nothing earlier.
 """
 
 import hashlib
-import time
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
@@ -17,6 +17,7 @@ from utils.alert import Alert, AlertSeverity
 from utils.alert_latch import alert_on_change, alert_on_escalation
 from utils.chains import Chain
 from utils.logger import get_logger
+from utils.multicall import Call, aggregate3
 from utils.web3_wrapper import ChainManager
 
 PROTOCOL = "cap"
@@ -30,11 +31,10 @@ USD_DECIMALS = 8
 # is where a liquidation restores an agent, and live agents sit just under it,
 # so the alert floor leaves room below that.
 HEALTH_HIGH_THRESHOLD = Decimal("1.10")
-# Below 1.0 the agent can be liquidated.
+# Below 1.0 anyone can open a liquidation against the agent.
 HEALTH_CRITICAL_THRESHOLD = Decimal("1.0")
 
 CACHE_KEY_AGENT_HEALTH_PREFIX = "CAP_AGENT_HEALTH_"
-CACHE_KEY_AGENT_LIQUIDATION_PREFIX = "CAP_AGENT_LIQUIDATION_"
 CACHE_KEY_AGENT_SET = "CAP_AGENT_SET"
 
 logger = get_logger("cap_agents")
@@ -50,7 +50,6 @@ class AgentState:
     ltv: int
     liquidation_threshold: int
     health: int
-    liquidation_start: int
 
 
 @dataclass(frozen=True)
@@ -59,14 +58,6 @@ class LenderParams:
 
     target_health: int
     grace: int
-    expiry: int
-
-
-def _to_int(value: Any, label: str) -> int:
-    """Convert an RPC response to int and fail with field context when absent."""
-    if value is None:
-        raise RuntimeError(f"CAP agents RPC returned no value for {label}")
-    return int(value)
 
 
 def _ray(value: int) -> Decimal:
@@ -84,11 +75,6 @@ def _link(address: str) -> str:
     return f"[{address}](https://etherscan.io/address/{address})"
 
 
-def _utc(timestamp: int) -> str:
-    """Format a Unix timestamp as UTC."""
-    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(timestamp))
-
-
 def health_rank(agent: AgentState) -> int:
     """Return 2 when liquidatable, 1 below the HIGH floor, else 0. Agents without debt are 0."""
     if agent.total_debt == 0:
@@ -99,17 +85,6 @@ def health_rank(agent: AgentState) -> int:
     if health < HEALTH_HIGH_THRESHOLD:
         return 1
     return 0
-
-
-def _position_lines(agent: AgentState) -> str:
-    """Describe an agent's position for alert messages."""
-    return (
-        f"Agent: {_link(agent.address)}\n"
-        f"Health: {_ray(agent.health):.3f}\n"
-        f"Debt: {_usd(agent.total_debt)}\n"
-        f"Coverage: {_usd(agent.total_delegation)}\n"
-        f"LTV: {_ray(agent.ltv):.2%} (liquidation threshold {_ray(agent.liquidation_threshold):.0%})"
-    )
 
 
 def check_agent_health(agent: AgentState, params: LenderParams) -> None:
@@ -125,9 +100,20 @@ def check_agent_health(agent: AgentState, params: LenderParams) -> None:
         severity = AlertSeverity.CRITICAL if rank == 2 else AlertSeverity.HIGH
         title = "CAP AGENT LIQUIDATABLE" if rank == 2 else "CAP agent health low"
         floor = HEALTH_CRITICAL_THRESHOLD if rank == 2 else HEALTH_HIGH_THRESHOLD
+        liquidation_note = (
+            f"Anyone can now open a liquidation. It becomes executable {params.grace / 3600:g}h after opening, "
+            "or at once in an emergency liquidation.\n"
+            if rank == 2
+            else ""
+        )
         message = (
             f"*{title}*\n"
-            f"{_position_lines(agent)}\n"
+            f"Agent: {_link(agent.address)}\n"
+            f"Health: {_ray(agent.health):.3f}\n"
+            f"Debt: {_usd(agent.total_debt)}\n"
+            f"Coverage: {_usd(agent.total_delegation)}\n"
+            f"LTV: {_ray(agent.ltv):.2%} (liquidation threshold {_ray(agent.liquidation_threshold):.0%})\n"
+            f"{liquidation_note}"
             f"Alert floor: {floor}; Cap target health: {_ray(params.target_health):.2f}\n"
             f"🔗 Lender {_link(LENDER)}"
         )
@@ -135,44 +121,6 @@ def check_agent_health(agent: AgentState, params: LenderParams) -> None:
         # this notifies without triggering emergency withdrawal.
         alert = Alert(severity, message, PROTOCOL, dispatch=False)
     alert_on_escalation(f"{CACHE_KEY_AGENT_HEALTH_PREFIX}{agent.address.lower()}", rank, alert)
-
-
-def liquidation_active(agent: AgentState, params: LenderParams, now: int) -> bool:
-    """Return whether the agent has debt and an opened liquidation that has not expired.
-
-    The Lender keeps ``liquidationStart`` after a liquidation expires or the debt is
-    repaid, so a non-zero start alone is not an active liquidation.
-    """
-    start = agent.liquidation_start
-    return start > 0 and agent.total_debt > 0 and now < start + params.expiry
-
-
-def check_liquidation_opened(agent: AgentState, params: LenderParams, now: int) -> None:
-    """Alert once per active liquidation, before its grace period ends.
-
-    Args:
-        agent: Current agent position.
-        params: Lender liquidation settings.
-        now: Timestamp of the pinned block.
-    """
-    start = agent.liquidation_start
-    active = liquidation_active(agent, params, now)
-    alert = None
-    if active:
-        message = (
-            "*CAP agent liquidation opened*\n"
-            f"{_position_lines(agent)}\n"
-            f"Opened: {_utc(start)}\n"
-            f"Executable from: {_utc(start + params.grace)}\n"
-            f"Expires: {_utc(start + params.expiry)}\n"
-            f"🔗 Lender {_link(LENDER)}"
-        )
-        alert = Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False)
-    alert_on_change(
-        f"{CACHE_KEY_AGENT_LIQUIDATION_PREFIX}{agent.address.lower()}",
-        str(start) if active else "",
-        alert,
-    )
 
 
 def check_agent_set(agents: list[str]) -> None:
@@ -195,41 +143,30 @@ def check_agent_set(agents: list[str]) -> None:
     )
 
 
-def load_agents(client: Any) -> tuple[int, LenderParams, list[AgentState]]:
+def load_agents(client: Any) -> tuple[LenderParams, list[AgentState]]:
     """Read Lender settings and every agent's position at one Mainnet block.
 
+    Costs three RPC calls whatever the number of agents: the block number,
+    ``Delegation.agents()``, and one Multicall3 call for everything else.
+
     Args:
-        client: Mainnet Web3 client supporting batch requests.
+        client: Mainnet Web3 client.
 
     Returns:
-        The block timestamp, Lender settings and one state per agent listed by Delegation.
+        Lender settings and one state per agent listed by Delegation.
     """
-    block_number = _to_int(client.eth.block_number, "latest block number")
-    block_timestamp = int(client.eth.get_block(block_number)["timestamp"])
+    block_number = int(client.eth.block_number)
     lender = client.eth.contract(address=LENDER, abi=load_abi("protocols/cap/abi/Lender.json"))
     delegation = client.eth.contract(address=DELEGATION, abi=load_abi("protocols/cap/abi/Delegation.json"))
     agents = list(delegation.functions.agents().call(block_identifier=block_number))
     logger.info("Loading %s CAP agents at block=%s", len(agents), block_number)
 
-    with client.batch_requests() as batch:
-        batch.add(lender.functions.targetHealth().call(block_identifier=block_number))
-        batch.add(lender.functions.grace().call(block_identifier=block_number))
-        batch.add(lender.functions.expiry().call(block_identifier=block_number))
-        for agent in agents:
-            batch.add(lender.functions.agent(agent).call(block_identifier=block_number))
-            batch.add(lender.functions.liquidationStart(agent).call(block_identifier=block_number))
-        responses = batch.execute()
+    calls = [Call(lender, "targetHealth"), Call(lender, "grace")]
+    calls += [Call(lender, "agent", (agent,)) for agent in agents]
+    target_health, grace, *positions = aggregate3(client, calls, block_number)
 
-    params = LenderParams(
-        target_health=_to_int(responses[0], "Lender targetHealth"),
-        grace=_to_int(responses[1], "Lender grace"),
-        expiry=_to_int(responses[2], "Lender expiry"),
-    )
     states = []
-    for index, agent in enumerate(agents):
-        position = responses[3 + 2 * index]
-        if position is None:
-            raise RuntimeError(f"CAP agents RPC returned no value for Lender.agent({agent})")
+    for agent, position in zip(agents, positions, strict=True):
         delegation_value, _slashable, debt, ltv, liquidation_threshold, health = (int(value) for value in position)
         states.append(
             AgentState(
@@ -239,16 +176,15 @@ def load_agents(client: Any) -> tuple[int, LenderParams, list[AgentState]]:
                 ltv=ltv,
                 liquidation_threshold=liquidation_threshold,
                 health=health,
-                liquidation_start=_to_int(responses[4 + 2 * index], f"Lender.liquidationStart({agent})"),
             )
         )
-    return block_timestamp, params, states
+    return LenderParams(target_health=int(target_health), grace=int(grace)), states
 
 
 def main() -> None:
-    """Check every CAP agent's health and liquidation state on Mainnet."""
+    """Check every CAP agent's health on Mainnet."""
     client = ChainManager.get_client(Chain.MAINNET)
-    now, params, agents = load_agents(client)
+    params, agents = load_agents(client)
     check_agent_set([agent.address for agent in agents])
 
     borrowers = [agent for agent in agents if agent.total_debt > 0]
@@ -268,7 +204,6 @@ def main() -> None:
 
     for agent in agents:
         check_agent_health(agent, params)
-        check_liquidation_opened(agent, params, now)
 
 
 if __name__ == "__main__":

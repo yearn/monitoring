@@ -45,43 +45,11 @@
   },
   {
     "inputs": [],
-    "name": "expiry",
-    "outputs": [
-      {
-        "internalType": "uint256",
-        "name": "expiryPeriod",
-        "type": "uint256"
-      }
-    ],
-    "stateMutability": "view",
-    "type": "function"
-  },
-  {
-    "inputs": [],
     "name": "grace",
     "outputs": [
       {
         "internalType": "uint256",
         "name": "gracePeriod",
-        "type": "uint256"
-      }
-    ],
-    "stateMutability": "view",
-    "type": "function"
-  },
-  {
-    "inputs": [
-      {
-        "internalType": "address",
-        "name": "_agent",
-        "type": "address"
-      }
-    ],
-    "name": "liquidationStart",
-    "outputs": [
-      {
-        "internalType": "uint256",
-        "name": "startTime",
         "type": "uint256"
       }
     ],

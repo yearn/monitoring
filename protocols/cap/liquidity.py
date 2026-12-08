@@ -17,6 +17,7 @@ from utils.cache import (
 from utils.chains import Chain
 from utils.config import Config
 from utils.logger import get_logger
+from utils.multicall import Call, aggregate3, block_timestamp_call
 from utils.web3_wrapper import ChainManager
 
 CUSD = "0xcCcc62962d17b8914c62D74FfB843d73B2a3cccC"
@@ -40,8 +41,8 @@ CACHE_KEY_ASSET_SET = "CAP_ASSET_SET"
 CACHE_KEY_PAUSED = "CAP_PAUSED"
 CACHE_KEY_ORACLE_STALE = "CAP_ORACLE_STALE"
 
-# Fields read per asset in the second batch, in order.
-ASSET_FIELDS = 7
+# Calls per asset in the second multicall, in order.
+ASSET_FIELDS = 9
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,19 @@ class AssetReserve:
     def supplied_units(self) -> Decimal:
         """Total supplied amount, including borrowed funds, in whole tokens."""
         return Decimal(self.total_supplied) / (Decimal(10) ** self.decimals)
+
+
+@dataclass(frozen=True)
+class ReserveSnapshot:
+    """Everything the liquidity checks read, pinned to one block."""
+
+    assets: list[str]
+    protocol_paused: bool
+    reserves: list[AssetReserve]
+    # (price, lastUpdated, staleness) per asset; None when an oracle read reverted.
+    prices: list[tuple[int, int, int]] | None
+    block_timestamp: int
+    total_supply: int
 
 
 def _to_int(value: Any) -> int:
@@ -205,7 +219,7 @@ def check_oracle_staleness(prices: list[tuple[int, int, int]] | None, reserves: 
     """
     if prices is None:
         stale = ["oracle read failed"]
-        details = ["Cap oracle getPrice/staleness reverted for the reserve assets"]
+        details = ["Cap oracle getPrice/staleness reverted for a reserve asset"]
     else:
         stale, details = [], []
         for reserve, (price, updated, max_age) in zip(reserves, prices):
@@ -259,88 +273,103 @@ def check_large_mint(current_supply_raw: int) -> None:
         write_last_value_with_timestamp_to_file(cache_filename, CACHE_KEY_LAST_SUPPLY, current_supply_raw)
 
 
-def _read_oracle(client: Any, assets: list[str], block_number: int) -> list[tuple[int, int, int]] | None:
-    """Read ``getPrice`` and ``staleness`` per asset; None when the oracle reverts.
+def _oracle_prices(rows: list[Any]) -> list[tuple[int, int, int]] | None:
+    """Return ``(price, lastUpdated, staleness)`` per asset, or None if any oracle read reverted.
 
-    Kept in its own batch so a reverting price feed cannot hide the liquidity checks.
+    Args:
+        rows: Alternating ``getPrice`` and ``staleness`` results, None where a subcall reverted.
     """
-    oracle = client.eth.contract(address=ORACLE, abi=load_abi("protocols/cap/abi/Oracle.json"))
-    try:
-        with client.batch_requests() as batch:
-            for asset in assets:
-                batch.add(oracle.functions.getPrice(asset).call(block_identifier=block_number))
-                batch.add(oracle.functions.staleness(asset).call(block_identifier=block_number))
-            responses = batch.execute()
-    except Exception as exc:
-        logger.warning("CAP oracle read failed: %s", exc)
-        return None
     prices = []
-    for index in range(len(assets)):
-        price_data, max_age = responses[2 * index], responses[2 * index + 1]
+    for price_data, max_age in zip(rows[::2], rows[1::2], strict=True):
         if price_data is None or max_age is None:
             return None
         prices.append((int(price_data[0]), int(price_data[1]), int(max_age)))
     return prices
 
 
-def main() -> None:
-    """Read cUSD reserves at one Mainnet block and run every liquidity check."""
-    client = ChainManager.get_client(Chain.MAINNET)
+def load_reserves(client: Any) -> ReserveSnapshot:
+    """Read every cUSD reserve at one Mainnet block.
+
+    Costs four RPC calls whatever the number of assets: the block number,
+    ``cUSD.assets()``, and two Multicall3 calls (vault addresses, then everything else).
+
+    Args:
+        client: Mainnet Web3 client.
+
+    Returns:
+        The reserve snapshot.
+    """
     block_number = int(client.eth.block_number)
-    block_timestamp = int(client.eth.get_block(block_number)["timestamp"])
     ctoken = client.eth.contract(address=CUSD, abi=load_abi("protocols/cap/abi/CToken.json"))  # aka cusd
     lender = client.eth.contract(address=LENDER, abi=load_abi("protocols/cap/abi/Lender.json"))
+    oracle = client.eth.contract(address=ORACLE, abi=load_abi("protocols/cap/abi/Oracle.json"))
+    vault_abi = load_abi("protocols/cap/abi/YearnV3Vault.json")
+    erc20_abi = load_abi("common-abi/ERC20.json")
 
     assets = list(ctoken.functions.assets().call(block_identifier=block_number))
 
-    # Batch 1: resolve vault addresses for each asset, and the protocol-wide pause flag.
-    with client.batch_requests() as batch:
-        for asset in assets:
-            batch.add(ctoken.functions.fractionalReserveVault(asset).call(block_identifier=block_number))
-        batch.add(ctoken.get_function_by_signature("paused()")().call(block_identifier=block_number))
-        batch_one = batch.execute()
-    vault_addresses, protocol_paused = batch_one[:-1], bool(batch_one[-1])
+    # Multicall 1: vault addresses for each asset.
+    vaults = aggregate3(client, [Call(ctoken, "fractionalReserveVault", (asset,)) for asset in assets], block_number)
 
-    # Batch 2: withdrawable liquidity, supplied assets and pause flags at the same block.
-    with client.batch_requests() as batch:
-        for asset, vault_addr in zip(assets, vault_addresses):
-            vault = client.eth.contract(address=vault_addr, abi=load_abi("protocols/cap/abi/YearnV3Vault.json"))
-            token = client.eth.contract(address=asset, abi=load_abi("common-abi/ERC20.json"))
-            batch.add(vault.functions.maxWithdraw(CUSD).call(block_identifier=block_number))
-            batch.add(token.functions.balanceOf(CUSD).call(block_identifier=block_number))
-            batch.add(token.functions.decimals().call(block_identifier=block_number))
-            batch.add(token.functions.symbol().call(block_identifier=block_number))
-            batch.add(ctoken.functions.totalSupplies(asset).call(block_identifier=block_number))
-            batch.add(ctoken.get_function_by_signature("paused(address)")(asset).call(block_identifier=block_number))
-            batch.add(lender.functions.reservesData(asset).call(block_identifier=block_number))
-        responses = batch.execute()
+    # Multicall 2: liquidity, pauses and supply, plus oracle reads that may revert
+    # without hiding the rest.
+    calls = [block_timestamp_call(client), Call(ctoken, "paused()"), Call(ctoken, "totalSupply")]
+    for asset, vault_address in zip(assets, vaults, strict=True):
+        vault = client.eth.contract(address=vault_address, abi=vault_abi)
+        token = client.eth.contract(address=asset, abi=erc20_abi)
+        calls += [
+            Call(vault, "maxWithdraw(address)", (CUSD,)),
+            Call(token, "balanceOf", (CUSD,)),
+            Call(token, "decimals", allow_failure=True),
+            Call(token, "symbol", allow_failure=True),
+            Call(ctoken, "totalSupplies", (asset,)),
+            Call(ctoken, "paused(address)", (asset,)),
+            Call(lender, "reservesData", (asset,)),
+            Call(oracle, "getPrice", (asset,), allow_failure=True),
+            Call(oracle, "staleness", (asset,), allow_failure=True),
+        ]
+    block_timestamp, protocol_paused, total_supply, *rows = aggregate3(client, calls, block_number)
 
     reserves = []
+    oracle_rows: list[Any] = []
     for index, asset in enumerate(assets):
-        (vault_withdrawable, direct_balance, decimals, symbol, total_supplied, asset_paused, reserve_data) = responses[
+        (withdrawable, balance, decimals, symbol, supplied, asset_paused, reserve_data, price, max_age) = rows[
             index * ASSET_FIELDS : (index + 1) * ASSET_FIELDS
         ]
-        symbol = symbol or "UNKNOWN"
-        if total_supplied is None:
-            raise RuntimeError(f"CAP liquidity RPC returned no value for {symbol} totalSupplies")
         reserves.append(
             AssetReserve(
                 address=asset,
-                symbol=symbol,
+                symbol=symbol or "UNKNOWN",
                 decimals=int(decimals) if decimals is not None else 18,
-                withdrawable=int(vault_withdrawable or 0) + int(direct_balance or 0),
-                total_supplied=int(total_supplied),
+                withdrawable=int(withdrawable) + int(balance),
+                total_supplied=int(supplied),
                 cusd_paused=bool(asset_paused),
                 # reservesData: (id, vault, debtToken, interestReceiver, decimals, paused, minBorrow)
-                lender_paused=bool(reserve_data[5]) if reserve_data is not None else False,
+                lender_paused=bool(reserve_data[5]),
             )
         )
+        oracle_rows += [price, max_age]
+    if any(row is None for row in oracle_rows):
+        logger.warning("CAP oracle read reverted for at least one reserve asset")
+    return ReserveSnapshot(
+        assets=assets,
+        protocol_paused=bool(protocol_paused),
+        reserves=reserves,
+        prices=_oracle_prices(oracle_rows),
+        block_timestamp=int(block_timestamp),
+        total_supply=int(total_supply),
+    )
 
-    check_asset_set(assets)
-    check_liquidity(reserves)
-    check_paused(protocol_paused, reserves)
-    check_oracle_staleness(_read_oracle(client, assets, block_number), reserves, block_timestamp)
-    check_large_mint(int(ctoken.functions.totalSupply().call(block_identifier=block_number)))
+
+def main() -> None:
+    """Read cUSD reserves at one Mainnet block and run every liquidity check."""
+    client = ChainManager.get_client(Chain.MAINNET)
+    snapshot = load_reserves(client)
+    check_asset_set(snapshot.assets)
+    check_liquidity(snapshot.reserves)
+    check_paused(snapshot.protocol_paused, snapshot.reserves)
+    check_oracle_staleness(snapshot.prices, snapshot.reserves, snapshot.block_timestamp)
+    check_large_mint(snapshot.total_supply)
 
 
 if __name__ == "__main__":

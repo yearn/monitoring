@@ -45,8 +45,15 @@ The baseline is refreshed once it is 24 hours old, or right after an alert, so h
 
 The hourly [agents.py](./agents.py) monitor reads every agent listed by the [Delegation contract](https://etherscan.io/address/0xF3E3Eae671000612CE3Fd15e1019154C1a4d693F) and its position from the [Lender](https://etherscan.io/address/0x15622c3dbbc5614E6DFa9446603c1779647f01FC) `agent()` view: restaker coverage, debt, LTV, liquidation threshold and health. Health is the liquidation threshold times coverage over debt. Coverage is priced by the Cap oracle, so health moves with the delegated collateral's price.
 
-1. **Health.** An agent with debt and health **below 1.10** sends a HIGH alert, and **below 1.0** (liquidatable) a CRITICAL one. Each agent alerts once per level and re-arms after recovery. Cap's `targetHealth` (1.25) is where a liquidation restores an agent; live agents sit close to it, so it is not used as an alert floor.
-2. **Liquidations.** A non-zero `liquidationStart(agent)` for an agent with debt, before the Lender's `expiry`, sends a HIGH alert with the time the liquidation becomes executable (`grace`, 12 hours) and when it expires (72 hours). The Lender keeps the start time after expiry or repayment, so those are ignored.
+1. **Health.** An agent with debt and health **below 1.10** sends a HIGH alert, and **below 1.0** a CRITICAL one. Each agent alerts once per level and re-arms after recovery. Cap's `targetHealth` (1.25) is where a liquidation restores an agent; live agents sit close to it, so it is not used as an alert floor.
+2. **Liquidations.** The Lender only lets anyone open or execute a liquidation while health is below 1.0 (`ValidationLogic.validateOpenLiquidation` and `validateLiquidation`), so the CRITICAL alert is the liquidation alert. It notes that a liquidation becomes executable after the Lender's `grace` period (12 hours), or at once in an emergency liquidation. `liquidationStart` is not read: it can only be set while health is below 1.0, and it stays set after a liquidation expires or is repaid.
 3. **Agent list.** A change to `Delegation.agents()` sends a LOW alert. The first run stores the list silently.
 
 Total debt over total coverage and the lowest health are logged each run. Agent alerts do not trigger emergency withdrawal: restaker collateral absorbs an agent default before cUSD holders do.
+
+## RPC Cost
+
+Both hourly scripts read through [Multicall3](../../utils/multicall.py), so the number of calls does not grow with agents or assets and no events are scanned:
+
+- `agents.py`: 3 calls per run (block number, `Delegation.agents()`, one multicall).
+- `liquidity.py`: 4 calls per run (block number, `cUSD.assets()`, one multicall for vault addresses, one for everything else).
