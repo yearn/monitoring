@@ -12,6 +12,7 @@ from protocols.infinifi.junior import (
     Position,
     Start,
     apply_logs,
+    check_flights,
     check_floor,
     decode_state,
     encode_state,
@@ -19,6 +20,7 @@ from protocols.infinifi.junior import (
     epoch_start,
     floor_message,
     issuer_books,
+    live_unwind_message,
     locked_floor,
     position_key,
     reduce_logs,
@@ -202,7 +204,7 @@ def test_issuer_breach_alerts_while_the_book_breach_is_already_open(monkeypatch)
         "protocols.infinifi.junior.write_last_value_with_timestamp_to_file",
         lambda _file, key, value: state.__setitem__(key, value),
     )
-    monkeypatch.setattr("protocols.infinifi.junior.send_alert", alerts.append)
+    monkeypatch.setattr("protocols.infinifi.junior.send_alert", lambda alert: alerts.append(alert) or True)
     books = [
         EscrowBook("0x" + "11" * 20, next(iter(FASANARA_ESCROWS)), Decimal(50)),
         EscrowBook("0x" + "22" * 20, "0x" + "55" * 20, Decimal(50)),
@@ -220,3 +222,33 @@ def test_issuer_breach_alerts_while_the_book_breach_is_already_open(monkeypatch)
 
 def test_floor_amount_is_whole_dollars() -> None:
     assert token_amount(500_000 * 10**18, 18) == Decimal(500_000)
+
+
+def test_skipped_unwind_delivery_does_not_acknowledge_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("protocols.infinifi.junior.send_alert", lambda _: False)
+    monkeypatch.setattr("protocols.infinifi.junior.get_fresh_last_value_for_key_from_file", lambda *_: 0)
+    writes: list[int] = []
+    monkeypatch.setattr(
+        "protocols.infinifi.junior.write_last_value_with_timestamp_to_file", lambda *args: writes.append(args[-1])
+    )
+    start = Start(SUNDAY, 500_000 * 10**18)
+    with pytest.raises(RuntimeError, match="Telegram skipped"):
+        check_flights([(USER, start)], [start], 10_000_000 * 10**18, SUNDAY)
+    assert writes == []
+
+
+def test_live_wave_uses_event_order_within_the_block(monkeypatch: pytest.MonkeyPatch) -> None:
+    unit = 10**18
+    monkeypatch.setattr("protocols.infinifi.junior.read_junior_total", lambda *_: 1_000_000 * unit)
+    monkeypatch.setattr(
+        "protocols.infinifi.junior.indexed_positions",
+        lambda *_: [
+            {"eventName": "UnwindingStarted", "blockNumber": 10, "logIndex": 0, "amount": str(90_000 * unit)},
+            {"eventName": "UnwindingStarted", "blockNumber": 10, "logIndex": 2, "amount": str(15_000 * unit)},
+        ],
+    )
+    log = _started(USER, SUNDAY, 4, 15_000 * unit)
+    row = {"blockNumber": 10, "logIndex": 1, "transactionHash": "0xab"}
+    assert "$105,000" in (live_unwind_message(None, row, log) or "")
+    row["logIndex"] = 3
+    assert live_unwind_message(None, row, log) is None

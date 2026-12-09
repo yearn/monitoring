@@ -13,7 +13,8 @@ name-matched "safe farm" list is not used.
 """
 
 import json
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -31,10 +32,13 @@ from protocols.infinifi.common import (
     address_link,
     chunk_ranges,
     event,
+    live_event_cutover_block,
     token_amount,
+    tx_link,
     usd,
     view,
 )
+from protocols.infinifi.risk_stream import INFINIFI_RISK_STREAM
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.cache import (
     HOURLY_CACHE_STALE_AFTER_SECONDS,
@@ -45,6 +49,7 @@ from utils.cache import (
 )
 from utils.chains import Chain
 from utils.logger import get_logger
+from utils.subscriber.envio import EnvioQueryError, fetch_chain_heads, fetch_range, http_poster
 from utils.telegram import send_error_message
 from utils.web3_wrapper import ChainManager, Web3Client
 
@@ -83,6 +88,7 @@ _STATE_KEY = f"{PROTOCOL}_junior_state"
 _FLOOR_RWA_KEY = f"{PROTOCOL}_junior_floor_rwa_breach"
 _FLOOR_ISSUER_KEY = f"{PROTOCOL}_junior_floor_issuer_breach"
 _WAVE_KEY = f"{PROTOCOL}_junior_wave_breach"
+_UNWIND_STREAM = replace(INFINIFI_RISK_STREAM, fields=INFINIFI_RISK_STREAM.fields + " account positionTimestamp")
 
 _LOCK_ABI = [
     view("getEnabledBuckets", ["uint32[]"]),
@@ -471,6 +477,67 @@ def fetch_logs(client: Web3Client, from_block: int, to_block: int) -> list[dict]
     return logs
 
 
+def indexed_positions(from_block: int, to_block: int, since: int | None = None) -> list[dict]:
+    """Read unwinding history from Envio once it has indexed the requested block."""
+    post = http_poster(os.environ["ENVIO_GRAPHQL_URL"])
+    head = fetch_chain_heads(post).get(1)
+    if head is None or head.latest_processed_block < to_block:
+        raise EnvioQueryError(f"InfiniFi unwinding history has not reached block {to_block}")
+    rows, _ = fetch_range(post, _UNWIND_STREAM, 1, {UNWINDING_MODULE}, from_block - 1, to_block, 500, 60, since)
+    return rows
+
+
+def indexed_unwind_log(row: dict) -> dict:
+    """Map the indexed lifecycle fields to the existing position reducer."""
+    name = row["eventName"]
+    args = {"timestamp": int(row["blockTimestamp"]), "user": row["account"]}
+    if name == "UnwindingStarted":
+        args.update(receiptTokens=int(row["amount"]), unwindingEpochs=int(row["epoch"]))
+    else:
+        args["startUnwindingTimestamp"] = int(row["positionTimestamp"])
+    return {"event": name, "args": args}
+
+
+def read_junior_total(client: Web3Client, block_number: int) -> int:
+    """Return all locked and unwinding iUSD at a single block."""
+    locking = client.get_contract(LOCKING_CONTROLLER, _LOCK_ABI).functions
+    unwinding = client.get_contract(UNWINDING_MODULE, _UNWIND_ABI).functions
+    return int(locking.globalReceiptToken().call(block_identifier=block_number)) + int(
+        unwinding.totalReceiptTokens().call(block_identifier=block_number)
+    )
+
+
+def wave_message(waved: int, junior_wei: int) -> str:
+    """Render a rolling seven-day gross unwind threshold crossing."""
+    return (
+        "⚠️ *Infinifi Junior Flight*\n\n"
+        f"{usd(token_amount(waved, 18))} of iUSD started unwinding in the last 7 days, "
+        f"more than {WAVE_FRACTION:.0%} of junior ({usd(token_amount(junior_wei, 18))})."
+    )
+
+
+def live_unwind_message(client: Web3Client, event_row: dict, log: dict) -> str | None:
+    """Alert on a big start or the first start to cross the rolling wave threshold."""
+    timestamp = int(log["args"]["timestamp"])
+    start = Start(timestamp, int(log["args"]["receiptTokens"]))
+    block = int(event_row["blockNumber"])
+    index = int(event_row["logIndex"])
+    history = indexed_positions(UNWINDING_DEPLOY_BLOCK, block, timestamp - WAVE_SECONDS)
+    previous = sum(
+        int(row["amount"])
+        for row in history
+        if row["eventName"] == "UnwindingStarted" and (int(row["blockNumber"]), int(row["logIndex"])) < (block, index)
+    )
+    junior = read_junior_total(client, block)
+    threshold = junior * WAVE_FRACTION
+    messages = [single_unwind_message(start, log["args"]["user"])]
+    if junior > 0 and previous <= threshold < previous + start.amount:
+        messages.append(wave_message(previous + start.amount, junior))
+    if message := "\n\n".join(filter(None, messages)):
+        return f"{message}\nTransaction: {tx_link(event_row['transactionHash'])}"
+    return None
+
+
 def read_buckets(client: Web3Client, block_number: int) -> dict[int, int]:
     """Read each enabled lock bucket's receipt-token balance.
 
@@ -618,7 +685,7 @@ def _latch_breach(cache_key: str, message: str | None) -> None:
     """
     last = int(get_fresh_last_value_for_key_from_file(cache_filename, cache_key, HOURLY_CACHE_STALE_AFTER_SECONDS))
     if message is not None and last == 0:
-        send_alert(Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False))
+        require_delivery(Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False))
     write_last_value_with_timestamp_to_file(cache_filename, cache_key, 1 if message is not None else 0)
 
 
@@ -646,6 +713,12 @@ def check_floor(
     _latch_breach(_FLOOR_ISSUER_KEY, issuer_message)
 
 
+def require_delivery(alert: Alert) -> None:
+    """Leave the cursor or latch available for retry when delivery is skipped."""
+    if not send_alert(alert):
+        raise RuntimeError("Telegram skipped the InfiniFi junior alert")
+
+
 def check_flights(opened: list[tuple[str, Start]], starts: list[Start], junior_wei: int, now: int) -> None:
     """Alert on a large new unwind and on a wave of unwinds over seven days.
 
@@ -662,19 +735,16 @@ def check_flights(opened: list[tuple[str, Start]], starts: list[Start], junior_w
             continue
         message = single_unwind_message(start, user)
         if message is not None:
-            send_alert(Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False))
+            key = f"{PROTOCOL}_unwind_alert_{user.lower()}_{start.timestamp}"
+            if not get_fresh_last_value_for_key_from_file(cache_filename, key, WAVE_SECONDS):
+                require_delivery(Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False))
+                write_last_value_with_timestamp_to_file(cache_filename, key, 1)
 
     waved = wave_amount(starts, now)
     breached = junior_wei > 0 and Decimal(waved) > Decimal(junior_wei) * WAVE_FRACTION
     last = int(get_fresh_last_value_for_key_from_file(cache_filename, _WAVE_KEY, HOURLY_CACHE_STALE_AFTER_SECONDS))
     if breached and last == 0:
-        message = (
-            "⚠️ *Infinifi Junior Flight*\n\n"
-            f"{usd(token_amount(waved, 18))} of iUSD started unwinding in the last 7 days, "
-            f"more than {WAVE_FRACTION:.0%} of junior ({usd(token_amount(junior_wei, 18))}).\n\n"
-            "Holders cannot leave a loss that is booked while they unwind. A wave is an early sign they expect one."
-        )
-        send_alert(Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False))
+        require_delivery(Alert(AlertSeverity.HIGH, wave_message(waved, junior_wei), PROTOCOL, dispatch=False))
     write_last_value_with_timestamp_to_file(cache_filename, _WAVE_KEY, 1 if breached else 0)
 
 
@@ -698,8 +768,13 @@ def sync_positions(client: Web3Client, state: JuniorState, block_number: int) ->
             "check whether the Ethereum RPC is behind."
         )
     start_block = state.cursor + 1 if state.cursor else UNWINDING_DEPLOY_BLOCK
-    logs = fetch_logs(client, start_block, block_number) if start_block <= block_number else []
-    opened = apply_logs(state, logs)
+    cutover = live_event_cutover_block()
+    fallback_end = min(block_number, cutover - 1) if cutover else block_number
+    opened = apply_logs(state, fetch_logs(client, start_block, fallback_end)) if start_block <= fallback_end else []
+    if cutover and block_number >= cutover and start_block <= block_number:
+        rows = indexed_positions(max(start_block, cutover), block_number)
+        names = {"UnwindingStarted", "UnwindingCanceled", "Withdrawal"}
+        apply_logs(state, [indexed_unwind_log(row) for row in rows if row["eventName"] in names])
     state.cursor = block_number
     return opened
 
@@ -720,11 +795,7 @@ def main() -> None:
         floor_wei = locked_floor(buckets, FLOOR_HORIZON_WEEKS) + unwinding_floor(
             state.positions, balances, current, FLOOR_HORIZON_WEEKS
         )
-        locking = client.get_contract(LOCKING_CONTROLLER, _LOCK_ABI).functions
-        unwinding = client.get_contract(UNWINDING_MODULE, _UNWIND_ABI).functions
-        junior_wei = int(locking.globalReceiptToken().call(block_identifier=block_number)) + int(
-            unwinding.totalReceiptTokens().call(block_identifier=block_number)
-        )
+        junior_wei = read_junior_total(client, block_number)
         books, secondary = read_books(client, block_number)
         logger.info(
             "Junior floor %s, junior %s, %s open unwinds, RWA book %s",
@@ -736,7 +807,14 @@ def main() -> None:
         # Alerts go out before the cursor moves. A crash during send leaves the
         # cursor in place, so the next run scans the same events again.
         check_floor(token_amount(floor_wei, 18), books, secondary, epoch_start(current + FLOOR_HORIZON_WEEKS))
-        check_flights(opened, state.starts, junior_wei, now)
+        cutover = live_event_cutover_block()
+        if not cutover or block_number < cutover:
+            check_flights(opened, state.starts, junior_wei, now)
+        elif opened:
+            before_cutover = int(client.eth.get_block(cutover - 1)["timestamp"])
+            check_flights(
+                opened, [start for start in state.starts if start.timestamp <= before_cutover], junior_wei, now
+            )
         write_last_value_with_timestamp_to_file(cache_filename, _STATE_KEY, encode_state(state))
     except Exception as error:
         logger.error("Junior floor failed: %s", error)

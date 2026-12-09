@@ -370,6 +370,32 @@ the watchdog only while HTTP reconciliation keeps completing, so a wedged worker
 is killed and restarted. `Restart=always` also covers a crash, after which
 `run_with_alert` posts to the internal errors feed and exits 0.
 
+### InfiniFi live risk alerts
+
+After deploying Envio's `InfinifiRiskEvent` and verifying its backfill,
+add `infinifi` to the existing `EVENT_SUBSCRIBER_STREAMS` list and restart
+`monitoring-timelock-subscriber`. In `INFINIFI_LIVE_DELIVERY=shadow`, compare
+`[infinifi-live-shadow]` messages against hourly InfiniFi loss and L2 reports.
+Use the subscriber's `health` and `report` for the `infinifi` stream to
+verify transport, checkpoint progress, and pending deliveries.
+
+For production, retain the shadow inbox and choose a future mainnet block
+after confirming its HTTP checkpoint is current. Put
+`INFINIFI_LIVE_DELIVERY=production` and `INFINIFI_LIVE_FROM_BLOCK=<block>` in
+the shared service environment. Restart both the subscriber and the scheduled
+runner before that block. The scheduled loss and Outland scans cover blocks below
+the boundary. The live consumer starts at the boundary, with independent
+shadow and production delivery state. The hourly state checks continue, including
+the finalized PPS and iUSD oracle emergency rules. Inclusion notifications
+never dispatch.
+
+To return delivery to the hourly scans, set the shared mode to `shadow`
+and restart both units. The parked cursors catch up through the live interval,
+which can repeat messages that already went out. A live Telegram response lost
+after acceptance can also cause a retry. Preserve the inbox and cache files
+for either transition.
+
+
 ### Controlled recovery tests
 
 Run each test, then confirm with `report` that the events from the test window
