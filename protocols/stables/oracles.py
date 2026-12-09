@@ -306,8 +306,9 @@ def _build_rate_oracle_abi(function: str) -> list[dict]:
 
 
 def _monitor_chainlink_assets(client: Web3Client) -> None:
-    """Check every registry asset that has a Chainlink feed."""
-    assets = [a for a in PEGGED_ASSETS if a.chainlink_feed is not None]
+    """Check the enabled Chainlink feeds in the registry."""
+    # Pause the LBTC market-rate check until the pegs Telegram destination is configured.
+    assets = [asset for asset in PEGGED_ASSETS if asset.chainlink_feed is not None and asset.protocol != "lombard"]
     if not assets:
         return
 
