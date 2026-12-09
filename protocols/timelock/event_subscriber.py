@@ -33,11 +33,12 @@ from typing import Any
 from dotenv import load_dotenv
 
 # Before anything imports utils.cache: live Morpho checks must use the daily jobs' cache namespace.
+from protocols.morpho.daily_governance_cache import check_daily_governance_cache  # isort: skip
+
+# isort: split
 from protocols.infinifi.live_risk import HEALTH_KEY as INFINIFI_HEALTH_KEY
 from protocols.infinifi.live_risk import LiveRiskConsumer
 from protocols.infinifi.risk_stream import INFINIFI_RISK_STREAM, infinifi_risk_scope
-
-from protocols.morpho.daily_governance_cache import check_daily_governance_cache  # isort: skip
 from protocols.morpho.governance_stream import MORPHO_GOVERNANCE_STREAM, morpho_governance_scope
 from protocols.morpho.live_audit import AuditStore, audit_health, audit_summary
 from protocols.morpho.live_governance import DELIVERY_MODES, MODE_SHADOW, build_consumer, live_health, live_summary
