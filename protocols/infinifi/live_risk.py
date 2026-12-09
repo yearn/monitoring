@@ -10,9 +10,13 @@ from typing import Any
 from eth_utils import keccak, to_checksum_address
 from web3.logs import DISCARD
 
-from protocols.infinifi import junior, l2_vaults, losses
+from protocols.infinifi import access, escrow, junior, l2_vaults, losses
 from protocols.infinifi.common import (
     ACCOUNTING,
+    CORE,
+    EMERGENCY_WITHDRAWAL,
+    GATEWAY,
+    GOVERNANCE_TOKEN,
     IUSD,
     LOCKING_CONTROLLER,
     SIUSD,
@@ -59,8 +63,21 @@ CREATE TABLE IF NOT EXISTS infinifi_live_decisions (
 # Only loss waterfall legs share a transaction-level alert.
 _EVENT_GROUP = (
     "CASE WHEN e.event_name IN ('LossesApplied', 'CriticalLoss', 'VaultLoss', 'PriceSet') "
-    "THEN 'waterfall' ELSE e.event_id END"
+    "THEN 'waterfall' WHEN e.event_name = 'CallSuccess' "
+    "THEN 'router:' || lower(json_extract(e.payload_json, '$.contractAddress')) ELSE e.event_id END"
 )
+_ACCESS_EVENTS = {
+    "RoleGranted": (CORE, access._ROLE_ABI),
+    "RoleRevoked": (CORE, access._ROLE_ABI),
+    "RoleAdminChanged": (CORE, access._ROLE_ABI),
+    "Paused": (None, access._PAUSE_ABI),
+    "Unpaused": (None, access._PAUSE_ABI),
+    "AddressSet": (GATEWAY, access._GATEWAY_ABI),
+    "EmergencyWithdraw": (EMERGENCY_WITHDRAWAL, access._EMERGENCY_ABI),
+    "Transfer": (GOVERNANCE_TOKEN, access._TRANSFER_ABI),
+}
+_PASSIVE_EVENTS = {"UnwindingCanceled", "Withdrawal", "TotalAssetsUpdated"}
+_INCLUSION_NOTE = "Observed at block inclusion. Finality pending."
 _AlertSource = Callable[[dict[str, Any]], Alert | None]
 _Publisher = Callable[[Alert, str], bool]
 
@@ -139,15 +156,30 @@ def _waterfall_messages(client: Web3Client, receipt: Any, event: dict[str, Any])
 
 def build_risk_alert(event: dict[str, Any]) -> Alert | None:
     """Check receipt provenance and render an inclusion-time alert with dispatch disabled."""
+    name = event["eventName"]
+    if name in _PASSIVE_EVENTS:
+        return None
     client = ChainManager.get_client(Chain.MAINNET)
     receipt = client.eth.get_transaction_receipt(event["transactionHash"])
     if bytes(receipt["blockHash"]).hex() != event["blockHash"].lower().removeprefix("0x"):
         raise ValueError("RPC and Envio disagree on the transaction block hash")
-    name = event["eventName"]
-    if name in {"UnwindingCanceled", "Withdrawal"}:
+
+    address = to_checksum_address(event["contractAddress"])
+    if name in _ACCESS_EVENTS:
+        emitter, abi = _ACCESS_EVENTS[name]
+        if emitter is not None and address != emitter:
+            return None
+        log = indexed_log(client, receipt, event, abi)
+        if alert := access.build_access_alert(client, address, log):
+            return Alert(alert.severity, f"{alert.message}\n\n{_INCLUSION_NOTE}", "infinifi", dispatch=False)
+        return None
+    if name in escrow._CASH_EVENTS:
+        log = indexed_log(client, receipt, event, escrow._ESCROW_ABI)
+        if alert := escrow.build_custody_alert(client, address, log, receipt):
+            return Alert(alert.severity, f"{alert.message}\n\n{_INCLUSION_NOTE}", "infinifi", dispatch=False)
         return None
     if name == "UnwindingStarted":
-        if event["contractAddress"].lower() != UNWINDING_MODULE.lower():
+        if address != UNWINDING_MODULE:
             return None
         log = indexed_log(client, receipt, event, junior._UNWIND_ABI)
         message = junior.live_unwind_message(client, event, log)
@@ -160,7 +192,7 @@ def build_risk_alert(event: dict[str, Any]) -> Alert | None:
         severity = AlertSeverity.CRITICAL
     if not message:
         return None
-    return Alert(severity, f"{message}\n\nObserved at block inclusion. Finality pending.", "infinifi", dispatch=False)
+    return Alert(severity, f"{message}\n\n{_INCLUSION_NOTE}", "infinifi", dispatch=False)
 
 
 def _publish(alert: Alert, mode: str) -> bool:

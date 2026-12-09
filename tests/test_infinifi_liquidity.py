@@ -36,7 +36,7 @@ def reserve_state(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         monkeypatch.setattr(module, "get_fresh_last_value_for_key_from_file", fresh, raising=False)
         monkeypatch.setattr(module, "get_last_value_for_key_from_file", last, raising=False)
         monkeypatch.setattr(module, "write_last_value_with_timestamp_to_file", write, raising=False)
-        monkeypatch.setattr(module, "send_alert", state["alerts"].append, raising=False)
+        monkeypatch.setattr(module, "send_alert", lambda alert: state["alerts"].append(alert) or True, raising=False)
         monkeypatch.setattr(
             module, "send_error_message", lambda message, _protocol: state["errors"].append(message), raising=False
         )
@@ -48,6 +48,7 @@ def run_main(
     asset_stats: dict[str, Any],
     onchain_assets: Any = 100_000_000 * 10**18,
     snapshot: LiquidSnapshot | Exception | None = None,
+    queue: redemptions.RedemptionQueue | Exception | None = None,
 ) -> MagicMock:
     client = MagicMock()
     client.eth.block_number = 23_456_789
@@ -72,7 +73,10 @@ def run_main(
     else:
         chosen = snapshot or _snapshot("20000000", "80000000", "100000000", 23_456_789)
         monkeypatch.setattr(infinifi, "fetch_liquid_snapshot", lambda _client, _block: chosen)
-    monkeypatch.setattr(infinifi, "fetch_redemption_queue", lambda _client, _block: (0, 0, 0, 6))
+    fetch_queue = MagicMock(return_value=queue or redemptions.RedemptionQueue(0, 0, 0, 6, 0))
+    if isinstance(queue, Exception):
+        fetch_queue.side_effect = queue
+    monkeypatch.setattr(infinifi, "fetch_redemption_queue", fetch_queue)
     infinifi.main()
     return client
 
@@ -175,15 +179,16 @@ def test_main_zero_liquidity_alerts_coverage_and_redemption_pressure(
 ) -> None:
     run_main(
         monkeypatch,
-        {"pendingRedemptionsAssetNormalized": 5_000_000},
+        {"pendingRedemptionsAssetNormalized": 0},
+        queue=redemptions.RedemptionQueue(1, 0, 5_000_000 * 10**18, 6, 5_000_000 * 10**6),
         snapshot=_snapshot("0", "80000000", "100000000"),
     )
 
     alerts = reserve_state["alerts"]
     assert reserve_state["errors"] == []
-    assert [alert.severity for alert in alerts] == [AlertSeverity.HIGH, AlertSeverity.HIGH]
+    assert [alert.severity for alert in alerts] == [AlertSeverity.HIGH, AlertSeverity.MEDIUM, AlertSeverity.HIGH]
     assert "below 10%" in alerts[0].message
-    assert "unbounded (no withdrawable liquidity)" in alerts[1].message
+    assert "unbounded (no withdrawable liquidity)" in alerts[2].message
 
 
 def test_main_zero_liquidity_without_pending_redemptions_clears_pressure(
@@ -199,12 +204,12 @@ def test_main_zero_liquidity_without_pending_redemptions_clears_pressure(
     assert reserve_state["values"][f"{infinifi.PROTOCOL}_redemption_pressure_breach"] == 0
 
 
-def test_missing_pending_redemptions_do_not_clear_an_open_breach(
+def test_failed_queue_read_does_not_clear_an_open_breach(
     monkeypatch: pytest.MonkeyPatch, reserve_state: dict[str, Any]
 ) -> None:
     key = f"{infinifi.PROTOCOL}_redemption_pressure_breach"
     reserve_state["values"][key] = 1
-    run_main(monkeypatch, {}, snapshot=_snapshot("0", "80000000", "100000000"))
+    run_main(monkeypatch, {}, snapshot=_snapshot("0", "80000000", "100000000"), queue=RuntimeError("queue unavailable"))
 
     assert reserve_state["values"][key] == 1
     assert not any("Redemption Pressure" in alert.message for alert in reserve_state["alerts"])

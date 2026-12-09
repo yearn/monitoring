@@ -1,20 +1,12 @@
-"""Untimelocked InfiniFi control changes.
+"""Observe executed InfiniFi control changes and governance-token mints.
 
-The team Safe can grant roles, pause, unpause, and emergency-withdraw without
-a timelock. Role changes on minters, the governor, protocol parameters, the
-outland roles, and the locking and governance-token managers are critical.
-Other roles are high. None of them emergency-dispatch: rotating a keeper is
-not a booked loss. ``EmergencyWithdraw`` does move farm assets, so that one
-dispatches.
-
-Governance-token mints and a change of the gateway's locking controller are
-watched the same way. Mints are supposed to wait out a 90-day timelock, so an
-observed mint means that path was not the one used.
+These notifications leave emergency dispatch disabled. A mint event records the
+mint itself, and its transaction provides the governance execution context.
 """
 
 from collections.abc import Callable
 
-from eth_utils import to_checksum_address
+from eth_utils import keccak, to_checksum_address
 from web3 import Web3
 
 from protocols.infinifi.common import (
@@ -31,13 +23,15 @@ from protocols.infinifi.common import (
     address_link,
     chunk_ranges,
     event,
+    live_event_cutover_block,
+    require_delivery,
     token_amount,
     transaction_hash,
     tx_link,
     usd,
     view,
 )
-from utils.alert import Alert, AlertSeverity, send_alert
+from utils.alert import Alert, AlertSeverity
 from utils.cache import (
     cache_filename,
     get_last_value_for_key_from_file,
@@ -140,7 +134,10 @@ _TRANSFER_ABI = [
         [("from", "address", True), ("to", "address", True), ("value", "uint256", False)],
     )
 ]
-_GATEWAY_ABI = [view("getAddress", ["address"], ["string"])]
+_GATEWAY_ABI = [
+    event("AddressSet", [("timestamp", "uint256", False), ("name", "string", True), ("_address", "address", False)])
+]
+_LOCKING_CONTROLLER_TOPIC = keccak(text="lockingController")
 _REGISTRY_ABI = [view("getFarms", ["address[]"])]
 
 # Contracts whose pause state matters and that are not themselves farms.
@@ -302,7 +299,7 @@ def mint_message(log: dict) -> str:
         f"{amount:,.4f} INFI minted to {address_link(log['args']['to'])}.\n"
         f"Token: {address_link(GOVERNANCE_TOKEN)}\n"
         f"Transaction: {tx_link(transaction_hash(log))}\n\n"
-        "Mints are supposed to wait out a 90-day timelock. This transfer did not check that."
+        "Review the transaction to confirm the governance approval for this mint."
     )
 
 
@@ -338,6 +335,9 @@ def scan_events(
     cursor_key = f"{PROTOCOL}_access_block_{address.lower()}_{cursor_suffix}"
     previous = int(get_last_value_for_key_from_file(cache_filename, cursor_key) or 0)
     if previous > block_number:
+        cutover = live_event_cutover_block()
+        if cutover and block_number == cutover - 1:
+            return
         raise ValueError(f"{address} {cursor_suffix} cursor {previous} is ahead of block {block_number}")
     if not previous:
         write_last_value_with_timestamp_to_file(cache_filename, cursor_key, block_number)
@@ -370,67 +370,60 @@ def pause_contracts(client: Web3Client, block_number: int) -> list[str]:
     return list(seen)
 
 
-def check_gateway(client: Web3Client, block_number: int) -> None:
-    """Alert when the gateway's locking controller changes.
-
-    The first reading is stored and does not alert.
-
-    Args:
-        client: Ethereum RPC client.
-        block_number: Block to read at.
-    """
-    current = to_checksum_address(
-        client.get_contract(GATEWAY, _GATEWAY_ABI)
-        .functions.getAddress("lockingController")
-        .call(block_identifier=block_number)
-    )
-    key = f"{PROTOCOL}_gateway_locking_controller"
-    previous = str(get_last_value_for_key_from_file(cache_filename, key) or "")
-    if previous.startswith("0x") and to_checksum_address(previous) != current:
+def build_access_alert(client: Web3Client, address: str, log: dict) -> Alert | None:
+    """Render a verified access event using the same policy for live and finalized delivery."""
+    name = log["event"]
+    args = log["args"]
+    if name.startswith("Role"):
+        message, severity = role_message(log)
+    elif name in {"Paused", "Unpaused"}:
+        message, severity = pause_message(address, log), AlertSeverity.HIGH
+    elif name == "EmergencyWithdraw":
+        farm = to_checksum_address(args["farm"])
+        amount = emergency_amount(client, farm, int(args["amount"]), int(log["blockNumber"]))
+        message, severity = emergency_message(log, amount), AlertSeverity.CRITICAL
+    elif name == "AddressSet":
+        if args["name"] != _LOCKING_CONTROLLER_TOPIC:
+            return None
         message = (
             "🚨 *Infinifi Gateway Locking Controller Changed*\n\n"
-            f"Gateway.getAddress('lockingController') changed from {address_link(to_checksum_address(previous))} "
-            f"to {address_link(current)}.\n"
-            f"Gateway: {address_link(GATEWAY)}\n"
-            f"Block: {block_number}"
+            f"Gateway: {address_link(GATEWAY)}\nNew controller: {address_link(args['_address'])}\n"
+            f"Transaction: {tx_link(transaction_hash(log))}"
         )
-        send_alert(Alert(AlertSeverity.CRITICAL, message, PROTOCOL, dispatch=False))
-    write_last_value_with_timestamp_to_file(cache_filename, key, current)
+        severity = AlertSeverity.CRITICAL
+    elif name == "Transfer" and to_checksum_address(args["from"]) == ZERO:
+        message, severity = mint_message(log), AlertSeverity.HIGH
+    else:
+        return None
+    return Alert(severity, message, PROTOCOL, dispatch=False)
 
 
 def main() -> None:
-    """Scan role, pause, withdraw, and mint events, and the gateway pointer."""
+    """Scan access events through the block before live delivery takes ownership."""
     client = ChainManager.get_client(Chain.MAINNET)
-    block_number = int(client.eth.get_block("finalized")["number"])
+    finalized = int(client.eth.get_block("finalized")["number"])
+    cutover = live_event_cutover_block()
+    block_number = min(finalized, cutover - 1) if cutover else finalized
+    completion_key = f"{PROTOCOL}_access_live_cutover"
+    if cutover and int(get_last_value_for_key_from_file(cache_filename, completion_key) or 0) == cutover:
+        return
     try:
+        watches = [
+            (CORE, _ROLE_ABI, "roles"),
+            (EMERGENCY_WITHDRAWAL, _EMERGENCY_ABI, "withdraw"),
+            (GOVERNANCE_TOKEN, _TRANSFER_ABI, "mint"),
+            (GATEWAY, _GATEWAY_ABI, "gateway"),
+        ]
+        watches.extend((contract, _PAUSE_ABI, "pause") for contract in pause_contracts(client, block_number))
+        for address, abi, suffix in watches:
 
-        def on_role(log: dict) -> None:
-            message, severity = role_message(log)
-            send_alert(Alert(severity, message, PROTOCOL, dispatch=False))
+            def on_log(log: dict, address: str = address) -> None:
+                if alert := build_access_alert(client, address, log):
+                    require_delivery(alert)
 
-        def on_pause(log: dict, contract: str = "") -> None:
-            send_alert(Alert(AlertSeverity.HIGH, pause_message(contract, log), PROTOCOL, dispatch=False))
-
-        def on_withdraw(log: dict) -> None:
-            farm = to_checksum_address(log["args"]["farm"])
-            amount = emergency_amount(client, farm, int(log["args"]["amount"]), block_number)
-            send_alert(Alert(AlertSeverity.CRITICAL, emergency_message(log, amount), PROTOCOL, dispatch=False))
-
-        def on_transfer(log: dict) -> None:
-            sender = to_checksum_address(log["args"]["from"])
-            if sender == ZERO:
-                send_alert(Alert(AlertSeverity.HIGH, mint_message(log), PROTOCOL, dispatch=False))
-
-        scan_events(client, CORE, _ROLE_ABI, block_number, "roles", on_role)
-        for contract in pause_contracts(client, block_number):
-
-            def on_this_pause(log: dict, contract: str = contract) -> None:
-                on_pause(log, contract)
-
-            scan_events(client, contract, _PAUSE_ABI, block_number, "pause", on_this_pause)
-        scan_events(client, EMERGENCY_WITHDRAWAL, _EMERGENCY_ABI, block_number, "withdraw", on_withdraw)
-        scan_events(client, GOVERNANCE_TOKEN, _TRANSFER_ABI, block_number, "mint", on_transfer)
-        check_gateway(client, block_number)
+            scan_events(client, address, abi, block_number, suffix, on_log)
+        if cutover and block_number == cutover - 1:
+            write_last_value_with_timestamp_to_file(cache_filename, completion_key, cutover)
     except Exception as error:
         logger.error("Access monitor failed: %s", error)
         send_error_message(f"Infinifi access monitor failed at block {block_number}: {error}", PROTOCOL)

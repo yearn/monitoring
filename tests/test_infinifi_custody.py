@@ -103,4 +103,41 @@ def test_queue_alerts_only_when_something_is_waiting() -> None:
     assert text is not None
     assert "Queue length: 2" in text
     assert "Enqueued: $5.00" in text
-    assert "Pending claims: $5.00" in text
+    assert "Funded, unclaimed collateral: $5.00" in text
+
+
+def test_gateway_filters_the_hashed_indexed_key() -> None:
+    log = {
+        "event": "AddressSet",
+        "args": {"name": access._LOCKING_CONTROLLER_TOPIC, "_address": ESCROW},
+        "transactionHash": bytes.fromhex("ab" * 32),
+    }
+    alert = access.build_access_alert(MagicMock(), access.GATEWAY, log)
+    assert alert is not None
+    assert alert.severity == AlertSeverity.CRITICAL
+    assert alert.dispatch is False
+    assert ESCROW in alert.message
+    log["args"]["name"] = bytes(32)
+    assert access.build_access_alert(MagicMock(), access.GATEWAY, log) is None
+
+
+def test_newly_funded_escrow_has_time_to_report(monkeypatch: pytest.MonkeyPatch) -> None:
+    from protocols.infinifi import escrow
+    from protocols.infinifi.junior import EscrowBook
+
+    client = MagicMock()
+    book = EscrowBook(CORE, ESCROW, Decimal(10))
+    monkeypatch.setattr(escrow, "book_reports", lambda *_: {ESCROW: NOW - STALE_SECONDS - 1})
+    monkeypatch.setattr(escrow, "funding_cutoff_block", lambda *_: 100)
+    monkeypatch.setattr(escrow, "live_event_cutover_block", lambda: None)
+    monkeypatch.setattr(escrow, "get_fresh_last_value_for_key_from_file", lambda *_: 0)
+    monkeypatch.setattr(escrow, "get_last_value_for_key_from_file", lambda *_: 0)
+    monkeypatch.setattr(escrow, "write_last_value_with_timestamp_to_file", lambda *_: None)
+    deliver = MagicMock()
+    monkeypatch.setattr(escrow, "require_delivery", deliver)
+    monkeypatch.setattr(escrow, "was_funded_at", lambda *_: False)
+    escrow.check_escrow_books(client, 200, NOW, [book])
+    deliver.assert_not_called()
+    monkeypatch.setattr(escrow, "was_funded_at", lambda *_: True)
+    escrow.check_escrow_books(client, 200, NOW, [book])
+    deliver.assert_called_once()

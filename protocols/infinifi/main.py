@@ -43,7 +43,7 @@ ACCOUNTING_ABI = [
 
 BACKING_PER_IUSD_MIN = 0.999
 MINT_THRESHOLD_PERCENT = Decimal(Config.get_env("IUSD_LARGE_MINT_THRESHOLD_PERCENT", "0.05"))
-REDEMPTION_TO_LIQUID_RATIO_MAX = 0.8
+REDEMPTION_TO_LIQUID_RATIO_MAX = Decimal("0.8")
 FARM_RATIO_CHANGE_ALERT_THRESHOLD = 0.30
 FARM_RATIO_ACTIVATION_ALERT_THRESHOLD = 0.03
 FARM_RATIO_MIN_TVL_ALERT = 0.01
@@ -86,8 +86,8 @@ def send_breach_alert_once(cache_key, alert_message, severity=AlertSeverity.HIGH
     last_state = int(
         get_fresh_last_value_for_key_from_file(cache_filename, cache_key, HOURLY_CACHE_STALE_AFTER_SECONDS)
     )
-    if last_state == 0:
-        send_alert(Alert(severity, alert_message, PROTOCOL))
+    if last_state == 0 and not send_alert(Alert(severity, alert_message, PROTOCOL)):
+        return
     write_last_value_with_timestamp_to_file(cache_filename, cache_key, 1)
 
 
@@ -131,7 +131,6 @@ def main():
         # --- 2. Fetch API Data ---
         liquid_reserves: float | None = None
         total_backing = 0.0
-        pending_redemptions: float | None = None
         farms = []
         # target_reserve_ratio = 0
         # target_illiquid_ratio = 0
@@ -149,9 +148,6 @@ def main():
             if asset_stats:
                 liquid_reserves = parse_amount(asset_stats.get("totalLiquidAssetNormalized"))
                 total_backing = parse_amount(asset_stats.get("totalTVLAssetNormalized")) or 0.0
-
-                if "pendingRedemptionsAssetNormalized" in asset_stats:
-                    pending_redemptions = parse_amount(asset_stats.get("pendingRedemptionsAssetNormalized"))
 
             farms = api_data["data"].get("farms", [])
 
@@ -184,9 +180,6 @@ def main():
             logger.info(
                 "Liquid Ratio:    %.2f%%\nIlliquid Ratio:  %.2f%%", reserve_ratio * 100, (1 - reserve_ratio) * 100
             )
-
-        if pending_redemptions is not None and pending_redemptions > 0:
-            logger.info("Pending Redeems: $%s", f"{pending_redemptions:,.2f}")
 
         if onchain_backing is not None and onchain_backing > 0 and iusd_supply > 0:
             backing_per_iusd = onchain_backing / iusd_supply
@@ -233,10 +226,10 @@ def main():
         # Alert 1: withdrawable liquidity, not the API's booked liquid figure.
         # The API counts farms whose liquidity() is zero. Redemption pressure uses the
         # same on-chain sum so the ratio is not diluted by that book value.
-        onchain_liquidity: float | None = None
+        onchain_liquidity: Decimal | None = None
         try:
             snapshot = fetch_liquid_snapshot(client, supply_block_number)
-            onchain_liquidity = float(snapshot.liquidity_usd)
+            onchain_liquidity = snapshot.liquidity_usd
             logger.info(
                 "Withdrawable liquidity: $%s (%.2f%% of free iUSD)",
                 f"{snapshot.liquidity_usd:,.2f}",
@@ -295,11 +288,12 @@ def main():
             else:
                 clear_breach_state(cache_key_backing)
 
-        # Alert 5: Pending redemptions too high relative to withdrawable liquidity.
-        # A missing API figure is not zero: clearing the breach would hide an outage.
+        # Alert 5: Only unfunded queued redemptions compete for withdrawable liquidity.
+        pending_redemptions: Decimal | None = None
         try:
-            queue_length, pending_claims, enqueued, claim_decimals = fetch_redemption_queue(client, supply_block_number)
-            check_redemption_queue(queue_length, pending_claims, enqueued, claim_decimals)
+            queue = fetch_redemption_queue(client, supply_block_number)
+            pending_redemptions = queue.unfunded_usd
+            check_redemption_queue(queue.length, queue.pending_claims, queue.enqueued, queue.asset_decimals)
         except Exception as error:
             logger.error("Redemption queue read failed: %s", error)
             send_error_message(
@@ -315,7 +309,7 @@ def main():
                 redemption_to_liquid = pending_redemptions / onchain_liquidity
                 ratio_display = f"{redemption_to_liquid:.2%}"
             else:
-                redemption_to_liquid = float("inf") if pending_redemptions > 0 else 0.0
+                redemption_to_liquid = Decimal("Infinity") if pending_redemptions > 0 else Decimal(0)
                 ratio_display = "unbounded (no withdrawable liquidity)"
             if redemption_to_liquid > REDEMPTION_TO_LIQUID_RATIO_MAX:
                 send_breach_alert_once(
@@ -323,7 +317,7 @@ def main():
                     alert_message=(
                         "⚠️ *Infinifi Redemption Pressure Alert*\n\n"
                         f"Pending/Liquid ratio is {ratio_display}, above {REDEMPTION_TO_LIQUID_RATIO_MAX:.0%}.\n"
-                        f"Pending redemptions: ${pending_redemptions:,.2f}\n"
+                        f"Unfunded redemptions: ${pending_redemptions:,.2f}\n"
                         f"Withdrawable liquidity: ${onchain_liquidity:,.2f}"
                     ),
                 )

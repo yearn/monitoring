@@ -11,6 +11,8 @@ from decimal import Decimal
 
 from eth_utils import to_checksum_address
 
+from utils.alert import Alert, send_alert
+
 EXPLORER = "https://etherscan.io"
 WAD = 10**18
 LOG_BLOCK_RANGE = 50_000
@@ -140,3 +142,9 @@ def live_event_cutover_block() -> int | None:
     if value <= 0:
         raise ValueError("INFINIFI_LIVE_FROM_BLOCK must be positive for production delivery")
     return value
+
+
+def require_delivery(alert: Alert) -> None:
+    """Leave the notification pending when Telegram skips delivery."""
+    if not send_alert(alert):
+        raise RuntimeError("Telegram skipped the InfiniFi alert")

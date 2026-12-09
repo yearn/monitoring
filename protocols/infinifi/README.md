@@ -159,21 +159,30 @@ sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
 
 `escrow.py` runs hourly.
 
-- **Position-token balance**: HIGH alert, without emergency dispatch, when mGLO, mF-ONE, NS2DRP, or jsUSDC held by its router escrow decreases. The first reading is a baseline and the baseline does not expire. A Midas redemption lowers the balance too, so the alert asks for a look rather than treating it as a theft. `externalCall` can move these tokens without changing the escrow's stored `totalAssets()`.
-- **Stale book**: MEDIUM alert when a funded RWA escrow's `lastUpdatedAt()` is older than 48 hours. Once per breach.
-- **Cash events**: MEDIUM alert on `TokensSent` and `TokensWithdrawn`, including after the escrow book falls to zero. The first run records a cursor and does not replay history. A zero book does not raise the staleness alert.
+- **Router balances**: HIGH alert when a router loses its accounting asset or
+  one of the watched position tokens (mGLO, mF-ONE, NS2DRP, jsUSDC). The registry
+  supplies router discovery, including the Credi USDC escrow. Scheduled balances
+  also catch persistent withdrawals through existing token allowances.
+- **Stale book**: MEDIUM alert when an escrow funded for at least 48 hours has
+  no `TotalAssetsUpdated` report in that period. Deposits, withdrawals, and
+  router calls do not refresh report age.
+- **Custody events**: `TokensSent` and `TokensWithdrawn` alert at MEDIUM.
+  Whitelist changes and router calls with outgoing ERC-20 transfers or positive
+  approvals alert at HIGH. These alerts leave emergency dispatch disabled.
 
 `issuer_prices.py` runs daily. It values each escrow's position-token balance at the issuer feed and compares it with `totalAssets()`. GDADF alerts when the book is more than 5% above that value. mF-ONE and New Silver 2 alert when the two differ by more than 2% in either direction. HIGH, without emergency dispatch.
 
-`access.py` runs hourly. The first run records cursors and does not replay history.
+The hourly custody and access jobs scan finalized logs before the live cutover.
+After cutover, the Envio subscriber delivers custody and access events at
+inclusion. The hourly balance, report-freshness, and redemption checks continue.
 
 - **Roles**: `RoleGranted`, `RoleRevoked`, and `RoleAdminChanged` on InfiniFiCore. Minters, burners, `GOVERNOR`, `PROTOCOL_PARAMETERS`, `OUTLAND_PORTAL`, `OUTLAND_KEEPER`, `LOCKED_TOKEN_MANAGER`, `GOVERNANCE_TOKEN_MINTER`, `GOVERNANCE_TOKEN_BURNER`, and the default admin are critical. Other roles are high. Changing a role's admin is critical. None of these emergency-dispatch.
 - **Pause**: HIGH alert when a farm or a system contract emits `Paused` or `Unpaused`.
 - **Emergency withdraw**: CRITICAL alert on `EmergencyWithdraw`, without emergency dispatch. Routine farm recovery uses this function, so Morpho caps are not reduced until someone confirms the withdrawal. The amount is scaled by the farm asset's decimals.
 - **INFI mint**: HIGH alert on `Transfer` from the zero address of the governance token.
-- **Gateway**: CRITICAL alert, without emergency dispatch, when `getAddress("lockingController")` changes. The first reading is stored.
+- **Gateway**: CRITICAL alert, without emergency dispatch, on the gateway proxy’s `AddressSet` for `lockingController`.
 
-`main.py` also alerts MEDIUM, once per breach, when `RedeemController.queueLength()` or `totalPendingClaims()` is non-zero. Enqueued redemptions are 18-decimal iUSD. Pending claims are the asset token, so they are scaled by that token's decimals. The 80% pressure ratio still uses the API's pending figure.
+`main.py` also alerts MEDIUM, once per breach, when `RedeemController.queueLength()` or `totalPendingClaims()` is non-zero. The 80% pressure ratio compares unfunded queued iUSD, converted with `receiptToAsset`, to withdrawable liquidity at the same block. Funded but unclaimed collateral is shown separately.
 
 ## Governance Monitoring
 

@@ -33,13 +33,14 @@ from protocols.infinifi.common import (
     chunk_ranges,
     event,
     live_event_cutover_block,
+    require_delivery,
     token_amount,
     tx_link,
     usd,
     view,
 )
 from protocols.infinifi.risk_stream import INFINIFI_RISK_STREAM
-from utils.alert import Alert, AlertSeverity, send_alert
+from utils.alert import Alert, AlertSeverity
 from utils.cache import (
     HOURLY_CACHE_STALE_AFTER_SECONDS,
     cache_filename,
@@ -711,12 +712,6 @@ def check_floor(
     rwa_message, issuer_message = _line_messages(floor_usd, rwa_book, issuers, secondary_usd, when)
     _latch_breach(_FLOOR_RWA_KEY, rwa_message)
     _latch_breach(_FLOOR_ISSUER_KEY, issuer_message)
-
-
-def require_delivery(alert: Alert) -> None:
-    """Leave the cursor or latch available for retry when delivery is skipped."""
-    if not send_alert(alert):
-        raise RuntimeError("Telegram skipped the InfiniFi junior alert")
 
 
 def check_flights(opened: list[tuple[str, Start]], starts: list[Start], junior_wei: int, now: int) -> None:

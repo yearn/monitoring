@@ -204,7 +204,7 @@ def test_issuer_breach_alerts_while_the_book_breach_is_already_open(monkeypatch)
         "protocols.infinifi.junior.write_last_value_with_timestamp_to_file",
         lambda _file, key, value: state.__setitem__(key, value),
     )
-    monkeypatch.setattr("protocols.infinifi.junior.send_alert", lambda alert: alerts.append(alert) or True)
+    monkeypatch.setattr("protocols.infinifi.common.send_alert", lambda alert: alerts.append(alert) or True)
     books = [
         EscrowBook("0x" + "11" * 20, next(iter(FASANARA_ESCROWS)), Decimal(50)),
         EscrowBook("0x" + "22" * 20, "0x" + "55" * 20, Decimal(50)),
@@ -225,7 +225,7 @@ def test_floor_amount_is_whole_dollars() -> None:
 
 
 def test_skipped_unwind_delivery_does_not_acknowledge_event(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("protocols.infinifi.junior.send_alert", lambda _: False)
+    monkeypatch.setattr("protocols.infinifi.common.send_alert", lambda _: False)
     monkeypatch.setattr("protocols.infinifi.junior.get_fresh_last_value_for_key_from_file", lambda *_: 0)
     writes: list[int] = []
     monkeypatch.setattr(

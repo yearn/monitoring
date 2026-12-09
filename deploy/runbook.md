@@ -375,7 +375,7 @@ is killed and restarted. `Restart=always` also covers a crash, after which
 After deploying Envio's `InfinifiRiskEvent` and verifying its backfill,
 add `infinifi` to the existing `EVENT_SUBSCRIBER_STREAMS` list and restart
 `monitoring-timelock-subscriber`. In `INFINIFI_LIVE_DELIVERY=shadow`, compare
-`[infinifi-live-shadow]` messages against hourly InfiniFi loss and L2 reports.
+`[infinifi-live-shadow]` messages against hourly InfiniFi loss, L2, junior, custody, and access reports. Confirm that Envio indexed a recent escrow report and unwind lifecycle events before setting the cutover.
 Use the subscriber's `health` and `report` for the `infinifi` stream to
 verify transport, checkpoint progress, and pending deliveries.
 
@@ -383,8 +383,7 @@ For production, retain the shadow inbox and choose a future mainnet block
 after confirming its HTTP checkpoint is current. Put
 `INFINIFI_LIVE_DELIVERY=production` and `INFINIFI_LIVE_FROM_BLOCK=<block>` in
 the shared service environment. Restart both the subscriber and the scheduled
-runner before that block. The scheduled loss and Outland scans cover blocks below
-the boundary. The live consumer starts at the boundary, with independent
+runner before that block. The scheduled loss, Outland, junior event, custody, and access alerts cover blocks below the boundary. The live consumer starts at the boundary, with independent
 shadow and production delivery state. The hourly state checks continue, including
 the finalized PPS and iUSD oracle emergency rules. Inclusion notifications
 never dispatch.

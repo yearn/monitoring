@@ -1,31 +1,30 @@
-"""RWA escrow cash movement, staleness, and position-token balances.
+"""RWA escrow custody, report freshness, and issuer valuation checks."""
 
-Router escrows can move their position token through ``externalCall`` without
-changing the stored ``totalAssets()``. A Midas redemption lowers the same
-balance, so a decrease asks a person to look; it does not emergency-dispatch.
-``TokensSent`` and ``TokensWithdrawn`` cover the escrow's own deposit and
-withdraw. ``lastUpdatedAt`` older than 48 hours means the book has not been
-refreshed.
-"""
-
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 
 from eth_utils import to_checksum_address
+from web3.exceptions import BadFunctionCallOutput, ContractLogicError
+from web3.logs import DISCARD
 
 from protocols.infinifi.common import (
+    UNWINDING_DEPLOY_BLOCK,
     USD_STABLE_SYMBOLS,
     address_link,
     chunk_ranges,
     event,
+    live_event_cutover_block,
+    require_delivery,
     token_amount,
     transaction_hash,
     tx_link,
     usd,
     view,
 )
-from protocols.infinifi.junior import read_books
+from protocols.infinifi.junior import EscrowBook, read_books
+from protocols.infinifi.risk_stream import INFINIFI_RISK_STREAM
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.cache import (
     DAILY_CACHE_STALE_AFTER_SECONDS,
@@ -37,6 +36,7 @@ from utils.cache import (
 )
 from utils.chains import Chain
 from utils.logger import get_logger
+from utils.subscriber.envio import EnvioQueryError, fetch_chain_heads, fetch_range, http_poster
 from utils.telegram import send_error_message
 from utils.web3_wrapper import ChainManager, Web3Client
 
@@ -59,7 +59,7 @@ _ERC20_ABI = [
     view("symbol", ["string"]),
 ]
 _ESCROW_ABI = [
-    view("lastUpdatedAt", ["uint256"]),
+    view("receiver", ["address"]),
     view("totalAssets", ["uint256"]),
     view("assetToken", ["address"]),
     event(
@@ -80,7 +80,32 @@ _ESCROW_ABI = [
             ("_amount", "uint256", False),
         ],
     ),
+    event(
+        "TotalAssetsUpdated",
+        [
+            ("_timestamp", "uint256", True),
+            ("_receiver", "address", False),
+            ("_old", "uint256", False),
+            ("_new", "uint256", False),
+        ],
+    ),
+    event("CallSuccess", [("timestamp", "uint256", True), ("target", "address", False), ("data", "bytes", False)]),
+    event(
+        "WhitelistUpdated",
+        [("timestamp", "uint256", True), ("target", "address", False), ("enabled", "bool", False)],
+    ),
 ]
+
+_MOVEMENT_ABI = [
+    event("Transfer", [("from", "address", True), ("to", "address", True), ("value", "uint256", False)]),
+    event("Approval", [("owner", "address", True), ("spender", "address", True), ("value", "uint256", False)]),
+]
+_CUSTODY_STREAM = replace(
+    INFINIFI_RISK_STREAM,
+    address_field="contractAddress",
+    fields="id blockNumber blockTimestamp logIndex eventName contractAddress",
+)
+_CASH_EVENTS = ("TokensSent", "TokensWithdrawn", "CallSuccess", "WhitelistUpdated")
 
 
 @dataclass(frozen=True)
@@ -153,27 +178,25 @@ def balance_drop_message(name: str, escrow: str, symbol: str, previous: Decimal,
     )
 
 
-def stale_message(escrow: str, updated_at: int, now: int, book_usd: Decimal) -> str | None:
+def stale_message(escrow: str, updated_at: int | None, now: int, book_usd: Decimal) -> str | None:
     """Describe an escrow book that has not been updated for 48 hours.
 
     Args:
         escrow: Escrow address.
-        updated_at: ``lastUpdatedAt`` as a Unix time.
+        updated_at: Unix time of a book report, or None when no recent report exists.
         now: Unix time of the block being read.
         book_usd: Escrow book, for the alert.
 
     Returns:
         Alert text when the book is older than 48 hours.
     """
-    age = now - updated_at
-    if age <= STALE_SECONDS:
+    if updated_at is not None and now - updated_at <= STALE_SECONDS:
         return None
-    when = datetime.fromtimestamp(updated_at, UTC).strftime("%d/%m/%Y %H:%M UTC")
-    return (
-        "⚠️ *Infinifi RWA Escrow Book Stale*\n\n"
-        f"Escrow {address_link(escrow)} was last updated {when} ({age / 3600:.0f}h ago, threshold 48h).\n"
-        f"Book: {usd(book_usd)}"
-    )
+    detail = "has no TotalAssetsUpdated report in the last 48 hours."
+    if updated_at is not None:
+        when = datetime.fromtimestamp(updated_at, UTC).strftime("%d/%m/%Y %H:%M UTC")
+        detail = f"last reported its book at {when} ({(now - updated_at) / 3600:.0f}h ago, threshold 48h)."
+    return f"⚠️ *Infinifi RWA Escrow Book Stale*\n\nEscrow {address_link(escrow)} {detail}\nBook: {usd(book_usd)}"
 
 
 def cash_message(escrow: str, log: dict, decimals: int) -> str:
@@ -261,82 +284,196 @@ def _checksum(value: str) -> str:
     return to_checksum_address(value)
 
 
-def check_router_balances(client: Web3Client, block_number: int) -> None:
-    """Alert when a router escrow's position-token balance falls.
+def check_router_balances(client: Web3Client, block_number: int, books: list[EscrowBook]) -> None:
+    """Track known position tokens and the accounting asset of each registered router."""
+    legacy_positions = {(_checksum(escrow), _checksum(token)): name for name, escrow, token in ROUTER_POSITIONS}
+    positions = legacy_positions.copy()
+    for book in books:
+        router = client.get_contract(book.escrow, _ESCROW_ABI).functions
+        if _checksum(router.receiver().call(block_identifier=block_number)) == book.escrow:
+            asset = _checksum(router.assetToken().call(block_identifier=block_number))
+            positions.setdefault((book.escrow, asset), "RWA")
 
-    The baseline does not expire, so a decrease across a monitoring gap is still
-    reported. The first reading only stores the balance.
-
-    Args:
-        client: Ethereum RPC client.
-        block_number: Block to read at.
-    """
-    for name, escrow, token in ROUTER_POSITIONS:
-        escrow = _checksum(escrow)
-        token_contract = client.get_contract(_checksum(token), _ERC20_ABI).functions
+    for (escrow, token), name in positions.items():
+        token_contract = client.get_contract(token, _ERC20_ABI).functions
         raw = int(token_contract.balanceOf(escrow).call(block_identifier=block_number))
         decimals = int(token_contract.decimals().call(block_identifier=block_number))
         symbol = str(token_contract.symbol().call(block_identifier=block_number))
         current = token_amount(raw, decimals)
-        key = f"{PROTOCOL}_escrow_balance_{escrow.lower()}"
-        previous = Decimal(str(get_last_value_for_key_from_file(cache_filename, key) or 0))
-        message = balance_drop_message(name, escrow, symbol, previous, current)
+        key = f"{PROTOCOL}_escrow_balance_{escrow.lower()}_{token.lower()}"
+        previous = get_last_value_for_key_from_file(cache_filename, key)
+        if previous == 0 and (escrow, token) in legacy_positions:
+            previous = get_last_value_for_key_from_file(cache_filename, f"{PROTOCOL}_escrow_balance_{escrow.lower()}")
+        message = balance_drop_message(name, escrow, symbol, Decimal(str(previous or 0)), current)
         if message is not None:
-            send_alert(Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False))
+            require_delivery(Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False))
         write_last_value_with_timestamp_to_file(cache_filename, key, str(current))
 
 
-def _event_names() -> list[str]:
-    return [item["name"] for item in _ESCROW_ABI if item.get("type") == "event"]
+def book_reports(client: Web3Client, books: list[EscrowBook], block_number: int, now: int) -> dict[str, int]:
+    """Read recent book reports, independently of transfers or router calls."""
+    funded = {book.escrow for book in books if book.book_usd > 0}
+    if not funded:
+        return {}
+    first = max(UNWINDING_DEPLOY_BLOCK, block_number - 20_000)
+    while first > UNWINDING_DEPLOY_BLOCK and int(client.eth.get_block(first)["timestamp"]) >= now - STALE_SECONDS:
+        first = max(UNWINDING_DEPLOY_BLOCK, first - 10_000)
+
+    if live_event_cutover_block():
+        post = http_poster(os.environ["ENVIO_GRAPHQL_URL"])
+        head = fetch_chain_heads(post).get(1)
+        if head is None or head.latest_processed_block < block_number:
+            raise EnvioQueryError(f"InfiniFi escrow reports have not reached block {block_number}")
+        rows, _ = fetch_range(post, _CUSTODY_STREAM, 1, funded, first - 1, block_number, 500, 60)
+        return {
+            _checksum(row["contractAddress"]): int(row["blockTimestamp"])
+            for row in rows
+            if row["eventName"] == "TotalAssetsUpdated"
+        }
+
+    reports = {}
+    for address in funded:
+        contract = client.get_contract(address, _ESCROW_ABI)
+        for start, end in chunk_ranges(first, block_number):
+            logs = contract.events.TotalAssetsUpdated().get_logs(from_block=start, to_block=end)
+            if logs:
+                reports[address] = max(reports.get(address, 0), *(int(log["args"]["_timestamp"]) for log in logs))
+    return reports
 
 
-def check_escrow_books(client: Web3Client, block_number: int, now: int) -> None:
-    """Alert on stale books and on new sent or withdrawn token events.
+def router_movements(client: Web3Client, escrow: str, log: dict, receipt: dict) -> list[str]:
+    """Render the receipt's ERC-20 outflows and positive approvals owned by the router."""
+    decoder = client.get_contract(escrow, _MOVEMENT_ABI)
+    movements = []
+    for name, sender, recipient in (("Transfer", "from", "to"), ("Approval", "owner", "spender")):
+        for movement in getattr(decoder.events, name)().process_receipt(receipt, errors=DISCARD):
+            args = movement["args"]
+            if _checksum(args[sender]) != escrow or not int(args["value"]):
+                continue
+            if name == "Transfer" and _checksum(args[recipient]) == escrow:
+                continue
+            # ERC-721 has identical topics, but its third indexed parameter cannot be decoded by this ABI.
+            token = movement["address"]
+            raw = int(args["value"])
+            try:
+                erc20 = client.get_contract(token, _ERC20_ABI).functions
+                block = int(log["blockNumber"])
+                decimals = int(erc20.decimals().call(block_identifier=block))
+                amount = f"{token_amount(raw, decimals):,.6g}"
+            except BadFunctionCallOutput, ContractLogicError:
+                amount = f"{raw} raw units"
+            verb = "Sent" if name == "Transfer" else "Approved"
+            movements.append(f"{verb} {amount} of {address_link(token)} to {address_link(args[recipient])}")
+    return movements
 
-    The first observation of an escrow records its cursor and does not replay
-    history.
 
-    Args:
-        client: Ethereum RPC client.
-        block_number: Finalized block to read and scan through.
-        now: Unix time of that block.
-
-    Raises:
-        ValueError: A cached cursor is ahead of the finalized block, or an
-            escrow's asset is not a known USD stable.
-    """
-    # Keep zero-book escrows. The withdrawal that empties one is the event we need,
-    # and a later transfer must not wait for the book to be funded again.
-    books, _secondary = read_books(client, block_number, include_empty=True)
-    for book in books:
-        escrow = client.get_contract(book.escrow, _ESCROW_ABI)
-        updated = int(escrow.functions.lastUpdatedAt().call(block_identifier=block_number))
-        asset = escrow.functions.assetToken().call(block_identifier=block_number)
+def build_custody_alert(client: Web3Client, escrow: str, log: dict, receipt: dict | None = None) -> Alert | None:
+    """Render a verified cash, router movement, or whitelist event."""
+    name = log["event"]
+    block = int(log["blockNumber"])
+    if name == "CallSuccess":
+        if receipt is None:
+            receipt = client.eth.get_transaction_receipt(log["transactionHash"])
+        movements = router_movements(client, escrow, log, receipt)
+        if not movements:
+            return None
+        message = (
+            "⚠️ *Infinifi Escrow Router Custody*\n\n"
+            f"Router: {address_link(escrow)}\n"
+            + "\n".join(movements)
+            + f"\nTransaction: {tx_link(transaction_hash(log))}"
+        )
+        severity = AlertSeverity.HIGH
+    elif name == "WhitelistUpdated":
+        args = log["args"]
+        action = "enabled" if args["enabled"] else "disabled"
+        message = (
+            "⚠️ *Infinifi Escrow Router Whitelist*\n\n"
+            f"Router {address_link(escrow)} {action} {address_link(args['target'])}.\n"
+            f"Transaction: {tx_link(transaction_hash(log))}"
+        )
+        severity = AlertSeverity.HIGH
+    else:
+        asset = client.get_contract(escrow, _ESCROW_ABI).functions.assetToken().call(block_identifier=block)
         token = client.get_contract(asset, _ERC20_ABI).functions
-        symbol = str(token.symbol().call(block_identifier=block_number))
+        symbol = str(token.symbol().call(block_identifier=block))
         if symbol not in USD_STABLE_SYMBOLS:
-            raise ValueError(f"Escrow {book.escrow} asset {symbol} is not a known USD stable")
-        decimals = int(token.decimals().call(block_identifier=block_number))
+            raise ValueError(f"Escrow {escrow} asset {symbol} is not a known USD stable")
+        decimals = int(token.decimals().call(block_identifier=block))
+        message, severity = cash_message(escrow, log, decimals), AlertSeverity.MEDIUM
+    return Alert(severity, message, PROTOCOL, dispatch=False)
+
+
+def funding_cutoff_block(client: Web3Client, block_number: int, cutoff: int) -> int:
+    """Find the last Ethereum block at or before the freshness cutoff."""
+    low = max(0, block_number - 20_000)
+    while low and int(client.eth.get_block(low)["timestamp"]) > cutoff:
+        low = max(0, low - 10_000)
+    high = block_number
+    while low + 1 < high:
+        mid = (low + high) // 2
+        if int(client.eth.get_block(mid)["timestamp"]) <= cutoff:
+            low = mid
+        else:
+            high = mid
+    return low
+
+
+def was_funded_at(client: Web3Client, escrow: str, block_number: int) -> bool:
+    """Check whether the escrow already carried a book at the start of the freshness window."""
+    contract = client.get_contract(escrow, _ESCROW_ABI)
+    try:
+        return int(contract.functions.totalAssets().call(block_identifier=block_number)) > 0
+    except BadFunctionCallOutput:
+        if client.eth.get_code(escrow, block_identifier=block_number):
+            raise
+        return False
+
+
+def check_escrow_books(client: Web3Client, block_number: int, now: int, books: list[EscrowBook]) -> None:
+    """Alert on stale reports and scan custody events through the block before live cutover."""
+    reports = book_reports(client, books, block_number, now)
+    cutover = live_event_cutover_block()
+    scan_end = min(block_number, cutover - 1) if cutover else block_number
+    cutoff_block: int | None = None
+    for book in books:
         stale_key = f"{PROTOCOL}_escrow_stale_{book.escrow.lower()}"
-        message = stale_message(book.escrow, updated, now, book.book_usd) if book.book_usd > 0 else None
+        message = (
+            stale_message(book.escrow, reports.get(book.escrow), now, book.book_usd) if book.book_usd > 0 else None
+        )
+        if message is not None:
+            if cutoff_block is None:
+                cutoff_block = funding_cutoff_block(client, block_number, now - STALE_SECONDS)
+            if not was_funded_at(client, book.escrow, cutoff_block):
+                message = None
         last = int(get_fresh_last_value_for_key_from_file(cache_filename, stale_key, HOURLY_CACHE_STALE_AFTER_SECONDS))
         if message is not None and last == 0:
-            send_alert(Alert(AlertSeverity.MEDIUM, message, PROTOCOL))
+            require_delivery(Alert(AlertSeverity.MEDIUM, message, PROTOCOL))
         write_last_value_with_timestamp_to_file(cache_filename, stale_key, 1 if message is not None else 0)
 
         cursor_key = f"{PROTOCOL}_escrow_events_{book.escrow.lower()}"
         previous = int(get_last_value_for_key_from_file(cache_filename, cursor_key) or 0)
         if previous > block_number:
             raise ValueError(f"Escrow {book.escrow} cursor {previous} is ahead of block {block_number}")
+        if previous >= scan_end:
+            continue
         if previous:
+            contract = client.get_contract(book.escrow, _ESCROW_ABI)
             logs: list[dict] = []
-            for start, end in chunk_ranges(previous + 1, block_number):
-                for name in _event_names():
-                    logs.extend(getattr(escrow.events, name)().get_logs(from_block=start, to_block=end))
+            for start, end in chunk_ranges(previous + 1, scan_end):
+                for name in _CASH_EVENTS:
+                    logs.extend(getattr(contract.events, name)().get_logs(from_block=start, to_block=end))
             logs.sort(key=lambda entry: (entry["blockNumber"], entry["logIndex"]))
+            seen_router_calls = set()
             for log in logs:
-                send_alert(Alert(AlertSeverity.MEDIUM, cash_message(book.escrow, log, decimals), PROTOCOL))
-        write_last_value_with_timestamp_to_file(cache_filename, cursor_key, block_number)
+                tx = transaction_hash(log)
+                if log["event"] == "CallSuccess":
+                    if tx in seen_router_calls:
+                        continue
+                    seen_router_calls.add(tx)
+                if alert := build_custody_alert(client, book.escrow, log):
+                    require_delivery(alert)
+        write_last_value_with_timestamp_to_file(cache_filename, cursor_key, scan_end)
 
 
 def _feed_price(client: Web3Client, check: IssuerCheck, block_number: int) -> Decimal:
@@ -396,8 +533,9 @@ def main() -> None:
     block = client.eth.get_block("finalized")
     block_number = int(block["number"])
     try:
-        check_router_balances(client, block_number)
-        check_escrow_books(client, block_number, int(block["timestamp"]))
+        books, _ = read_books(client, block_number, include_empty=True)
+        check_router_balances(client, block_number, books)
+        check_escrow_books(client, block_number, int(block["timestamp"]), books)
     except Exception as error:
         logger.error("Escrow monitor failed: %s", error)
         send_error_message(f"Infinifi escrow monitor failed at block {block_number}: {error}", PROTOCOL)
