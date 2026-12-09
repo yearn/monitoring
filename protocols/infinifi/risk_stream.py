@@ -5,8 +5,6 @@ from protocols.infinifi.common import (
     CORE,
     EMERGENCY_WITHDRAWAL,
     FARM_REGISTRY,
-    GATEWAY,
-    GOVERNANCE_TOKEN,
     LOCKING_CONTROLLER,
     SIUSD,
     UNWINDING_MODULE,
@@ -38,8 +36,6 @@ def infinifi_risk_scope() -> StreamScope:
         ACCOUNTING: "InfiniFi iUSD oracle",
         PORTAL_HUB: "InfiniFi OutlandVaults",
         CORE: "InfiniFi Core",
-        GATEWAY: "InfiniFi Gateway",
-        GOVERNANCE_TOKEN: "InfiniFi INFI token",
         EMERGENCY_WITHDRAWAL: "InfiniFi EmergencyWithdrawal",
         FARM_REGISTRY: "InfiniFi FarmRegistry",
     }

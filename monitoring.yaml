@@ -209,7 +209,7 @@ protocols:
       - name: "Issuer Prices"
         description: "Daily. GDADF book more than 5% above its issuer price, or mF-ONE / New Silver 2 diverging by more than 2% (HIGH, no dispatch)"
       - name: "Roles and Pause"
-        description: "Core roles, pause/unpause, INFI mints, gateway locking-controller changes, and emergency withdrawals can alert at inclusion through Envio. Emergency withdrawals are CRITICAL with dispatch disabled"
+        description: "Direct Core role grants and revocations, pause/unpause, and emergency withdrawals can alert at inclusion through Envio. Emergency withdrawals are CRITICAL with dispatch disabled"
       - name: "Redemption Queue"
         description: "RedeemController queue length or pending claims non-zero (MEDIUM), once per breach"
       - name: "Team Safe"

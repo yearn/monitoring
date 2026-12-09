@@ -176,11 +176,18 @@ The hourly custody and access jobs scan finalized logs before the live cutover.
 After cutover, the Envio subscriber delivers custody and access events at
 inclusion. The hourly balance, report-freshness, and redemption checks continue.
 
-- **Roles**: `RoleGranted`, `RoleRevoked`, and `RoleAdminChanged` on InfiniFiCore. Minters, burners, `GOVERNOR`, `PROTOCOL_PARAMETERS`, `OUTLAND_PORTAL`, `OUTLAND_KEEPER`, `LOCKED_TOKEN_MANAGER`, `GOVERNANCE_TOKEN_MINTER`, `GOVERNANCE_TOKEN_BURNER`, and the default admin are critical. Other roles are high. Changing a role's admin is critical. None of these emergency-dispatch.
-- **Pause**: HIGH alert when a farm or a system contract emits `Paused` or `Unpaused`.
-- **Emergency withdraw**: CRITICAL alert on `EmergencyWithdraw`, without emergency dispatch. Routine farm recovery uses this function, so Morpho caps are not reduced until someone confirms the withdrawal. The amount is scaled by the farm asset's decimals.
-- **INFI mint**: HIGH alert on `Transfer` from the zero address of the governance token.
-- **Gateway**: CRITICAL alert, without emergency dispatch, on the gateway proxy’s `AddressSet` for `lockingController`.
+- **Roles**: Core `RoleGranted` and `RoleRevoked` alert for direct changes,
+  including team Safe changes to roles administered by `MINOR_ROLES_MANAGER`.
+  Roles such as minters, burners, and the governor retain their critical severity.
+  The seven-day governance timelock and 90-day INFI mint timelock senders are
+  excluded from these execution alerts.
+- **Pause**: HIGH alert when a farm or system contract emits `Paused` or `Unpaused`.
+- **Emergency withdraw**: CRITICAL alert on `EmergencyWithdraw`, without emergency dispatch.
+  The amount is scaled by the farm asset's decimals.
+
+Gateway controller and Core role-admin changes use the existing governance
+timelock monitor. INFI mints use their own 90-day timelock and are outside the
+access event stream.
 
 `main.py` also alerts MEDIUM, once per breach, when `RedeemController.queueLength()` or `totalPendingClaims()` is non-zero. The 80% pressure ratio compares unfunded queued iUSD, converted with `receiptToAsset`, to withdrawable liquidity at the same block. Funded but unclaimed collateral is shown separately.
 

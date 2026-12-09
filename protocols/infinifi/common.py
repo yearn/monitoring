@@ -31,7 +31,6 @@ REDEEM_CONTROLLER = to_checksum_address("0xCb1747E89a43DEdcF4A2b831a0D94859EFeC7
 CORE = to_checksum_address("0xF6d48735EcCf12bDC1DF2674b1ce3fcb3bD25490")
 EMERGENCY_WITHDRAWAL = to_checksum_address("0xa406aFC7967C63C5c454AD1f0e0dB9a761fe26e9")
 GATEWAY = to_checksum_address("0x3f04b65Ddbd87f9CE0A2e7Eb24d80e7fb87625b5")
-GOVERNANCE_TOKEN = to_checksum_address("0xf40C07D7cd45F291B93cA674Db66a15C8a98957E")
 
 # FarmRegistry farm types. 1 is instant-withdrawal farms.
 LIQUID_FARM_TYPE = 1

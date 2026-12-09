@@ -1,12 +1,8 @@
-"""Observe executed InfiniFi control changes and governance-token mints.
-
-These notifications leave emergency dispatch disabled. A mint event records the
-mint itself, and its transaction provides the governance execution context.
-"""
+"""Observe direct role changes, pauses, and emergency withdrawals."""
 
 from collections.abc import Callable
 
-from eth_utils import keccak, to_checksum_address
+from eth_utils import to_checksum_address
 from web3 import Web3
 
 from protocols.infinifi.common import (
@@ -14,7 +10,6 @@ from protocols.infinifi.common import (
     EMERGENCY_WITHDRAWAL,
     FARM_REGISTRY,
     GATEWAY,
-    GOVERNANCE_TOKEN,
     LOCKING_CONTROLLER,
     ORACLE_IUSD,
     REDEEM_CONTROLLER,
@@ -45,7 +40,12 @@ from utils.web3_wrapper import ChainManager, Web3Client
 PROTOCOL = "infinifi"
 logger = get_logger(f"{PROTOCOL}.access")
 
-ZERO = "0x0000000000000000000000000000000000000000"
+_TIMELOCK_ROLE_SENDERS = frozenset(
+    {
+        "0x3d18480cc32b6ab3b833dcabd80e76cfd41c48a9",  # 7-day governance timelock
+        "0xee529a21cea25efdf527e85bb4c597603e14ccfc",  # 90-day governance-token timelock
+    }
+)
 MINT_CONTROLLER = to_checksum_address("0x49877d937B9a00d50557bdC3D87287b5c3a4C256")
 YIELD_SHARING = to_checksum_address("0x0D5DBF208A9A7540018D204A9A0Ad08A091407E5")
 # Proxy in front of YIELD_SHARING. Pause events emit from whichever address was called.
@@ -113,14 +113,6 @@ _ROLE_ABI = [
         "RoleRevoked",
         [("role", "bytes32", True), ("account", "address", True), ("sender", "address", True)],
     ),
-    event(
-        "RoleAdminChanged",
-        [
-            ("role", "bytes32", True),
-            ("previousAdminRole", "bytes32", True),
-            ("newAdminRole", "bytes32", True),
-        ],
-    ),
 ]
 _EMERGENCY_ABI = [
     event(
@@ -128,16 +120,6 @@ _EMERGENCY_ABI = [
         [("timestamp", "uint256", True), ("farm", "address", False), ("amount", "uint256", False)],
     )
 ]
-_TRANSFER_ABI = [
-    event(
-        "Transfer",
-        [("from", "address", True), ("to", "address", True), ("value", "uint256", False)],
-    )
-]
-_GATEWAY_ABI = [
-    event("AddressSet", [("timestamp", "uint256", False), ("name", "string", True), ("_address", "address", False)])
-]
-_LOCKING_CONTROLLER_TOPIC = keccak(text="lockingController")
 _REGISTRY_ABI = [view("getFarms", ["address[]"])]
 
 # Contracts whose pause state matters and that are not themselves farms.
@@ -181,22 +163,13 @@ def role_message(log: dict) -> tuple[str, AlertSeverity]:
     """Describe a role event.
 
     Args:
-        log: A decoded ``RoleGranted``, ``RoleRevoked``, or ``RoleAdminChanged`` log.
+        log: A decoded ``RoleGranted`` or ``RoleRevoked`` log.
 
     Returns:
-        Alert text and its severity. Changing a role's admin is always critical.
+        Alert text and its severity.
     """
     args = log["args"]
     name = log["event"]
-    if name == "RoleAdminChanged":
-        text = (
-            "🚨 *Infinifi Role Admin Changed*\n\n"
-            f"Role {role_label(args['role'])} admin changed from {role_label(args['previousAdminRole'])} "
-            f"to {role_label(args['newAdminRole'])}.\n"
-            f"Core: {address_link(CORE)}\n"
-            f"Transaction: {tx_link(transaction_hash(log))}"
-        )
-        return text, AlertSeverity.CRITICAL
     verb = "granted to" if name == "RoleGranted" else "revoked from"
     severity = role_severity(args["role"])
     mark = "🚨" if severity == AlertSeverity.CRITICAL else "⚠️"
@@ -284,25 +257,6 @@ def emergency_message(log: dict, amount: str) -> str:
     )
 
 
-def mint_message(log: dict) -> str:
-    """Describe an INFI mint, which is a transfer from the zero address.
-
-    Args:
-        log: Decoded ``Transfer`` log.
-
-    Returns:
-        Alert text.
-    """
-    amount = int(log["args"]["value"]) / 10**18
-    return (
-        "⚠️ *Infinifi Governance Token Mint*\n\n"
-        f"{amount:,.4f} INFI minted to {address_link(log['args']['to'])}.\n"
-        f"Token: {address_link(GOVERNANCE_TOKEN)}\n"
-        f"Transaction: {tx_link(transaction_hash(log))}\n\n"
-        "Review the transaction to confirm the governance approval for this mint."
-    )
-
-
 def _names(abi: list[dict]) -> list[str]:
     return [item["name"] for item in abi if item.get("type") == "event"]
 
@@ -374,7 +328,9 @@ def build_access_alert(client: Web3Client, address: str, log: dict) -> Alert | N
     """Render a verified access event using the same policy for live and finalized delivery."""
     name = log["event"]
     args = log["args"]
-    if name.startswith("Role"):
+    if name in {"RoleGranted", "RoleRevoked"}:
+        if args["sender"].lower() in _TIMELOCK_ROLE_SENDERS:
+            return None
         message, severity = role_message(log)
     elif name in {"Paused", "Unpaused"}:
         message, severity = pause_message(address, log), AlertSeverity.HIGH
@@ -382,17 +338,6 @@ def build_access_alert(client: Web3Client, address: str, log: dict) -> Alert | N
         farm = to_checksum_address(args["farm"])
         amount = emergency_amount(client, farm, int(args["amount"]), int(log["blockNumber"]))
         message, severity = emergency_message(log, amount), AlertSeverity.CRITICAL
-    elif name == "AddressSet":
-        if args["name"] != _LOCKING_CONTROLLER_TOPIC:
-            return None
-        message = (
-            "🚨 *Infinifi Gateway Locking Controller Changed*\n\n"
-            f"Gateway: {address_link(GATEWAY)}\nNew controller: {address_link(args['_address'])}\n"
-            f"Transaction: {tx_link(transaction_hash(log))}"
-        )
-        severity = AlertSeverity.CRITICAL
-    elif name == "Transfer" and to_checksum_address(args["from"]) == ZERO:
-        message, severity = mint_message(log), AlertSeverity.HIGH
     else:
         return None
     return Alert(severity, message, PROTOCOL, dispatch=False)
@@ -411,8 +356,6 @@ def main() -> None:
         watches = [
             (CORE, _ROLE_ABI, "roles"),
             (EMERGENCY_WITHDRAWAL, _EMERGENCY_ABI, "withdraw"),
-            (GOVERNANCE_TOKEN, _TRANSFER_ABI, "mint"),
-            (GATEWAY, _GATEWAY_ABI, "gateway"),
         ]
         watches.extend((contract, _PAUSE_ABI, "pause") for contract in pause_contracts(client, block_number))
         for address, abi, suffix in watches:

@@ -15,8 +15,6 @@ from protocols.infinifi.common import (
     ACCOUNTING,
     CORE,
     EMERGENCY_WITHDRAWAL,
-    GATEWAY,
-    GOVERNANCE_TOKEN,
     IUSD,
     LOCKING_CONTROLLER,
     SIUSD,
@@ -69,14 +67,22 @@ _EVENT_GROUP = (
 _ACCESS_EVENTS = {
     "RoleGranted": (CORE, access._ROLE_ABI),
     "RoleRevoked": (CORE, access._ROLE_ABI),
-    "RoleAdminChanged": (CORE, access._ROLE_ABI),
     "Paused": (None, access._PAUSE_ABI),
     "Unpaused": (None, access._PAUSE_ABI),
-    "AddressSet": (GATEWAY, access._GATEWAY_ABI),
     "EmergencyWithdraw": (EMERGENCY_WITHDRAWAL, access._EMERGENCY_ABI),
-    "Transfer": (GOVERNANCE_TOKEN, access._TRANSFER_ABI),
 }
-_PASSIVE_EVENTS = {"UnwindingCanceled", "Withdrawal", "TotalAssetsUpdated"}
+_ALERT_EVENTS = (
+    frozenset(_ACCESS_EVENTS)
+    | frozenset(escrow._CASH_EVENTS)
+    | {
+        "LossesApplied",
+        "CriticalLoss",
+        "VaultLoss",
+        "PriceSet",
+        "PortalUpdate",
+        "UnwindingStarted",
+    }
+)
 _INCLUSION_NOTE = "Observed at block inclusion. Finality pending."
 _AlertSource = Callable[[dict[str, Any]], Alert | None]
 _Publisher = Callable[[Alert, str], bool]
@@ -157,7 +163,7 @@ def _waterfall_messages(client: Web3Client, receipt: Any, event: dict[str, Any])
 def build_risk_alert(event: dict[str, Any]) -> Alert | None:
     """Check receipt provenance and render an inclusion-time alert with dispatch disabled."""
     name = event["eventName"]
-    if name in _PASSIVE_EVENTS:
+    if name not in _ALERT_EVENTS:
         return None
     client = ChainManager.get_client(Chain.MAINNET)
     receipt = client.eth.get_transaction_receipt(event["transactionHash"])

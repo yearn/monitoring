@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from protocols.infinifi import access
-from protocols.infinifi.access import role_hash, role_label, role_message, role_severity
+from protocols.infinifi.access import role_hash, role_label, role_severity
 from protocols.infinifi.common import CORE
 from protocols.infinifi.escrow import (
     STALE_SECONDS,
@@ -13,6 +13,7 @@ from protocols.infinifi.escrow import (
     price_gap,
     stale_message,
 )
+from protocols.infinifi.live_risk import build_risk_alert
 from protocols.infinifi.redemptions import queue_message
 from utils.alert import AlertSeverity
 
@@ -56,20 +57,23 @@ def test_critical_roles_are_the_loss_path_roles() -> None:
     assert role_label(bytes(32)) == "DEFAULT_ADMIN_ROLE"
 
 
-def test_role_admin_change_is_critical() -> None:
+@pytest.mark.parametrize("event_name", ["RoleGranted", "RoleRevoked"])
+def test_direct_role_changes_alert_but_timelocked_changes_are_skipped(event_name: str) -> None:
     log = {
-        "event": "RoleAdminChanged",
-        "args": {
-            "role": role_hash("PAUSE"),
-            "previousAdminRole": role_hash("GOVERNOR"),
-            "newAdminRole": role_hash("MINOR_ROLES_MANAGER"),
-        },
+        "event": event_name,
+        "args": {"role": role_hash("PAUSE"), "account": ESCROW},
         "transactionHash": bytes.fromhex("ab" * 32),
     }
-    text, severity = role_message(log)
-    assert severity == AlertSeverity.CRITICAL
-    assert "PAUSE" in text
-    assert "MINOR_ROLES_MANAGER" in text
+    for sender in access._TIMELOCK_ROLE_SENDERS:
+        log["args"]["sender"] = sender.upper()
+        assert access.build_access_alert(MagicMock(), CORE, log) is None
+
+    log["args"]["sender"] = "0x80608f852D152024c0a2087b16939235fEc2400c"
+    alert = access.build_access_alert(MagicMock(), CORE, log)
+    assert alert is not None
+    assert alert.severity == AlertSeverity.HIGH
+    assert "PAUSE" in alert.message
+    assert alert.dispatch is False
 
 
 def test_access_cursor_advances_only_after_every_log_is_handled(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -87,7 +91,6 @@ def test_access_cursor_advances_only_after_every_log_is_handled(monkeypatch: pyt
     events = client.get_contract.return_value.events
     events.RoleGranted.return_value.get_logs.return_value = [{"event": "RoleGranted", "blockNumber": 55, "logIndex": 0}]
     events.RoleRevoked.return_value.get_logs.return_value = []
-    events.RoleAdminChanged.return_value.get_logs.return_value = []
 
     def fail(_log: dict) -> None:
         raise RuntimeError("alert failed")
@@ -106,19 +109,9 @@ def test_queue_alerts_only_when_something_is_waiting() -> None:
     assert "Funded, unclaimed collateral: $5.00" in text
 
 
-def test_gateway_filters_the_hashed_indexed_key() -> None:
-    log = {
-        "event": "AddressSet",
-        "args": {"name": access._LOCKING_CONTROLLER_TOPIC, "_address": ESCROW},
-        "transactionHash": bytes.fromhex("ab" * 32),
-    }
-    alert = access.build_access_alert(MagicMock(), access.GATEWAY, log)
-    assert alert is not None
-    assert alert.severity == AlertSeverity.CRITICAL
-    assert alert.dispatch is False
-    assert ESCROW in alert.message
-    log["args"]["name"] = bytes(32)
-    assert access.build_access_alert(MagicMock(), access.GATEWAY, log) is None
+@pytest.mark.parametrize("event_name", ["AddressSet", "RoleAdminChanged", "Transfer"])
+def test_retired_events_in_the_inbox_do_not_trigger_rpc_or_alerts(event_name: str) -> None:
+    assert build_risk_alert({"eventName": event_name}) is None
 
 
 def test_newly_funded_escrow_has_time_to_report(monkeypatch: pytest.MonkeyPatch) -> None:
