@@ -203,5 +203,5 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
     write_last_value_with_timestamp_to_file(cache_filename, _TVL_SINCE_KEY, since)
     write_last_value_with_timestamp_to_file(cache_filename, _TVL_SEEN_KEY, now)
     if now - since >= TVL_RATIO_DURATION_SECONDS and alerted == 0:
-        send_alert(Alert(AlertSeverity.HIGH, _tvl_message(snapshot, since), PROTOCOL, dispatch=False))
-        write_last_value_with_timestamp_to_file(cache_filename, _TVL_BREACH_KEY, 1)
+        if send_alert(Alert(AlertSeverity.HIGH, _tvl_message(snapshot, since), PROTOCOL, dispatch=False)):
+            write_last_value_with_timestamp_to_file(cache_filename, _TVL_BREACH_KEY, 1)

@@ -27,7 +27,7 @@ def test_share_price_decrease_alerts_and_small_drop_does_not_dispatch(monkeypatc
     monkeypatch.setattr(
         losses, "write_last_value_with_timestamp_to_file", lambda _f, key, value: state.__setitem__(key, value)
     )
-    monkeypatch.setattr(losses, "send_alert", alerts.append)
+    monkeypatch.setattr(losses, "send_alert", lambda alert: alerts.append(alert) or True)
 
     losses.check_share_price(WAD)
     losses.check_share_price(WAD - 1)
@@ -45,11 +45,63 @@ def test_share_price_one_basis_point_drop_dispatches(monkeypatch) -> None:
     monkeypatch.setattr(
         losses, "write_last_value_with_timestamp_to_file", lambda _f, key, value: state.__setitem__(key, value)
     )
-    monkeypatch.setattr(losses, "send_alert", alerts.append)
+    monkeypatch.setattr(losses, "send_alert", lambda alert: alerts.append(alert) or True)
 
     losses.check_share_price(WAD - WAD // 10_000)
 
     assert alerts[0].dispatch is True
+
+
+@pytest.mark.parametrize("skipped", [False, RuntimeError("Telegram unavailable")])
+def test_share_price_retries_without_consuming_baseline_or_dispatch_id(monkeypatch, skipped: object) -> None:
+    state = {losses._PPS_KEY: str(WAD), losses._PPS_PEAK_KEY: str(WAD)}
+    monkeypatch.setattr(losses, "get_last_value_for_key_from_file", lambda _f, key: state.get(key, 0))
+    monkeypatch.setattr(
+        losses, "write_last_value_with_timestamp_to_file", lambda _f, key, value: state.__setitem__(key, str(value))
+    )
+    send = MagicMock(side_effect=[skipped, True])
+    monkeypatch.setattr(losses, "send_alert", send)
+    price = WAD - WAD // 10_000
+
+    if isinstance(skipped, Exception):
+        with pytest.raises(RuntimeError, match="Telegram unavailable"):
+            losses.check_share_price(price)
+    else:
+        losses.check_share_price(price)
+
+    first = send.call_args.args[0]
+    assert first.dispatch and first.dispatch_id
+    assert state[losses._PPS_KEY] == state[losses._PPS_PEAK_KEY] == str(WAD)
+    assert state[losses._PPS_PENDING_KEY] != "0"
+
+    losses.check_share_price(price)
+    retry = send.call_args.args[0]
+    assert retry.dispatch and retry.dispatch_id == first.dispatch_id
+    assert state[losses._PPS_KEY] == state[losses._PPS_PEAK_KEY] == str(price)
+    assert state[losses._PPS_PENDING_KEY] == "0"
+
+    losses.check_share_price(price)
+    assert send.call_count == 2
+
+
+def test_recovered_share_price_still_notifies_without_dispatch(monkeypatch) -> None:
+    state = {losses._PPS_KEY: str(WAD), losses._PPS_PEAK_KEY: str(WAD)}
+    monkeypatch.setattr(losses, "get_last_value_for_key_from_file", lambda _f, key: state.get(key, 0))
+    monkeypatch.setattr(
+        losses, "write_last_value_with_timestamp_to_file", lambda _f, key, value: state.__setitem__(key, str(value))
+    )
+    send = MagicMock(side_effect=[False, True])
+    monkeypatch.setattr(losses, "send_alert", send)
+
+    losses.check_share_price(WAD - WAD // 10_000)
+    losses.check_share_price(WAD)
+
+    first, retry = [call.args[0] for call in send.call_args_list]
+    assert first.dispatch and not retry.dispatch
+    assert retry.dispatch_id == first.dispatch_id
+    assert "0.99990000" in retry.message and "Latest share price: 1.00000000" in retry.message
+    assert state[losses._PPS_KEY] == str(WAD)
+    assert state[losses._PPS_PENDING_KEY] == "0"
 
 
 def test_oracle_below_par_alerts_once_until_recovery(monkeypatch) -> None:
@@ -63,7 +115,7 @@ def test_oracle_below_par_alerts_once_until_recovery(monkeypatch) -> None:
     monkeypatch.setattr(
         losses, "write_last_value_with_timestamp_to_file", lambda _f, key, value: state.__setitem__(key, value)
     )
-    monkeypatch.setattr(losses, "send_alert", alerts.append)
+    monkeypatch.setattr(losses, "send_alert", lambda alert: alerts.append(alert) or True)
 
     losses.check_oracle_price(WAD - 1, 10)
     losses.check_oracle_price(WAD - 1, 11)
