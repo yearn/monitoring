@@ -65,11 +65,11 @@ _EVENT_GROUP = (
     "THEN 'router:' || lower(json_extract(e.payload_json, '$.contractAddress')) ELSE e.event_id END"
 )
 _ACCESS_EVENTS = {
-    "RoleGranted": (CORE, access._ROLE_ABI),
-    "RoleRevoked": (CORE, access._ROLE_ABI),
-    "Paused": (None, access._PAUSE_ABI),
-    "Unpaused": (None, access._PAUSE_ABI),
-    "EmergencyWithdraw": (EMERGENCY_WITHDRAWAL, access._EMERGENCY_ABI),
+    "RoleGranted": ((CORE,), access._ROLE_ABI),
+    "RoleRevoked": ((CORE,), access._ROLE_ABI),
+    "Paused": (access.WITHDRAWAL_PAUSE_CONTRACTS, access._PAUSE_ABI),
+    "Unpaused": (access.WITHDRAWAL_PAUSE_CONTRACTS, access._PAUSE_ABI),
+    "EmergencyWithdraw": ((EMERGENCY_WITHDRAWAL,), access._EMERGENCY_ABI),
 }
 _ALERT_EVENTS = (
     frozenset(_ACCESS_EVENTS)
@@ -165,17 +165,17 @@ def build_risk_alert(event: dict[str, Any]) -> Alert | None:
     name = event["eventName"]
     if name not in _ALERT_EVENTS:
         return None
+    address = to_checksum_address(event["contractAddress"])
+    access_source = _ACCESS_EVENTS.get(name)
+    if access_source and address not in access_source[0]:
+        return None
     client = ChainManager.get_client(Chain.MAINNET)
     receipt = client.eth.get_transaction_receipt(event["transactionHash"])
     if bytes(receipt["blockHash"]).hex() != event["blockHash"].lower().removeprefix("0x"):
         raise ValueError("RPC and Envio disagree on the transaction block hash")
 
-    address = to_checksum_address(event["contractAddress"])
-    if name in _ACCESS_EVENTS:
-        emitter, abi = _ACCESS_EVENTS[name]
-        if emitter is not None and address != emitter:
-            return None
-        log = indexed_log(client, receipt, event, abi)
+    if access_source:
+        log = indexed_log(client, receipt, event, access_source[1])
         if alert := access.build_access_alert(client, address, log):
             return Alert(alert.severity, f"{alert.message}\n\n{_INCLUSION_NOTE}", "infinifi", dispatch=False)
         return None

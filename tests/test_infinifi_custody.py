@@ -5,7 +5,7 @@ import pytest
 
 from protocols.infinifi import access
 from protocols.infinifi.access import role_hash, role_label, role_severity
-from protocols.infinifi.common import CORE
+from protocols.infinifi.common import CORE, GATEWAY, SIUSD
 from protocols.infinifi.escrow import (
     STALE_SECONDS,
     balance_drop_message,
@@ -74,6 +74,37 @@ def test_direct_role_changes_alert_but_timelocked_changes_are_skipped(event_name
     assert alert.severity == AlertSeverity.HIGH
     assert "PAUSE" in alert.message
     assert alert.dispatch is False
+
+
+@pytest.mark.parametrize("event_name", ["RoleGranted", "RoleRevoked"])
+def test_direct_infi_roles_are_skipped_but_iusd_roles_alert(event_name: str) -> None:
+    log = {
+        "event": event_name,
+        "args": {"account": ESCROW, "sender": "0x80608f852D152024c0a2087b16939235fEc2400c", "role": bytes(32)},
+        "transactionHash": bytes.fromhex("ab" * 32),
+    }
+    for role in ("GOVERNANCE_TOKEN_ADMIN", "GOVERNANCE_TOKEN_MINTER", "GOVERNANCE_TOKEN_BURNER"):
+        log["args"]["role"] = role_hash(role)
+        assert access.build_access_alert(MagicMock(), CORE, log) is None
+
+    for role in ("RECEIPT_TOKEN_MINTER", "RECEIPT_TOKEN_BURNER"):
+        log["args"]["role"] = role_hash(role)
+        alert = access.build_access_alert(MagicMock(), CORE, log)
+        assert alert is not None
+        assert alert.severity == AlertSeverity.CRITICAL
+
+
+@pytest.mark.parametrize("event_name", ["Paused", "Unpaused"])
+def test_pause_alert_is_scoped_to_the_vault_and_gateway(event_name: str) -> None:
+    log = {"event": event_name, "args": {"account": ESCROW}, "transactionHash": bytes.fromhex("ab" * 32)}
+    for address, route in ((SIUSD, "siUSD Vault Withdrawals"), (GATEWAY, "Gateway siUSD Unstaking")):
+        alert = access.build_access_alert(MagicMock(), address, log)
+        assert alert is not None
+        assert f"{route} {event_name}" in alert.message
+        assert alert.dispatch is False
+
+    assert access.build_access_alert(MagicMock(), ESCROW, log) is None
+    assert build_risk_alert({"eventName": event_name, "contractAddress": ESCROW}) is None
 
 
 def test_access_cursor_advances_only_after_every_log_is_handled(monkeypatch: pytest.MonkeyPatch) -> None:

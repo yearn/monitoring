@@ -178,10 +178,13 @@ inclusion. The hourly balance, report-freshness, and redemption checks continue.
 
 - **Roles**: Core `RoleGranted` and `RoleRevoked` alert for direct changes,
   including team Safe changes to roles administered by `MINOR_ROLES_MANAGER`.
-  Roles such as minters, burners, and the governor retain their critical severity.
-  The seven-day governance timelock and 90-day INFI mint timelock senders are
-  excluded from these execution alerts.
-- **Pause**: HIGH alert when a farm or system contract emits `Paused` or `Unpaused`.
+  iUSD receipt-token minters and burners, the governor, and other roles that
+  control protocol funds retain their alerts. The INFI governance-token admin,
+  minter, and burner are excluded. The seven-day governance and 90-day INFI
+  timelock senders are also filtered.
+- **siUSD exit pause**: HIGH alert on `Paused` or `Unpaused` from the siUSD
+  vault or the active Gateway. The vault pause blocks withdrawals and redemptions,
+  and the Gateway pause blocks user unstaking.
 - **Emergency withdraw**: CRITICAL alert on `EmergencyWithdraw`, without emergency dispatch.
   The amount is scaled by the farm asset's decimals.
 

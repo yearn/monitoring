@@ -1,4 +1,4 @@
-"""Observe direct role changes, pauses, and emergency withdrawals."""
+"""Observe direct role changes, siUSD exit pauses, and emergency withdrawals."""
 
 from collections.abc import Callable
 
@@ -8,13 +8,8 @@ from web3 import Web3
 from protocols.infinifi.common import (
     CORE,
     EMERGENCY_WITHDRAWAL,
-    FARM_REGISTRY,
     GATEWAY,
-    LOCKING_CONTROLLER,
-    ORACLE_IUSD,
-    REDEEM_CONTROLLER,
     SIUSD,
-    UNWINDING_MODULE,
     address_link,
     chunk_ranges,
     event,
@@ -46,10 +41,7 @@ _TIMELOCK_ROLE_SENDERS = frozenset(
         "0xee529a21cea25efdf527e85bb4c597603e14ccfc",  # 90-day governance-token timelock
     }
 )
-MINT_CONTROLLER = to_checksum_address("0x49877d937B9a00d50557bdC3D87287b5c3a4C256")
-YIELD_SHARING = to_checksum_address("0x0D5DBF208A9A7540018D204A9A0Ad08A091407E5")
-# Proxy in front of YIELD_SHARING. Pause events emit from whichever address was called.
-YIELD_SHARING_PROXY = to_checksum_address("0x90E91f5bfD9a0a4d925BF30b512add8cD2bbAE3b")
+WITHDRAWAL_PAUSE_CONTRACTS = (SIUSD, GATEWAY)
 
 _ROLE_NAMES = (
     "GOVERNOR",
@@ -60,8 +52,6 @@ _ROLE_NAMES = (
     "ENTRY_POINT",
     "RECEIPT_TOKEN_MINTER",
     "RECEIPT_TOKEN_BURNER",
-    "GOVERNANCE_TOKEN_MINTER",
-    "GOVERNANCE_TOKEN_BURNER",
     "LOCKED_TOKEN_MANAGER",
     "TRANSFER_RESTRICTOR",
     "FARM_MANAGER",
@@ -83,8 +73,6 @@ _CRITICAL_NAMES = {
     "PROTOCOL_PARAMETERS",
     "RECEIPT_TOKEN_MINTER",
     "RECEIPT_TOKEN_BURNER",
-    "GOVERNANCE_TOKEN_MINTER",
-    "GOVERNANCE_TOKEN_BURNER",
     "LOCKED_TOKEN_MANAGER",
     "OUTLAND_PORTAL",
     "OUTLAND_KEEPER",
@@ -95,6 +83,11 @@ def role_hash(name: str) -> bytes:
     """Return ``keccak256(name)``, which is how CoreRoles derives a role id."""
     return bytes(Web3.keccak(text=name))
 
+
+# INFI has its own token admin, minter, and burner. Receipt-token roles control iUSD.
+_INFI_TOKEN_ROLES = frozenset(
+    role_hash(name) for name in ("GOVERNANCE_TOKEN_ADMIN", "GOVERNANCE_TOKEN_MINTER", "GOVERNANCE_TOKEN_BURNER")
+)
 
 ROLE_NAMES: dict[bytes, str] = {role_hash(name): name for name in _ROLE_NAMES}
 ROLE_NAMES[bytes(32)] = "DEFAULT_ADMIN_ROLE"
@@ -120,22 +113,6 @@ _EMERGENCY_ABI = [
         [("timestamp", "uint256", True), ("farm", "address", False), ("amount", "uint256", False)],
     )
 ]
-_REGISTRY_ABI = [view("getFarms", ["address[]"])]
-
-# Contracts whose pause state matters and that are not themselves farms.
-_SYSTEM_CONTRACTS = (
-    LOCKING_CONTROLLER,
-    UNWINDING_MODULE,
-    SIUSD,
-    ORACLE_IUSD,
-    REDEEM_CONTROLLER,
-    EMERGENCY_WITHDRAWAL,
-    FARM_REGISTRY,
-    GATEWAY,
-    MINT_CONTROLLER,
-    YIELD_SHARING,
-    YIELD_SHARING_PROXY,
-)
 
 
 def role_label(role: bytes) -> str:
@@ -151,7 +128,7 @@ def role_severity(role: bytes) -> AlertSeverity:
 
     Returns:
         Critical for minters, burners, the governor, protocol parameters, the
-        outland roles, the locking and governance-token managers, and the
+        outland roles, the locking manager, and the
         default admin. High for every other role.
     """
     if bytes(role) in CRITICAL_ROLES:
@@ -194,17 +171,15 @@ def pause_message(contract: str, log: dict) -> str:
     Returns:
         Alert text.
     """
-    account = args_account(log)
+    account = to_checksum_address(log["args"]["account"])
+    route = "siUSD Vault Withdrawals" if contract == SIUSD else "Gateway siUSD Unstaking"
+    state = "Paused" if log["event"] == "Paused" else "Unpaused"
     return (
-        f"⚠️ *Infinifi {log['event']}*\n\n"
-        f"{address_link(contract)} was {log['event'].lower()} by {address_link(account)}.\n"
+        f"⚠️ *Infinifi {route} {state}*\n\n"
+        f"Contract: {address_link(contract)}\n"
+        f"Account: {address_link(account)}\n"
         f"Transaction: {tx_link(transaction_hash(log))}"
     )
-
-
-def args_account(log: dict) -> str:
-    """Return the account argument of a pause event."""
-    return to_checksum_address(log["args"]["account"])
 
 
 def emergency_amount(client: Web3Client, farm: str, raw: int, block_number: int) -> str:
@@ -307,32 +282,15 @@ def scan_events(
     write_last_value_with_timestamp_to_file(cache_filename, cursor_key, block_number)
 
 
-def pause_contracts(client: Web3Client, block_number: int) -> list[str]:
-    """Return farms plus the system contracts whose pause events are watched.
-
-    Args:
-        client: Ethereum RPC client.
-        block_number: Block at which the farm registry is read.
-
-    Returns:
-        Deduplicated checksum addresses.
-    """
-    farms = client.get_contract(FARM_REGISTRY, _REGISTRY_ABI).functions.getFarms().call(block_identifier=block_number)
-    seen: dict[str, None] = {}
-    for address in (*farms, *_SYSTEM_CONTRACTS):
-        seen.setdefault(to_checksum_address(address), None)
-    return list(seen)
-
-
 def build_access_alert(client: Web3Client, address: str, log: dict) -> Alert | None:
     """Render a verified access event using the same policy for live and finalized delivery."""
     name = log["event"]
     args = log["args"]
     if name in {"RoleGranted", "RoleRevoked"}:
-        if args["sender"].lower() in _TIMELOCK_ROLE_SENDERS:
+        if args["sender"].lower() in _TIMELOCK_ROLE_SENDERS or bytes(args["role"]) in _INFI_TOKEN_ROLES:
             return None
         message, severity = role_message(log)
-    elif name in {"Paused", "Unpaused"}:
+    elif name in {"Paused", "Unpaused"} and address in WITHDRAWAL_PAUSE_CONTRACTS:
         message, severity = pause_message(address, log), AlertSeverity.HIGH
     elif name == "EmergencyWithdraw":
         farm = to_checksum_address(args["farm"])
@@ -357,7 +315,7 @@ def main() -> None:
             (CORE, _ROLE_ABI, "roles"),
             (EMERGENCY_WITHDRAWAL, _EMERGENCY_ABI, "withdraw"),
         ]
-        watches.extend((contract, _PAUSE_ABI, "pause") for contract in pause_contracts(client, block_number))
+        watches.extend((contract, _PAUSE_ABI, "pause") for contract in WITHDRAWAL_PAUSE_CONTRACTS)
         for address, abi, suffix in watches:
 
             def on_log(log: dict, address: str = address) -> None:
