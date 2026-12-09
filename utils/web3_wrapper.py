@@ -28,14 +28,6 @@ DEFAULT_PROVIDER_URLS: Dict[int, str] = PUBLIC_RPC_URLS
 # rate-limited public RPC that accepts but never answers) so retries can rotate.
 REQUEST_TIMEOUT_SECONDS = 60
 
-# web3's validation middleware asks for eth_chainId twice per eth_call (request
-# and response), so without a cache it outnumbers the real calls. Every URL a
-# provider rotates through serves the same chain, so the answer never changes.
-# Block-based methods stay uncached: web3 validates those against the finalized
-# block, which costs extra requests. web3 keys the cache by thread, so each
-# thread fetches the chain ID once.
-CACHEABLE_REQUESTS = {RPCEndpoint("eth_chainId")}
-
 T = TypeVar("T")  # Generic type for return values
 
 # Cap on the per-attempt backoff sleep so exponential growth cannot stall a run
@@ -66,7 +58,8 @@ def retry_with_provider_rotation(func):
     @functools.wraps(func)
     def wrapper(self, *args, **kwargs):
         errors = {}
-        for attempt in range(self.max_retries * len(self.provider_urls)):
+        total_attempts = self.max_retries * len(self.provider_urls)
+        for attempt in range(total_attempts):
             try:
                 return func(self, *args, **kwargs)
             except Exception as e:
@@ -79,6 +72,8 @@ def retry_with_provider_rotation(func):
                 current_url = self.endpoint_uri
                 errors[current_url] = redact_secrets(redact_urls(str(e)))
                 logger.warning("Failed on %s: %s", redact_urls(current_url), errors[current_url])
+                if attempt == total_attempts - 1:
+                    break
                 time.sleep(min(self.backoff_factor * (2**attempt), MAX_BACKOFF_SECONDS))
                 self._rotate_provider()
 
@@ -116,16 +111,16 @@ class MultiHTTPProvider(HTTPProvider, RetryProviders):
     ):
         providers = self._validate_urls(providers)
         RetryProviders.__init__(self, providers, max_retries, backoff_factor)
-        self.request_kwargs = request_kwargs or {}
+        # Copied so the caller's dict does not gain our timeout.
+        self.request_kwargs = dict(request_kwargs or {})
         self.request_kwargs.setdefault("timeout", REQUEST_TIMEOUT_SECONDS)
         super().__init__(
             endpoint_uri=self.endpoint_uri,
             request_kwargs=self.request_kwargs,
-            cache_allowed_requests=True,
-            cacheable_requests=CACHEABLE_REQUESTS,
-            # Only eth_chainId is cached and it needs no block validation. Leaving
-            # this unset makes web3 fetch eth_chainId once more to pick a threshold.
-            request_cache_validation_threshold=None,
+            # HTTPProvider's own retry would try a timed-out call 5 more times on
+            # the same URL (up to 5 x REQUEST_TIMEOUT_SECONDS) before our rotation
+            # gets a turn. retry_with_provider_rotation is the only retry layer.
+            exception_retry_configuration=None,
         )
 
     def _validate_urls(self, urls: List[str]) -> List[str]:
@@ -140,7 +135,9 @@ class MultiHTTPProvider(HTTPProvider, RetryProviders):
                     # Not logged: without a scheme, redact_urls can't recognise it and the key would leak.
                     logger.warning("Ignoring a provider URL with an invalid format")
                     continue
-                valid_urls.append(url)
+                if url not in valid_urls:
+                    # A repeated URL would make rotation return to itself and skip the rest.
+                    valid_urls.append(url)
             except Exception as e:
                 logger.warning("Ignoring a provider URL that failed validation: %s", type(e).__name__)
         return valid_urls
@@ -148,10 +145,6 @@ class MultiHTTPProvider(HTTPProvider, RetryProviders):
     @retry_with_provider_rotation
     def make_request(self, method: str, params: List[Any]) -> RPCResponse:
         return super().make_request(method, params)
-
-    @retry_with_provider_rotation
-    def make_batch_request(self, methods: List[Any]) -> List[RPCResponse] | RPCResponse:
-        return super().make_batch_request(methods)
 
 
 class Web3Client(RetryProviders):
@@ -165,7 +158,12 @@ class Web3Client(RetryProviders):
         """Initialize Web3 with multi-provider setup"""
         provider_urls = self._get_provider_urls()
         provider = MultiHTTPProvider(providers=provider_urls, max_retries=3, backoff_factor=2)
-        return Web3(provider)
+        w3 = Web3(provider)
+        # ValidationMiddleware sends eth_chainId around every eth_call, outnumbering
+        # the real calls, only to check the chainId of outgoing transactions. These
+        # scripts are read-only and never send one, so the check never applies.
+        w3.middleware_onion.remove("validation")
+        return w3
 
     def _rotate_provider(self) -> None:
         """Rotate the provider used by the underlying Web3 instance."""
@@ -214,7 +212,8 @@ class Web3Client(RetryProviders):
 
         if not urls:
             raise ValueError(f"No providers found for chain {self.chain.name}")
-        return urls
+        # Same URL under two env vars would count twice towards the retry budget.
+        return list(dict.fromkeys(urls))
 
     def execute(self, operation: Callable[..., T], *args, **kwargs) -> T:
         """Execute any Web3 operation with retry logic"""
@@ -245,6 +244,8 @@ class Web3Client(RetryProviders):
     def batch_requests(self):
         return self.w3.batch_requests()
 
+    # The only retry layer for batches: MultiHTTPProvider does not wrap
+    # make_batch_request, so a failing batch is not retried at two levels.
     @retry_with_provider_rotation
     def execute_batch(self, batch):
         return batch.execute()
