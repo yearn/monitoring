@@ -66,9 +66,12 @@ and are not part of the ratio.
 - **Wave**: HIGH alert, without emergency dispatch, when starts over the last
   7 days exceed 10% of junior (locked plus unwinding). Same once-per-breach rule.
 
-The cursor and open positions are stored together. A malformed cache fails the
-run instead of replaying history. The first successful run scans from deployment,
-which takes well under a minute, and only alerts on starts from the last 7 days.
+The cursor and open positions are stored together. The hourly monitor replays
+the lifecycle events from deployment on its first run. In live production,
+Envio supplies lifecycle events from the cutover block onward and the subscriber
+alerts at inclusion on large starts and waves that cross the threshold on a
+start. The hourly check still reads balances and computes the coverage floor.
+Before cutover, hourly alerts cover the preceding seven days.
 
 ## L2 Vault Reports
 
