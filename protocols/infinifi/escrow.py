@@ -15,6 +15,7 @@ from protocols.infinifi.common import (
     address_link,
     chunk_ranges,
     event,
+    indexed_event_start_block,
     live_event_cutover_block,
     require_delivery,
     token_amount,
@@ -319,25 +320,30 @@ def book_reports(client: Web3Client, books: list[EscrowBook], block_number: int,
     while first > UNWINDING_DEPLOY_BLOCK and int(client.eth.get_block(first)["timestamp"]) >= now - STALE_SECONDS:
         first = max(UNWINDING_DEPLOY_BLOCK, first - 10_000)
 
-    if live_event_cutover_block():
+    reports: dict[str, int] = {}
+    index_start = indexed_event_start_block() if live_event_cutover_block() else None
+    if index_start and block_number >= index_start:
         post = http_poster(os.environ["ENVIO_GRAPHQL_URL"])
         head = fetch_chain_heads(post).get(1)
         if head is None or head.latest_processed_block < block_number:
             raise EnvioQueryError(f"InfiniFi escrow reports have not reached block {block_number}")
-        rows, _ = fetch_range(post, _CUSTODY_STREAM, 1, funded, first - 1, block_number, 500, 60)
-        return {
+        rows, _ = fetch_range(post, _CUSTODY_STREAM, 1, funded, max(first, index_start) - 1, block_number, 500, 60)
+        reports = {
             _checksum(row["contractAddress"]): int(row["blockTimestamp"])
             for row in rows
             if row["eventName"] == "TotalAssetsUpdated"
         }
 
-    reports = {}
-    for address in funded:
-        contract = client.get_contract(address, _ESCROW_ABI)
-        for start, end in chunk_ranges(first, block_number):
-            logs = contract.events.TotalAssetsUpdated().get_logs(from_block=start, to_block=end)
-            if logs:
-                reports[address] = max(reports.get(address, 0), *(int(log["args"]["_timestamp"]) for log in logs))
+    # The first 48 hours after Envio deployment can depend on the last report
+    # before the index starts. Read that bounded window only for freshness.
+    last_rpc_block = min(block_number, index_start - 1) if index_start else block_number
+    if first <= last_rpc_block:
+        for address in funded:
+            contract = client.get_contract(address, _ESCROW_ABI)
+            for start, end in chunk_ranges(first, last_rpc_block):
+                logs = contract.events.TotalAssetsUpdated().get_logs(from_block=start, to_block=end)
+                if logs:
+                    reports[address] = max(reports.get(address, 0), *(int(log["args"]["_timestamp"]) for log in logs))
     return reports
 
 
