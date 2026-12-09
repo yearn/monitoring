@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from decimal import Decimal
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -249,6 +250,6 @@ def test_live_wave_uses_event_order_within_the_block(monkeypatch: pytest.MonkeyP
     )
     log = _started(USER, SUNDAY, 4, 15_000 * unit)
     row = {"blockNumber": 10, "logIndex": 1, "transactionHash": "0xab"}
-    assert "$105,000" in (live_unwind_message(None, row, log) or "")
+    assert "$105,000" in (live_unwind_message(MagicMock(), row, log) or "")
     row["logIndex"] = 3
-    assert live_unwind_message(None, row, log) is None
+    assert live_unwind_message(MagicMock(), row, log) is None
