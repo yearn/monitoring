@@ -71,7 +71,9 @@ the lifecycle events from deployment on its first run. In live production,
 Envio supplies lifecycle events from the cutover block onward and the subscriber
 alerts at inclusion on large starts and waves that cross the threshold on a
 start. The hourly check still reads balances and computes the coverage floor.
-Before cutover, hourly alerts cover the preceding seven days.
+The first hourly run restores open positions and establishes a baseline.
+Live wave alerts can use pre-index starts from the seven-day lookback to assess
+a new crossing.
 
 ## L2 Vault Reports
 

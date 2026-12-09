@@ -129,6 +129,7 @@ def test_loss_cursor_keeps_skipped_events_pending() -> None:
 
 def test_loss_cursor_stops_before_live_cutover(monkeypatch) -> None:
     monkeypatch.setenv("INFINIFI_LIVE_DELIVERY", "production")
+    monkeypatch.setenv("INFINIFI_EVENT_START_BLOCK", "100")
     monkeypatch.setenv("INFINIFI_LIVE_FROM_BLOCK", "105")
     with (
         patch.object(losses, "get_last_value_for_key_from_file", return_value=100),
