@@ -137,6 +137,32 @@ def test_seven_day_tvl_line_waits_then_alerts_once_without_dispatch(reserve_stat
     assert "seven days" in alert.message
 
 
+def test_skipped_seven_day_alert_retries_with_the_original_streak(
+    monkeypatch: pytest.MonkeyPatch, reserve_state: dict[str, Any]
+) -> None:
+    snapshot = _snapshot("6000000", tvl="130000000")
+    start = 1_700_000_000
+    now = start + 7 * DAY
+    step = 60 * 60
+    state = reserve_state["values"]
+    state[liquidity._TVL_SINCE_KEY] = start
+    state[liquidity._TVL_SEEN_KEY] = now - step
+    send = MagicMock(side_effect=[False, True])
+    monkeypatch.setattr(liquidity, "send_alert", send)
+
+    check_liquid_coverage(snapshot, now=now)
+    assert state.get(liquidity._TVL_BREACH_KEY, 0) == 0
+    assert state[liquidity._TVL_SINCE_KEY] == start
+    assert state[liquidity._TVL_SEEN_KEY] == now
+
+    check_liquid_coverage(snapshot, now=now + step)
+    check_liquid_coverage(snapshot, now=now + 2 * step)
+    assert send.call_count == 2
+    assert all(not call.args[0].dispatch for call in send.call_args_list)
+    assert state[liquidity._TVL_BREACH_KEY] == 1
+    assert state[liquidity._TVL_SINCE_KEY] == start
+
+
 def test_monitoring_gap_restarts_the_seven_day_clock(reserve_state: dict[str, Any]) -> None:
     snapshot = _snapshot("6000000", tvl="130000000")
     start = 1_700_000_000

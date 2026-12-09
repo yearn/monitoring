@@ -8,7 +8,9 @@ cover the same waterfall at the moment it runs: junior (``LossesApplied``,
 reaches it.
 """
 
+import json
 from datetime import UTC, datetime
+from uuid import uuid4
 
 from protocols.infinifi.common import (
     ACCOUNTING,
@@ -49,6 +51,7 @@ logger = get_logger(f"{PROTOCOL}.losses")
 PPS_DISPATCH_MIN_DECREASE_BPS = 1
 _PPS_KEY = f"{PROTOCOL}_siusd_pps"
 _PPS_PEAK_KEY = f"{PROTOCOL}_siusd_pps_peak"
+_PPS_PENDING_KEY = f"{PROTOCOL}_siusd_pps_pending"
 _ORACLE_KEY = f"{PROTOCOL}_iusd_oracle_breach"
 
 _SIUSD_ABI = [
@@ -74,6 +77,8 @@ def check_share_price(current: int) -> None:
     The stored baseline does not expire: a loss that lands during a monitoring
     gap is still compared with the last price. Dispatch follows the peak
     drawdown, so several sub-basis-point steps still dispatch once they add up.
+    Keep the observed decrease pending until Telegram accepts it. Emergency
+    retries use the same event ID and only dispatch for the current drawdown.
 
     Args:
         current: ``convertToAssets(1e18)`` as an 18-decimal integer.
@@ -81,25 +86,45 @@ def check_share_price(current: int) -> None:
     previous = int(get_last_value_for_key_from_file(cache_filename, _PPS_KEY) or 0)
     logger.info("siUSD convertToAssets: %s (previous %s)", _pps(current), _pps(previous) if previous else "none")
 
-    def read_peak() -> int:
-        return int(get_last_value_for_key_from_file(cache_filename, _PPS_PEAK_KEY) or 0)
+    stored_peak = int(get_last_value_for_key_from_file(cache_filename, _PPS_PEAK_KEY) or 0)
+    next_peak = stored_peak
 
-    def write_peak(peak: int) -> None:
-        write_last_value_with_timestamp_to_file(cache_filename, _PPS_PEAK_KEY, peak)
+    def stage_peak(peak: int) -> None:
+        nonlocal next_peak
+        next_peak = peak
 
-    dispatch = peak_drawdown_dispatch_eligible(previous, current, PPS_DISPATCH_MIN_DECREASE_BPS, read_peak, write_peak)
-    if previous > 0 and current < previous:
-        decrease = (previous - current) / previous
+    dispatch = peak_drawdown_dispatch_eligible(
+        previous, current, PPS_DISPATCH_MIN_DECREASE_BPS, lambda: stored_peak, stage_peak
+    )
+    pending = str(get_last_value_for_key_from_file(cache_filename, _PPS_PENDING_KEY) or "0")
+    has_pending = pending != "0"
+    has_decrease = has_pending or (previous > 0 and current < previous)
+    if has_decrease:
+        start, low, dispatch_id = json.loads(pending) if has_pending else (previous, current, uuid4().hex)
+        low = min(low, current)
+        state = json.dumps((start, low, dispatch_id))
+        if pending != state:
+            write_last_value_with_timestamp_to_file(cache_filename, _PPS_PENDING_KEY, state)
+
         message = (
             "🚨 *Infinifi siUSD Share Price Decrease*\n\n"
-            f"convertToAssets(1e18) fell from {_pps(previous)} to {_pps(current)} ({decrease:.4%}).\n"
-            f"siUSD: {address_link(SIUSD)}\n\n"
-            "Losses applied to the locking tranche and then to siUSD leave backing per iUSD near 1. "
-            "This share price is the reading that stays down."
+            f"convertToAssets(1e18) fell from {_pps(start)} to {_pps(low)} ({(start - low) / start:.4%}).\n"
+            f"siUSD: {address_link(SIUSD)}"
         )
-        send_alert(Alert(AlertSeverity.CRITICAL, message, PROTOCOL, dispatch=dispatch))
+        if current != low:
+            message += f"\nLatest share price: {_pps(current)}."
+        message += (
+            "\n\nLosses applied to the locking tranche and then to siUSD leave backing per iUSD near 1. "
+            "This share price reflects the loss borne by siUSD."
+        )
+        if not send_alert(Alert(AlertSeverity.CRITICAL, message, PROTOCOL, dispatch=dispatch, dispatch_id=dispatch_id)):
+            return
+    if next_peak != stored_peak:
+        write_last_value_with_timestamp_to_file(cache_filename, _PPS_PEAK_KEY, next_peak)
     if current != previous:
         write_last_value_with_timestamp_to_file(cache_filename, _PPS_KEY, current)
+    if has_decrease:
+        write_last_value_with_timestamp_to_file(cache_filename, _PPS_PENDING_KEY, 0)
 
 
 def check_oracle_price(price: int, block_number: int, oracle: str = ORACLE_IUSD) -> None:
