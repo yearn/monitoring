@@ -5,6 +5,7 @@ import os
 import unittest
 from unittest.mock import patch
 
+import requests
 from web3 import Web3
 
 from utils.chains import Chain
@@ -314,8 +315,39 @@ class TestNoChainIdOverhead(unittest.TestCase):
 class TestRetryLayers(unittest.TestCase):
     """Each request has exactly one retry layer, so a dead provider is left quickly."""
 
-    def test_http_provider_does_not_retry_on_its_own(self):
-        self.assertIsNone(MultiHTTPProvider(["https://rpc-a.example"]).exception_retry_configuration)
+    def test_timeout_goes_straight_to_rotation(self):
+        """A stalled URL already waited the full timeout; retrying it in place only delays rotation."""
+        provider = MultiHTTPProvider(["https://rpc-a.example", "https://rpc-b.example"], max_retries=1)
+        posts: list[object] = []
+
+        def stall(uri: object, *_args: object, **_kwargs: object) -> bytes:
+            posts.append(uri)
+            if uri == "https://rpc-a.example":
+                raise requests.ReadTimeout("read timed out")
+            return b'{"jsonrpc": "2.0", "id": 0, "result": "0x1"}'
+
+        setattr(provider._request_session_manager, "make_post_request", stall)
+        with patch("utils.web3_wrapper.time.sleep"), patch("web3.providers.rpc.rpc.time.sleep"):
+            self.assertEqual(provider.make_request("eth_blockNumber", [])["result"], "0x1")
+        self.assertEqual(posts, ["https://rpc-a.example", "https://rpc-b.example"])
+
+    def test_rate_limit_is_retried_on_the_same_url(self):
+        """A single-URL chain must still ride out a brief 429 burst."""
+        provider = MultiHTTPProvider(["https://rpc-a.example"], max_retries=1)
+        responses = [requests.HTTPError("429 Too Many Requests")] * 2 + [
+            b'{"jsonrpc": "2.0", "id": 0, "result": "0x1"}'
+        ]
+
+        def rate_limited(*_args: object, **_kwargs: object) -> bytes:
+            result = responses.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        setattr(provider._request_session_manager, "make_post_request", rate_limited)
+        with patch("web3.providers.rpc.rpc.time.sleep"):
+            self.assertEqual(provider.make_request("eth_blockNumber", [])["result"], "0x1")
+        self.assertEqual(responses, [])
 
     def test_batch_is_retried_only_by_the_client(self):
         provider = MultiHTTPProvider(["https://rpc-a.example", "https://rpc-b.example"], max_retries=1)

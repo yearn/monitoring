@@ -4,12 +4,14 @@ import time
 from typing import Any, Callable, Dict, List, TypeVar, cast
 from urllib.parse import urlparse
 
+import requests
 from dotenv import load_dotenv
 from eth_typing import ChecksumAddress
 from web3 import Web3
 from web3.contract import Contract
 from web3.exceptions import ProviderConnectionError
 from web3.providers.rpc import HTTPProvider
+from web3.providers.rpc.utils import ExceptionRetryConfiguration
 from web3.types import RPCEndpoint, RPCResponse
 
 from utils.chains import PUBLIC_RPC_URLS, Chain
@@ -27,6 +29,12 @@ DEFAULT_PROVIDER_URLS: Dict[int, str] = PUBLIC_RPC_URLS
 # Per-request HTTP timeout in seconds. Bounds a stalled connection (e.g. a
 # rate-limited public RPC that accepts but never answers) so retries can rotate.
 REQUEST_TIMEOUT_SECONDS = 60
+
+# HTTPProvider's quick same-URL retry, kept for blips (429/5xx, dropped
+# connections) so a chain with a single RPC URL rides them out. Timeouts are
+# left out: each one already waited REQUEST_TIMEOUT_SECONDS, and web3's default
+# would wait 5 more times on the same stalled URL before rotation gets a turn.
+TRANSIENT_HTTP_RETRY = ExceptionRetryConfiguration(errors=(ConnectionError, requests.HTTPError))
 
 T = TypeVar("T")  # Generic type for return values
 
@@ -117,10 +125,7 @@ class MultiHTTPProvider(HTTPProvider, RetryProviders):
         super().__init__(
             endpoint_uri=self.endpoint_uri,
             request_kwargs=self.request_kwargs,
-            # HTTPProvider's own retry would try a timed-out call 5 more times on
-            # the same URL (up to 5 x REQUEST_TIMEOUT_SECONDS) before our rotation
-            # gets a turn. retry_with_provider_rotation is the only retry layer.
-            exception_retry_configuration=None,
+            exception_retry_configuration=TRANSIENT_HTTP_RETRY,
         )
 
     def _validate_urls(self, urls: List[str]) -> List[str]:
