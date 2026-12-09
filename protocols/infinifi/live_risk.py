@@ -1,0 +1,303 @@
+"""Deliver indexed InfiniFi risk events using the continuous subscriber's durable inbox."""
+
+import asyncio
+import json
+import sqlite3
+import time
+from collections.abc import Callable
+from typing import Any
+
+from eth_utils import keccak, to_checksum_address
+from web3.logs import DISCARD
+
+from protocols.infinifi import l2_vaults, losses
+from protocols.infinifi.common import (
+    ACCOUNTING,
+    IUSD,
+    LOCKING_CONTROLLER,
+    SIUSD,
+    UNWINDING_MODULE,
+    WAD,
+    address_link,
+    live_event_cutover_block,
+    token_amount,
+    tx_link,
+    view,
+)
+from utils.alert import Alert, AlertSeverity, send_alert
+from utils.chains import Chain
+from utils.logger import get_logger
+from utils.subscriber.inbox import EventInbox
+from utils.subscriber.worker import backoff_delay
+from utils.telegram import ERROR_CHANNEL, error_channel_configured, send_telegram_message
+from utils.web3_wrapper import ChainManager, Web3Client
+
+logger = get_logger("infinifi.live_risk")
+
+DELIVERY_MODES = ("observe", "shadow", "production")
+_BASELINE_KEY = "live_baseline_at"
+HEALTH_KEY = "live_risk_consumer"
+_PRICE_TOPIC = keccak(text="PriceSet(uint256,uint256)")
+_CHAIN_ABI = [view("chainId", ["uint256"])]
+_CORRECTION_WINDOW = 24 * 3600
+_POLL_INTERVAL = 5
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS infinifi_live_decisions (
+  block_hash TEXT NOT NULL,
+  transaction_hash TEXT NOT NULL,
+  event_group TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  decided_at REAL NOT NULL,
+  sent INTEGER NOT NULL,
+  corrected INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (block_hash, transaction_hash, event_group, mode)
+)
+"""
+
+# Waterfall legs are one alert per transaction. An Outland tx may update multiple vaults.
+_EVENT_GROUP = "CASE WHEN e.event_name = 'PortalUpdate' THEN e.event_id ELSE 'waterfall' END"
+_AlertSource = Callable[[dict[str, Any]], Alert | None]
+_Publisher = Callable[[Alert, str], bool]
+
+
+def _outland_message(client: Web3Client, receipt: Any, event: dict[str, Any]) -> str | None:
+    """Evaluate the booked change and confirm the emitter was a registered vault."""
+    address = to_checksum_address(event["contractAddress"])
+    block = int(event["blockNumber"])
+    contract = client.get_contract(address, l2_vaults._VAULT_ABI)
+    logs = contract.events.PortalUpdate().process_receipt(receipt, errors=DISCARD)
+    log = next(
+        (
+            log
+            for log in logs
+            if int(log["logIndex"]) == int(event["logIndex"]) and log["address"].lower() == address.lower()
+        ),
+        None,
+    )
+    if log is None:
+        raise ValueError("RPC receipt does not contain the indexed PortalUpdate")
+    args = log["args"]
+    update = l2_vaults.VaultUpdate(
+        int(args["timestamp"]),
+        token_amount(int(args["oldAssets"]), 18),
+        token_amount(int(args["newAssets"]), 18),
+        event["transactionHash"],
+    )
+    vault = client.get_contract(address, _CHAIN_ABI)
+    chain_id = int(vault.functions.chainId().call(block_identifier=block))
+    hub = client.get_contract(l2_vaults.PORTAL_HUB, l2_vaults._HUB_ABI)
+    registered = hub.functions.getVault(chain_id).call(block_identifier=block)
+    if registered.lower() != address.lower():
+        return None
+    report = l2_vaults.VaultReport(chain_id, address, update.value, update.timestamp)
+    return l2_vaults.drop_message(report, update) or l2_vaults.inflate_message(report, update)
+
+
+def _waterfall_messages(client: Web3Client, receipt: Any, event: dict[str, Any]) -> list[str]:
+    """Decode all waterfall legs in one canonical transaction, even if Envio split the snapshot."""
+    messages = []
+    for address, abi, name in (
+        (LOCKING_CONTROLLER, losses._LOCK_ABI, "LossesApplied"),
+        (UNWINDING_MODULE, losses._UNWIND_ABI, "CriticalLoss"),
+        (SIUSD, losses._SIUSD_ABI, "VaultLoss"),
+    ):
+        contract = client.get_contract(address, abi)
+        logs = getattr(contract.events, name)().process_receipt(receipt, errors=DISCARD)
+        for log in logs:
+            if log["address"].lower() == address.lower() and (message := losses.loss_alert(address, log)):
+                messages.append(message)
+    if any(entry["topics"] and bytes(entry["topics"][0]) == _PRICE_TOPIC for entry in receipt["logs"]):
+        accounting = client.get_contract(ACCOUNTING, losses._ACCOUNTING_ABI)
+        oracle = accounting.functions.oracle(IUSD).call(block_identifier=int(event["blockNumber"]))
+        contract = client.get_contract(oracle, losses._ORACLE_ABI)
+        logs = contract.events.PriceSet().process_receipt(receipt, errors=DISCARD)
+        prices = [int(log["args"]["price"]) for log in logs if log["address"].lower() == oracle.lower()]
+        if prices and prices[-1] < WAD:
+            messages.append(
+                "🚨 *Infinifi iUSD Oracle Below Par*\n\n"
+                f"The active iUSD oracle set its price to {losses._pps(prices[-1])}.\n"
+                f"Oracle: {address_link(oracle)}\nTransaction: {tx_link(event['transactionHash'])}"
+            )
+    return messages
+
+
+def build_risk_alert(event: dict[str, Any]) -> Alert | None:
+    """Check receipt provenance and render an inclusion-time alert with dispatch disabled."""
+    client = ChainManager.get_client(Chain.MAINNET)
+    receipt = client.eth.get_transaction_receipt(event["transactionHash"])
+    if bytes(receipt["blockHash"]).hex() != event["blockHash"].lower().removeprefix("0x"):
+        raise ValueError("RPC and Envio disagree on the transaction block hash")
+    if event["eventName"] == "PortalUpdate":
+        message = _outland_message(client, receipt, event)
+        severity = AlertSeverity.MEDIUM
+    else:
+        message = "\n\n".join(_waterfall_messages(client, receipt, event))
+        severity = AlertSeverity.CRITICAL
+    if not message:
+        return None
+    return Alert(severity, f"{message}\n\nObserved at block inclusion. Finality pending.", "infinifi", dispatch=False)
+
+
+def _publish(alert: Alert, mode: str) -> bool:
+    """Use the InfiniFi channel in production and the internal errors chat in shadow."""
+    if mode == "production":
+        return send_alert(alert)
+    return send_telegram_message(
+        f"[infinifi-live-shadow] {alert.severity.value}\n\n{alert.message}",
+        ERROR_CHANNEL,
+        True,
+        plain_text=True,
+        source="infinifi_live_shadow",
+        origin_protocol="yearn-internal",
+        channel=ERROR_CHANNEL,
+    )
+
+
+class LiveRiskConsumer:
+    """Process durable event rows off the ingestion loop and retry skipped or failed deliveries."""
+
+    def __init__(
+        self,
+        inbox: EventInbox,
+        mode: str,
+        build: _AlertSource = build_risk_alert,
+        publish: _Publisher = _publish,
+        now: Callable[[], float] = time.time,
+    ) -> None:
+        """Attach decisions to this inbox and select the delivery boundary."""
+        if mode not in DELIVERY_MODES:
+            raise ValueError(f"Unknown InfiniFi live delivery mode: {mode}")
+        self.inbox = inbox
+        self.mode = mode
+        self.cutover = live_event_cutover_block() if mode == "production" else None
+        if mode == "production" and self.cutover is None:
+            raise ValueError("InfiniFi production delivery requires a cutover block")
+        if mode == "shadow" and not error_channel_configured():
+            logger.warning("InfiniFi live shadow needs the internal errors chat. Using observe mode.")
+            self.mode = "observe"
+        self.build = build
+        self.publish = publish
+        self.now = now
+        self._wake = asyncio.Event()
+        self._retry: dict[tuple[str, str, str], tuple[int, float]] = {}
+        self.baseline = int(now())
+        self._health_at = 0.0
+        self._events = inbox.stream.table("events")
+        with self.inbox._connect(write=True) as conn:
+            conn.execute(_SCHEMA)
+            status = inbox.stream.table("status")
+            conn.execute(
+                f"INSERT OR IGNORE INTO {status} (key, value, updated_at) VALUES (?, ?, ?)",
+                (_BASELINE_KEY, str(self.baseline), now()),
+            )
+            self.baseline = int(
+                conn.execute(f"SELECT value FROM {status} WHERE key = ?", (_BASELINE_KEY,)).fetchone()[0]
+            )
+
+    def wake(self) -> None:
+        """Wake after the worker persists new inbox rows."""
+        self._wake.set()
+
+    async def run(self) -> None:
+        """Evaluate and send independently of the WebSocket and reconciliation loops."""
+        while True:
+            self._wake.clear()
+            try:
+                await asyncio.to_thread(self.process_once)
+            except Exception:
+                logger.exception("InfiniFi live event processing failed")
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=_POLL_INTERVAL)
+            except TimeoutError:
+                pass
+
+    def _pending(self) -> list[sqlite3.Row]:
+        """Return active rows whose delivery or decision has yet to complete."""
+        with self.inbox._connect() as conn:
+            return conn.execute(
+                f"""
+                SELECT e.*, {_EVENT_GROUP} AS event_group FROM {self._events} e
+                WHERE e.status = 'active'
+                  AND {("e.block_number" if self.cutover else "e.block_timestamp")} >= ?
+                  AND NOT EXISTS (
+                    SELECT 1 FROM infinifi_live_decisions d
+                    WHERE d.block_hash = e.block_hash AND d.transaction_hash = e.transaction_hash
+                      AND d.event_group = ({_EVENT_GROUP}) AND d.mode = ? AND d.corrected = 0
+                  )
+                ORDER BY e.block_number, e.log_index
+                LIMIT 200
+                """,
+                (self.cutover or self.baseline, self.mode),
+            ).fetchall()
+
+    def process_once(self) -> int:
+        """Persist decisions only after any required delivery succeeds."""
+        decided = 0
+        seen: set[tuple[str, str, str]] = set()
+        for row in self._pending():
+            key = (row["block_hash"], row["transaction_hash"], row["event_group"])
+            if key in seen:
+                continue
+            seen.add(key)
+            failures, retry_at = self._retry.get(key, (0, 0.0))
+            if self.now() < retry_at:
+                continue
+            try:
+                alert = self.build(json.loads(row["payload_json"]))
+                sent = alert is not None and self.mode != "observe"
+                if sent and alert and not self.publish(alert, self.mode):
+                    raise RuntimeError("Telegram skipped the InfiniFi live alert")
+                with self.inbox._connect(write=True) as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO infinifi_live_decisions
+                            (block_hash, transaction_hash, event_group, mode, event_id, decided_at, sent)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(block_hash, transaction_hash, event_group, mode) DO UPDATE SET
+                            event_id = excluded.event_id, decided_at = excluded.decided_at,
+                            sent = excluded.sent, corrected = 0
+                        """,
+                        (*key, self.mode, row["event_id"], self.now(), int(sent)),
+                    )
+                self._retry.pop(key, None)
+                decided += 1
+            except Exception as error:
+                delay = backoff_delay(failures + 1, _POLL_INTERVAL, 300.0)
+                self._retry[key] = (failures + 1, self.now() + delay)
+                logger.warning("InfiniFi transaction %s retry in %.0fs: %s", row["transaction_hash"], delay, error)
+        if self.mode == "production":
+            self._correct_reorgs()
+        if self.now() - self._health_at >= 30:
+            oldest = min((row["first_seen_at"] for row in self._pending()), default=None)
+            self.inbox.set_status(HEALTH_KEY, {"mode": self.mode, "oldest_pending_at": oldest}, self.now())
+            self._health_at = self.now()
+        return decided
+
+    def _correct_reorgs(self) -> None:
+        """Send a single correction when reconciliation removes a delivered event."""
+        with self.inbox._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT d.* FROM infinifi_live_decisions d
+                LEFT JOIN {self._events} e ON d.event_id = e.event_id
+                WHERE d.mode = 'production' AND d.sent = 1 AND d.corrected = 0 AND d.decided_at >= ?
+                  AND (e.event_id IS NULL OR e.status != 'active'
+                       OR e.block_hash != d.block_hash OR e.transaction_hash != d.transaction_hash)
+                """,
+                (self.now() - _CORRECTION_WINDOW,),
+            ).fetchall()
+        for row in rows:
+            text = (
+                "⚠️ *InfiniFi live alert correction*\n\n"
+                "A chain reorg removed the event behind the original alert.\n"
+                f"Transaction: {tx_link(row['transaction_hash'])}"
+            )
+            if self.publish(Alert(AlertSeverity.LOW, text, "infinifi", dispatch=False), self.mode):
+                with self.inbox._connect(write=True) as conn:
+                    conn.execute(
+                        "UPDATE infinifi_live_decisions SET corrected = 1 "
+                        "WHERE block_hash = ? AND transaction_hash = ? AND event_group = ? AND mode = ?",
+                        (row["block_hash"], row["transaction_hash"], row["event_group"], self.mode),
+                    )

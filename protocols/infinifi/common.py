@@ -6,6 +6,7 @@ dollar. A liquid or escrow farm whose asset is not one of these stables is
 refused rather than priced as if it were.
 """
 
+import os
 from decimal import Decimal
 
 from eth_utils import to_checksum_address
@@ -129,3 +130,13 @@ def chunk_ranges(start: int, end: int, size: int = LOG_BLOCK_RANGE) -> list[tupl
         ranges.append((block, min(block + size - 1, end)))
         block += size
     return ranges
+
+
+def live_event_cutover_block() -> int | None:
+    """Return the first block assigned to live production delivery, when enabled."""
+    if os.getenv("INFINIFI_LIVE_DELIVERY", "shadow") != "production":
+        return None
+    value = int(os.getenv("INFINIFI_LIVE_FROM_BLOCK", "0"))
+    if value <= 0:
+        raise ValueError("INFINIFI_LIVE_FROM_BLOCK must be positive for production delivery")
+    return value

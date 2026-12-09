@@ -11,6 +11,8 @@ reaches it.
 from datetime import UTC, datetime
 
 from protocols.infinifi.common import (
+    ACCOUNTING,
+    IUSD,
     LOCKING_CONTROLLER,
     ORACLE_IUSD,
     SIUSD,
@@ -19,6 +21,7 @@ from protocols.infinifi.common import (
     address_link,
     chunk_ranges,
     event,
+    live_event_cutover_block,
     transaction_hash,
     tx_link,
     view,
@@ -54,7 +57,11 @@ _SIUSD_ABI = [
 ]
 _LOCK_ABI = [event("LossesApplied", [("timestamp", "uint256", True), ("amount", "uint256", False)])]
 _UNWIND_ABI = [event("CriticalLoss", [("timestamp", "uint256", True), ("amount", "uint256", False)])]
-_ORACLE_ABI = [view("price", ["uint256"])]
+_ACCOUNTING_ABI = [view("oracle", ["address"], ["address"])]
+_ORACLE_ABI = [
+    view("price", ["uint256"]),
+    event("PriceSet", [("timestamp", "uint256", True), ("price", "uint256", False)]),
+]
 
 
 def _pps(raw: int) -> str:
@@ -95,12 +102,13 @@ def check_share_price(current: int) -> None:
         write_last_value_with_timestamp_to_file(cache_filename, _PPS_KEY, current)
 
 
-def check_oracle_price(price: int, block_number: int) -> None:
+def check_oracle_price(price: int, block_number: int, oracle: str = ORACLE_IUSD) -> None:
     """Alert when the iUSD oracle is below one dollar.
 
     Args:
-        price: ``ORACLE_IUSD.price()`` as an 18-decimal integer.
+        price: Active iUSD oracle's price as an 18-decimal integer.
         block_number: Block the price was read at.
+        oracle: Active iUSD oracle address.
     """
     logger.info("iUSD oracle price: %s", _pps(price))
     breached = price < WAD
@@ -109,7 +117,7 @@ def check_oracle_price(price: int, block_number: int) -> None:
         message = (
             "🚨 *Infinifi iUSD Oracle Below Par*\n\n"
             f"ORACLE_IUSD.price() is {_pps(price)}, below 1.\n"
-            f"Oracle: {address_link(ORACLE_IUSD)}\n"
+            f"Oracle: {address_link(oracle)}\n"
             f"Block: {block_number}\n\n"
             "Yield sharing writes this price down only after the safety buffer, junior, and siUSD "
             "have taken the loss."
@@ -142,11 +150,13 @@ def loss_alert(contract: str, log: dict) -> str | None:
     name = log["event"]
     args = log["args"]
     amount = int(args.get("amount", args.get("assets", 0)))
+    if amount <= 0:
+        return None
     dollars = f"${amount / WAD:,.2f}"
     if contract == LOCKING_CONTROLLER and name == "LossesApplied":
         return _loss_message(
             "Junior Losses Applied",
-            f"LockingController.applyLosses burned {dollars} of locked and unwinding iUSD.",
+            f"LockingController.applyLosses recorded a requested loss of {dollars} across locked and unwinding iUSD.",
             contract,
             log,
         )
@@ -206,18 +216,22 @@ def scan_contract(client: Web3Client, address: str, abi: list[dict], block_numbe
         ValueError: The cached cursor is ahead of the finalized block.
     """
     cursor_key = f"{PROTOCOL}_loss_block_{address.lower()}"
+    cutover = live_event_cutover_block()
     previous = int(get_last_value_for_key_from_file(cache_filename, cursor_key) or 0)
     if previous > block_number:
         raise ValueError(
             f"{address}: cached block {previous} exceeds finalized block {block_number}; "
             "check whether the Ethereum RPC is behind."
         )
+    scan_end = min(block_number, cutover - 1) if cutover else block_number
+    if previous >= scan_end:
+        return
     if previous:
-        for log in fetch_logs(client, address, abi, previous + 1, block_number):
+        for log in fetch_logs(client, address, abi, previous + 1, scan_end):
             message = loss_alert(address, log)
-            if message is not None:
-                send_alert(Alert(AlertSeverity.CRITICAL, message, PROTOCOL))
-    write_last_value_with_timestamp_to_file(cache_filename, cursor_key, block_number)
+            if message is not None and not send_alert(Alert(AlertSeverity.CRITICAL, message, PROTOCOL, dispatch=False)):
+                raise RuntimeError(f"Telegram skipped loss event {transaction_hash(log)}")
+    write_last_value_with_timestamp_to_file(cache_filename, cursor_key, scan_end)
 
 
 def main() -> None:
@@ -228,17 +242,26 @@ def main() -> None:
         share_price = int(
             client.get_contract(SIUSD, _SIUSD_ABI).functions.convertToAssets(WAD).call(block_identifier=block_number)
         )
-        oracle_price = int(
-            client.get_contract(ORACLE_IUSD, _ORACLE_ABI).functions.price().call(block_identifier=block_number)
-        )
         check_share_price(share_price)
-        check_oracle_price(oracle_price, block_number)
-        scan_contract(client, LOCKING_CONTROLLER, _LOCK_ABI, block_number)
-        scan_contract(client, UNWINDING_MODULE, _UNWIND_ABI, block_number)
-        scan_contract(client, SIUSD, _SIUSD_ABI, block_number)
     except Exception as error:
-        logger.error("Loss monitor failed: %s", error)
-        send_error_message(f"Infinifi loss monitor failed at block {block_number}: {error}", PROTOCOL)
+        send_error_message(f"Infinifi siUSD price check failed at block {block_number}: {error}", PROTOCOL)
+    try:
+        oracle = (
+            client.get_contract(ACCOUNTING, _ACCOUNTING_ABI).functions.oracle(IUSD).call(block_identifier=block_number)
+        )
+        oracle_price = int(
+            client.get_contract(oracle, _ORACLE_ABI).functions.price().call(block_identifier=block_number)
+        )
+        check_oracle_price(oracle_price, block_number, oracle)
+    except Exception as error:
+        send_error_message(f"Infinifi iUSD oracle check failed at block {block_number}: {error}", PROTOCOL)
+
+    for address, abi in ((LOCKING_CONTROLLER, _LOCK_ABI), (UNWINDING_MODULE, _UNWIND_ABI), (SIUSD, _SIUSD_ABI)):
+        try:
+            scan_contract(client, address, abi, block_number)
+        except Exception as error:
+            logger.error("Infinifi loss scan failed for %s: %s", address, error)
+            send_error_message(f"Infinifi loss scan failed for {address} at block {block_number}: {error}", PROTOCOL)
 
 
 if __name__ == "__main__":
