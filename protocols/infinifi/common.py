@@ -133,6 +133,17 @@ def chunk_ranges(start: int, end: int, size: int = LOG_BLOCK_RANGE) -> list[tupl
     return ranges
 
 
+def indexed_event_start_block() -> int | None:
+    """Return the Envio deployment's first indexed InfiniFi mainnet block."""
+    raw = os.getenv("INFINIFI_EVENT_START_BLOCK")
+    if not raw:
+        return None
+    block = int(raw)
+    if block <= 0:
+        raise ValueError("INFINIFI_EVENT_START_BLOCK must be positive")
+    return block
+
+
 def live_event_cutover_block() -> int | None:
     """Return the first block assigned to live production delivery, when enabled."""
     if os.getenv("INFINIFI_LIVE_DELIVERY", "shadow") != "production":
@@ -140,6 +151,9 @@ def live_event_cutover_block() -> int | None:
     value = int(os.getenv("INFINIFI_LIVE_FROM_BLOCK", "0"))
     if value <= 0:
         raise ValueError("INFINIFI_LIVE_FROM_BLOCK must be positive for production delivery")
+    index_start = indexed_event_start_block()
+    if index_start is None or value < index_start:
+        raise ValueError("Set INFINIFI_EVENT_START_BLOCK to the Envio deployment block before live delivery")
     return value
 
 

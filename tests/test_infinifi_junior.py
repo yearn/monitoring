@@ -253,3 +253,24 @@ def test_live_wave_uses_event_order_within_the_block(monkeypatch: pytest.MonkeyP
     assert "$105,000" in (live_unwind_message(MagicMock(), row, log) or "")
     row["logIndex"] = 3
     assert live_unwind_message(MagicMock(), row, log) is None
+
+
+def test_live_wave_uses_pre_index_starts_as_baseline(monkeypatch: pytest.MonkeyPatch) -> None:
+    unit = 10**18
+    start_block = 22_600_000
+    monkeypatch.setenv("INFINIFI_EVENT_START_BLOCK", str(start_block))
+    monkeypatch.setattr("protocols.infinifi.junior.read_junior_total", lambda *_: 1_000_000 * unit)
+    indexed = MagicMock(return_value=[])
+    monkeypatch.setattr("protocols.infinifi.junior.indexed_positions", indexed)
+    client = MagicMock()
+    history = client.get_contract.return_value.events.UnwindingStarted.return_value.get_logs
+    history.return_value = [
+        _started(USER, SUNDAY - 1, 4, 90_000 * unit),
+        _started(USER, SUNDAY - 7 * 24 * 3600 - 1, 4, 90_000 * unit),
+    ]
+    log = _started(USER, SUNDAY, 4, 15_000 * unit)
+    row = {"blockNumber": start_block + 1_000, "logIndex": 1, "transactionHash": "0xab"}
+
+    assert "$105,000" in (live_unwind_message(client, row, log) or "")
+    indexed.assert_called_once_with(start_block, row["blockNumber"], SUNDAY - 7 * 24 * 3600)
+    assert history.call_args.kwargs["to_block"] == start_block - 1

@@ -32,6 +32,7 @@ from protocols.infinifi.common import (
     address_link,
     chunk_ranges,
     event,
+    indexed_event_start_block,
     live_event_cutover_block,
     require_delivery,
     token_amount,
@@ -65,6 +66,7 @@ ISSUER_COVERAGE_MIN = Decimal("0.50")
 SINGLE_UNWIND_WEI = 500_000 * 10**18
 WAVE_FRACTION = Decimal("0.10")
 WAVE_SECONDS = 7 * 24 * 60 * 60
+MAINNET_SLOT_SECONDS = 12
 
 # Escrows that are one issuer. Every other funded escrow is its own issuer.
 FASANARA_ESCROWS = frozenset(
@@ -523,12 +525,25 @@ def live_unwind_message(client: Web3Client, event_row: dict, log: dict) -> str |
     start = Start(timestamp, int(log["args"]["receiptTokens"]))
     block = int(event_row["blockNumber"])
     index = int(event_row["logIndex"])
-    history = indexed_positions(UNWINDING_DEPLOY_BLOCK, block, timestamp - WAVE_SECONDS)
+    cutoff = timestamp - WAVE_SECONDS
+    index_start = indexed_event_start_block() or UNWINDING_DEPLOY_BLOCK
+    history = indexed_positions(index_start, block, cutoff)
     previous = sum(
         int(row["amount"])
         for row in history
         if row["eventName"] == "UnwindingStarted" and (int(row["blockNumber"]), int(row["logIndex"])) < (block, index)
     )
+    # Ethereum can produce at most one block per slot. Load only the part of the
+    # seven-day lookback before Envio starts, solely to compute a new crossing.
+    lookback_start = max(UNWINDING_DEPLOY_BLOCK, block - WAVE_SECONDS // MAINNET_SLOT_SECONDS)
+    if lookback_start < index_start:
+        contract = client.get_contract(UNWINDING_MODULE, _UNWIND_ABI)
+        for first, last in chunk_ranges(lookback_start, index_start - 1):
+            previous += sum(
+                int(entry["args"]["receiptTokens"])
+                for entry in contract.events.UnwindingStarted().get_logs(from_block=first, to_block=last)
+                if int(entry["args"]["timestamp"]) >= cutoff
+            )
     junior = read_junior_total(client, block)
     threshold = junior * WAVE_FRACTION
     messages = [single_unwind_message(start, log["args"]["user"])]
@@ -782,6 +797,7 @@ def main() -> None:
     now = int(block["timestamp"])
     try:
         state = decode_state(get_last_value_for_key_from_file(cache_filename, _STATE_KEY))
+        has_baseline = state.cursor > 0
         opened = sync_positions(client, state, block_number)
         state.starts = [start for start in state.starts if start.timestamp >= now - WAVE_SECONDS]
         buckets = read_buckets(client, block_number)
@@ -803,9 +819,9 @@ def main() -> None:
         # cursor in place, so the next run scans the same events again.
         check_floor(token_amount(floor_wei, 18), books, secondary, epoch_start(current + FLOOR_HORIZON_WEEKS))
         cutover = live_event_cutover_block()
-        if not cutover or block_number < cutover:
+        if has_baseline and (not cutover or block_number < cutover):
             check_flights(opened, state.starts, junior_wei, now)
-        elif opened:
+        elif has_baseline and opened and cutover:
             before_cutover = int(client.eth.get_block(cutover - 1)["timestamp"])
             check_flights(
                 opened, [start for start in state.starts if start.timestamp <= before_cutover], junior_wei, now
