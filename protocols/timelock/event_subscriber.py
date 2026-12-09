@@ -33,6 +33,10 @@ from typing import Any
 from dotenv import load_dotenv
 
 # Before anything imports utils.cache: live Morpho checks must use the daily jobs' cache namespace.
+from protocols.infinifi.live_risk import HEALTH_KEY as INFINIFI_HEALTH_KEY
+from protocols.infinifi.live_risk import LiveRiskConsumer
+from protocols.infinifi.risk_stream import INFINIFI_RISK_STREAM, infinifi_risk_scope
+
 from protocols.morpho.daily_governance_cache import check_daily_governance_cache  # isort: skip
 from protocols.morpho.governance_stream import MORPHO_GOVERNANCE_STREAM, morpho_governance_scope
 from protocols.morpho.live_audit import AuditStore, audit_health, audit_summary
@@ -58,6 +62,7 @@ _logger = get_logger("timelock.event_subscriber")
 # MorphoGovernanceEvent (yearn-envio#71); until then leave it out of --streams.
 STREAMS: dict[str, tuple[EventStream, Callable[[], StreamScope]]] = {
     TIMELOCK_STREAM.name: (TIMELOCK_STREAM, timelock_scope),
+    INFINIFI_RISK_STREAM.name: (INFINIFI_RISK_STREAM, infinifi_risk_scope),
     MORPHO_GOVERNANCE_STREAM.name: (MORPHO_GOVERNANCE_STREAM, morpho_governance_scope),
 }
 DEFAULT_STREAMS = TIMELOCK_STREAM.name
@@ -128,6 +133,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         if stream is MORPHO_GOVERNANCE_STREAM:
             check_daily_governance_cache()
             consumer = build_consumer(LiveStore(inbox), args.morpho_delivery)
+        elif stream is INFINIFI_RISK_STREAM:
+            consumer = LiveRiskConsumer(inbox, os.getenv("INFINIFI_LIVE_DELIVERY", "shadow"))
         workers.append(
             Worker(post, ws_url, inbox, scope.addresses, config, notices=notices, heads=heads, consumer=consumer)
         )
@@ -138,7 +145,7 @@ def cmd_run(args: argparse.Namespace) -> None:
             config.transport,
             config.reconcile_interval,
             "errors chat" if notices else "off",
-            consumer.config.mode if consumer else "off",
+            consumer.mode if isinstance(consumer, LiveRiskConsumer) else consumer.config.mode if consumer else "off",
         )
     asyncio.run(run_workers(workers, watchdog_interval=config.heartbeat_interval))
 
@@ -206,6 +213,13 @@ def cmd_health(args: argparse.Namespace) -> None:
         if stream is MORPHO_GOVERNANCE_STREAM:
             stream_problems += live_health(LiveStore(inbox), now)
             stream_problems += audit_health(AuditStore(inbox), now)
+        if stream is INFINIFI_RISK_STREAM:
+            delivery, updated = status.get(INFINIFI_HEALTH_KEY, ({}, 0.0))
+            oldest = delivery.get("oldest_pending_at")
+            if now - updated > 120:
+                stream_problems.append("InfiniFi delivery loop has not reported progress")
+            if oldest is not None and now - oldest > 600:
+                stream_problems.append("InfiniFi event has been pending for more than 10 minutes")
         problems += [f"{stream.name}: {problem}" for problem in stream_problems]
         streams[stream.name] = {"problems": stream_problems, "heartbeat": status.get("heartbeat", (None, 0.0))[0]}
     print(json.dumps({"ok": not problems, "problems": problems, "streams": streams}, indent=2))

@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
 from hexbytes import HexBytes
 
 from protocols.infinifi import losses
@@ -82,6 +83,7 @@ def test_loss_events_name_the_waterfall_step() -> None:
     vault = losses.loss_alert(SIUSD, _log("VaultLoss", assets=2 * WAD, epoch=4))
     assert vault is not None and "epoch 4" in vault and "$2.00" in vault
     assert losses.loss_alert(SIUSD, _log("SomethingElse", amount=1)) is None
+    assert losses.loss_alert(SIUSD, _log("VaultLoss", assets=0, epoch=4)) is None
 
 
 def test_scan_initializes_cursor_without_replaying_then_alerts(monkeypatch) -> None:
@@ -91,7 +93,12 @@ def test_scan_initializes_cursor_without_replaying_then_alerts(monkeypatch) -> N
     monkeypatch.setattr(
         losses, "write_last_value_with_timestamp_to_file", lambda _f, key, value: state.__setitem__(key, value)
     )
-    monkeypatch.setattr(losses, "send_alert", alerts.append)
+
+    def send(alert: object) -> bool:
+        alerts.append(alert)
+        return True
+
+    monkeypatch.setattr(losses, "send_alert", send)
     client = MagicMock()
 
     losses.scan_contract(client, LOCKING_CONTROLLER, losses._LOCK_ABI, 100)
@@ -103,5 +110,32 @@ def test_scan_initializes_cursor_without_replaying_then_alerts(monkeypatch) -> N
         losses.scan_contract(client, LOCKING_CONTROLLER, losses._LOCK_ABI, 110)
 
     assert len(alerts) == 1
-    assert isinstance(alerts[0], object)
+    assert alerts[0].dispatch is False
     assert state[f"infinifi_loss_block_{LOCKING_CONTROLLER.lower()}"] == 110
+
+
+def test_loss_cursor_keeps_skipped_events_pending() -> None:
+    log = _log("VaultLoss", assets=WAD, epoch=0)
+    with (
+        patch.object(losses, "get_last_value_for_key_from_file", return_value=100),
+        patch.object(losses, "fetch_logs", return_value=[log]),
+        patch.object(losses, "send_alert", return_value=False),
+        patch.object(losses, "write_last_value_with_timestamp_to_file") as write,
+        pytest.raises(RuntimeError, match="Telegram skipped"),
+    ):
+        losses.scan_contract(MagicMock(), SIUSD, losses._SIUSD_ABI, 110)
+    write.assert_not_called()
+
+
+def test_loss_cursor_stops_before_live_cutover(monkeypatch) -> None:
+    monkeypatch.setenv("INFINIFI_LIVE_DELIVERY", "production")
+    monkeypatch.setenv("INFINIFI_LIVE_FROM_BLOCK", "105")
+    with (
+        patch.object(losses, "get_last_value_for_key_from_file", return_value=100),
+        patch.object(losses, "fetch_logs", return_value=[]) as fetch,
+        patch.object(losses, "write_last_value_with_timestamp_to_file") as write,
+    ):
+        client = MagicMock()
+        losses.scan_contract(client, SIUSD, losses._SIUSD_ABI, 110)
+    fetch.assert_called_once_with(client, SIUSD, losses._SIUSD_ABI, 101, 104)
+    assert write.call_args.args[-1] == 104

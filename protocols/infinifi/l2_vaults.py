@@ -37,6 +37,7 @@ from decimal import Decimal
 
 from eth_utils import to_checksum_address
 
+from protocols.infinifi.common import live_event_cutover_block, transaction_hash
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.cache import (
     HOURLY_CACHE_STALE_AFTER_SECONDS,
@@ -180,7 +181,7 @@ def fetch_updates(client: Web3Client, vault: str, from_block: int, to_block: int
                     int(args["timestamp"]),
                     Decimal(int(args["oldAssets"])) / Decimal(10**18),
                     Decimal(int(args["newAssets"])) / Decimal(10**18),
-                    f"0x{log['transactionHash'].hex()}",
+                    transaction_hash(log),
                 )
             )
     return updates
@@ -284,12 +285,15 @@ def check_report(report: VaultReport, now: int, client: Web3Client, block_number
             f"Vault {report.vault}: cached block {previous_block} exceeds finalized block "
             f"{block_number}; check whether the Ethereum RPC is behind."
         )
-    if previous_block:
-        for update in fetch_updates(client, report.vault, previous_block + 1, block_number):
-            for message in (drop_message(report, update), inflate_message(report, update)):
-                if message is not None:
-                    send_alert(Alert(AlertSeverity.MEDIUM, message, PROTOCOL))
-    write_last_value_with_timestamp_to_file(cache_filename, cursor_key, block_number)
+    cutover = live_event_cutover_block()
+    scan_end = min(block_number, cutover - 1) if cutover else block_number
+    if previous_block < scan_end:
+        if previous_block:
+            for update in fetch_updates(client, report.vault, previous_block + 1, scan_end):
+                message = drop_message(report, update) or inflate_message(report, update)
+                if message is not None and not send_alert(Alert(AlertSeverity.MEDIUM, message, PROTOCOL)):
+                    raise RuntimeError(f"Telegram skipped Outland update {update.transaction_hash}")
+        write_last_value_with_timestamp_to_file(cache_filename, cursor_key, scan_end)
     _alert_once(f"{PROTOCOL}_l2_vault_stale_{report.vault.lower()}", stale_message(report, now))
 
 

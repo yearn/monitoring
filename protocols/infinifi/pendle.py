@@ -10,7 +10,7 @@ once maturity has passed.
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from protocols.infinifi.common import USD_STABLE_SYMBOLS, address_link, token_amount, usd, view
+from protocols.infinifi.common import USD_STABLE_SYMBOLS, address_link, chunk_ranges, event, token_amount, usd, view
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.cache import (
     cache_filename,
@@ -33,13 +33,15 @@ LOSS_FRACTION = Decimal("0.01")
 # Ignore a leftover dust balance when deciding the position is still held.
 HOLD_MIN_USD = Decimal(1_000)
 
-_ASSETS_KEY = f"{PROTOCOL}_pendle_reusd_assets"
-_LIQUIDITY_KEY = f"{PROTOCOL}_pendle_reusd_liquidity"
+_SNAPSHOT_KEY = f"{PROTOCOL}_pendle_reusd_snapshot"
 _HOLD_KEY = f"{PROTOCOL}_pendle_reusd_held"
 
 _FARM_ABI = [
     view("assets", ["uint256"]),
-    view("liquidity", ["uint256"]),
+    event(
+        "AssetsUpdated",
+        [("timestamp", "uint256", False), ("assetsBefore", "uint256", False), ("assetsAfter", "uint256", False)],
+    ),
     view("maturity", ["uint256"]),
     view("PT", ["address"]),
     view("assetToken", ["address"]),
@@ -54,22 +56,18 @@ _ERC20_ABI = [
 def loss_message(
     previous: Decimal,
     current: Decimal,
-    previous_liquidity: Decimal,
-    liquidity: Decimal,
+    withdrawn: Decimal,
     maturity: int,
     block_number: int,
 ) -> str | None:
-    """Describe a post-maturity drop in booked assets that USDC leaving the farm does not explain.
+    """Describe a post-maturity drop in booked assets after accounting for idle token movements.
 
-    Withdrawing USDC lowers ``assets()`` and ``liquidity()`` together. That is a
-    withdrawal, not a loss. A loss is the part of the asset drop that remains
-    after subtracting the USDC that left.
+    Subtract booked withdrawals in USDC or any supported secondary token.
 
     Args:
         previous: Last ``assets()`` reading, in dollars.
         current: Current ``assets()`` reading, in dollars.
-        previous_liquidity: Last ``liquidity()`` reading, in dollars.
-        liquidity: Current ``liquidity()`` reading, in dollars.
+        withdrawn: Aggregate value withdrawn over the measurement interval.
         maturity: Farm maturity as a Unix timestamp.
         block_number: Block of the current reading.
 
@@ -78,9 +76,6 @@ def loss_message(
     """
     if previous <= 0 or current >= previous:
         return None
-    withdrawn = previous_liquidity - liquidity
-    if withdrawn < 0:
-        withdrawn = Decimal(0)
     unexplained = (previous - current) - withdrawn
     if unexplained < LOSS_MIN_USD or unexplained / previous <= LOSS_FRACTION:
         return None
@@ -88,7 +83,7 @@ def loss_message(
     return (
         "🚨 *Infinifi PT-reUSD Unwind Loss*\n\n"
         f"Farm assets fell from {usd(previous)} to {usd(current)}. "
-        f"{usd(unexplained)} of that drop is not explained by USDC leaving the farm "
+        f"{usd(unexplained)} of that drop is unexplained by booked USDC or secondary-token withdrawals "
         f"(−{unexplained / previous:.2%}) after maturity {when}.\n"
         f"Farm: {address_link(FARM)}\n"
         f"Block: {block_number}"
@@ -120,8 +115,8 @@ def hold_message(pt_balance: Decimal, pt_symbol: str, maturity: int, now: int) -
     )
 
 
-def _read(client: Web3Client, block_number: int) -> tuple[int, Decimal, Decimal, Decimal, str]:
-    """Return maturity, assets, liquidity, PT balance, and the PT symbol."""
+def _read(client: Web3Client, block_number: int) -> tuple[int, Decimal, int, Decimal, str]:
+    """Return maturity, booked assets, asset decimals, PT balance, and the PT symbol."""
     farm = client.get_contract(FARM, _FARM_ABI).functions
     asset = farm.assetToken().call(block_identifier=block_number)
     asset_token = client.get_contract(asset, _ERC20_ABI).functions
@@ -135,72 +130,78 @@ def _read(client: Web3Client, block_number: int) -> tuple[int, Decimal, Decimal,
     return (
         int(farm.maturity().call(block_identifier=block_number)),
         token_amount(int(farm.assets().call(block_identifier=block_number)), decimals),
-        token_amount(int(farm.liquidity().call(block_identifier=block_number)), decimals),
+        decimals,
         token_amount(int(pt_token.balanceOf(FARM).call(block_identifier=block_number)), pt_decimals),
         str(pt_token.symbol().call(block_identifier=block_number)),
     )
 
 
+def booked_withdrawals(client: Web3Client, start: int, end: int, decimals: int) -> Decimal:
+    """Sum emitted withdrawals, including reUSD withdrawn after conversion in the same interval."""
+    updates = client.get_contract(FARM, _FARM_ABI).events.AssetsUpdated()
+    withdrawn = 0
+    for first, last in chunk_ranges(start, end, size=2_000):
+        for log in updates.get_logs(from_block=first, to_block=last):
+            args = log["args"]
+            # This farm emits equal before/after amounts on deposit and negative changes
+            # on primary or secondary withdrawal. PT conversions emit separate events.
+            withdrawn += max(0, int(args["assetsBefore"]) - int(args["assetsAfter"]))
+    return token_amount(withdrawn, decimals)
+
+
+def previous_snapshot() -> tuple[int, Decimal] | None:
+    """Read the block and its booked assets from the same cache entry."""
+    raw = get_last_value_for_key_from_file(cache_filename, _SNAPSHOT_KEY)
+    if not raw:
+        return None
+    block, assets = str(raw).split("|", 1)
+    return int(block), Decimal(assets)
+
+
 def check_pendle(
     maturity: int,
     assets: Decimal,
-    liquidity: Decimal,
     pt_balance: Decimal,
     pt_symbol: str,
     block_number: int,
-    now: int | None = None,
+    now: int,
+    previous: tuple[int, Decimal] | None,
+    withdrawn: Decimal,
 ) -> None:
-    """Alert on a post-maturity loss or a position still held a week later.
-
-    Readings before maturity only refresh the baselines. The baselines do not
-    expire, so a drop across a monitoring gap is still visible. A fall in
-    ``assets()`` that matches USDC leaving ``liquidity()`` is a withdrawal.
-
-    Args:
-        maturity: Farm maturity as a Unix timestamp.
-        assets: Current ``assets()`` in dollars.
-        liquidity: Current ``liquidity()`` in dollars.
-        pt_balance: Farm PT balance in whole tokens.
-        pt_symbol: PT symbol.
-        block_number: Block of this reading.
-        now: Unix time. Defaults to the current time.
-    """
-    if now is None:
-        now = int(datetime.now(UTC).timestamp())
-    previous = Decimal(str(get_last_value_for_key_from_file(cache_filename, _ASSETS_KEY) or 0))
-    previous_liquidity = Decimal(str(get_last_value_for_key_from_file(cache_filename, _LIQUIDITY_KEY) or 0))
+    """Alert on post-maturity book losses or a position still held a week later."""
     if now >= maturity:
-        message = loss_message(previous, assets, previous_liquidity, liquidity, maturity, block_number)
-        if message is not None:
-            send_alert(Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False))
+        if previous is not None:
+            message = loss_message(previous[1], assets, withdrawn, maturity, block_number)
+            if message is not None and not send_alert(Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False)):
+                raise RuntimeError("Telegram skipped the PT-reUSD unwind alert")
         held = hold_message(pt_balance, pt_symbol, maturity, now)
         last = int(get_last_value_for_key_from_file(cache_filename, _HOLD_KEY) or 0)
         if held is not None and last == 0:
-            send_alert(Alert(AlertSeverity.MEDIUM, held, PROTOCOL))
+            if not send_alert(Alert(AlertSeverity.MEDIUM, held, PROTOCOL)):
+                raise RuntimeError("Telegram skipped the PT-reUSD holding alert")
         write_last_value_with_timestamp_to_file(cache_filename, _HOLD_KEY, 1 if held is not None else 0)
-    write_last_value_with_timestamp_to_file(cache_filename, _ASSETS_KEY, str(assets))
-    write_last_value_with_timestamp_to_file(cache_filename, _LIQUIDITY_KEY, str(liquidity))
+    write_last_value_with_timestamp_to_file(cache_filename, _SNAPSHOT_KEY, f"{block_number}|{assets}")
 
 
 def main() -> None:
     """Read the PT-reUSD farm and alert once maturity has passed."""
     client = ChainManager.get_client(Chain.MAINNET)
-    block_number = int(client.eth.block_number)
+    block = client.eth.get_block("finalized")
+    block_number = int(block["number"])
     try:
-        maturity, assets, liquidity, pt_balance, pt_symbol = _read(client, block_number)
+        maturity, assets, decimals, pt_balance, pt_symbol = _read(client, block_number)
+        previous = previous_snapshot()
+        if previous is not None and previous[0] > block_number:
+            raise ValueError(f"Cached PT-reUSD block {previous[0]} is ahead of finalized block {block_number}")
+        now = int(block["timestamp"])
+        withdrawn = Decimal(0)
+        if now >= maturity and previous is not None and assets < previous[1] and previous[0] < block_number:
+            withdrawn = booked_withdrawals(client, previous[0] + 1, block_number, decimals)
+        logger.info("PT-reUSD maturity %s assets %s PT %s %s", maturity, usd(assets), f"{pt_balance:,.2f}", pt_symbol)
+        check_pendle(maturity, assets, pt_balance, pt_symbol, block_number, now, previous, withdrawn)
     except Exception as error:
-        logger.error("PT-reUSD read failed: %s", error)
-        send_error_message(f"Infinifi PT-reUSD read failed at block {block_number}: {error}", PROTOCOL)
-        return
-    logger.info(
-        "PT-reUSD maturity %s assets %s liquidity %s PT %s %s",
-        maturity,
-        usd(assets),
-        usd(liquidity),
-        f"{pt_balance:,.2f}",
-        pt_symbol,
-    )
-    check_pendle(maturity, assets, liquidity, pt_balance, pt_symbol, block_number)
+        logger.error("PT-reUSD check failed: %s", error)
+        send_error_message(f"Infinifi PT-reUSD check failed at block {block_number}: {error}", PROTOCOL)
 
 
 if __name__ == "__main__":

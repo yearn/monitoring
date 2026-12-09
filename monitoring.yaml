@@ -189,15 +189,15 @@ protocols:
         description: "Junior TVL <50% of risky farm exposure; re-armed after a monitoring gap >3 hours"
       - name: "L2 Vault Reports"
         description: >-
-          Finalized assets update books a farm-share value loss >50% and at least $10k,
+          Assets update books a farm-share value loss >50% and at least $10k,
           or raises it by >20% and at least $10k, or assets update stale >50h with at
-          least $10k mirrored value. Liquidity transfers alone do not trigger loss alerts.
+          least $10k mirrored value. Event alerts can run through the live Envio subscriber.
       - name: "siUSD Share Price"
         description: "Any decrease in siUSD convertToAssets(1e18) (CRITICAL). Emergency dispatch after a 1bp drawdown from the peak"
       - name: "Loss Waterfall"
-        description: "LossesApplied, Unwinding CriticalLoss, siUSD VaultLoss, or iUSD oracle price below 1 (CRITICAL). Cursors start at the current finalized block"
+        description: "Nonzero LossesApplied, CriticalLoss, VaultLoss, or iUSD oracle price below 1 (CRITICAL). Live Envio notifications never dispatch emergency actions"
       - name: "PT-reUSD Maturity"
-        description: "After 10 Dec 2026 maturity, PT still held 7 days later (MEDIUM) or farm assets drop >1% and $10k beyond USDC that left the farm (HIGH, no emergency dispatch)"
+        description: "After 10 Dec 2026 maturity, PT still held 7 days later (MEDIUM) or farm assets drop >1% and $10k after booked primary or secondary token withdrawals (HIGH, no emergency dispatch)"
       - name: "Timelock"
         description: "Long and short timelock events via Envio, with farm deposit routes, caps, and funding for registrations"
 
