@@ -68,7 +68,8 @@ profiles:
       - { name: "spark",                  script: protocols/spark/main.py }
       - { name: "lido-steth",             script: protocols/lido/steth/main.py }
       - { name: "lrt-pegs-curve",         script: protocols/lrt-pegs/curve/main.py }
-      - { name: "lrt-pegs-fluid",         script: protocols/lrt-pegs/fluid/main.py }
+      # Paused until the pegs Telegram destination is configured.
+      - { name: "lrt-pegs-fluid",         script: protocols/lrt-pegs/fluid/main.py, enabled: false }
       - { name: "rtoken",                 script: protocols/rtoken/monitor_rtoken.py }
       - { name: "lrt-pegs-origin",        script: protocols/lrt-pegs/origin_protocol.py }
       - { name: "infinifi",               script: protocols/infinifi/main.py }

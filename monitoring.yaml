@@ -216,13 +216,10 @@ protocols:
     cadence: "Hourly"
     tasks:
       - protocols/lrt-pegs/curve/main.py
-      - protocols/lrt-pegs/fluid/main.py
       - protocols/lrt-pegs/origin_protocol.py
     monitors:
       - name: "Curve Pool Balance Ratios"
         description: "ETH+/WETH, OETH/ETH, weETH-WETH, stETH/ETH pool ratios >90%"
-      - name: "Fluid Pool Balance Ratio"
-        description: "weETH/ETH Fluid pool ratio >90% or balance <1 token"
       - name: "Origin Protocol"
         description: "Wrapped OETH redeem value decrease and vault backing ratio <1 on Mainnet and Base"
       - name: "Timelock"
@@ -391,7 +388,7 @@ protocols:
       - name: "Stablecoin Prices"
         description: "Depeg alerts via DeFiLlama; emergency dispatch only after two consecutive below-threshold checks"
       - name: "Oracle Health"
-        description: "Chainlink staleness, round health, peg deviation, oracle-market divergence; rate-oracle monotonicity/delta"
+        description: "Chainlink staleness, round health, peg deviation, oracle-market divergence; rate-oracle monotonicity/delta. The LBTC market-rate check is paused until the Pegs Telegram destination is configured."
 
   strata:
     display_name: "Strata"

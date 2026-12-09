@@ -9,3 +9,5 @@ Emergency dispatch needs confirmation. The first below-threshold sample still al
 ## On-chain oracles ([oracles.py](./oracles.py), hourly)
 
 Checks the Chainlink oracles that lending markets liquidate on: staleness, round sanity and monotonicity, deviation from peg, and divergence between the oracle and the DeFiLlama market price. Rate oracles are checked for monotonicity and large deltas.
+
+The LBTC/BTC market-rate feed is paused until the Pegs Telegram destination is configured.
