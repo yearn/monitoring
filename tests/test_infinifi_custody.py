@@ -119,9 +119,7 @@ def test_access_cursor_advances_only_after_every_log_is_handled(monkeypatch: pyt
     assert state[key] == 50
     client.get_contract.assert_not_called()
 
-    events = client.get_contract.return_value.events
-    events.RoleGranted.return_value.get_logs.return_value = [{"event": "RoleGranted", "blockNumber": 55, "logIndex": 0}]
-    events.RoleRevoked.return_value.get_logs.return_value = []
+    monkeypatch.setattr(access, "indexed_logs", lambda *_: [{"event": "RoleGranted", "blockNumber": 55, "logIndex": 0}])
 
     def fail(_log: dict) -> None:
         raise RuntimeError("alert failed")
@@ -151,7 +149,7 @@ def test_newly_funded_escrow_has_time_to_report(monkeypatch: pytest.MonkeyPatch)
 
     client = MagicMock()
     book = EscrowBook(CORE, ESCROW, Decimal(10))
-    monkeypatch.setattr(escrow, "book_reports", lambda *_: {ESCROW: NOW - STALE_SECONDS - 1})
+    monkeypatch.setattr(escrow, "book_reports", lambda *_: ({ESCROW: NOW - STALE_SECONDS - 1}, True))
     monkeypatch.setattr(escrow, "funding_cutoff_block", lambda *_: 100)
     monkeypatch.setattr(escrow, "live_event_cutover_block", lambda: None)
     monkeypatch.setattr(escrow, "get_fresh_last_value_for_key_from_file", lambda *_: 0)
@@ -167,35 +165,93 @@ def test_newly_funded_escrow_has_time_to_report(monkeypatch: pytest.MonkeyPatch)
     deliver.assert_called_once()
 
 
-def test_escrow_freshness_combines_reports_at_the_index_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_escrow_freshness_reads_indexed_reports_in_the_window(monkeypatch: pytest.MonkeyPatch) -> None:
     from protocols.infinifi import escrow
     from protocols.infinifi.junior import EscrowBook
-    from utils.subscriber.envio import ChainHead
 
-    block_number = 22_600_000
-    index_start = block_number - 1_000
+    index_start = 22_599_000
     monkeypatch.setenv("INFINIFI_EVENT_START_BLOCK", str(index_start))
-    monkeypatch.setenv("ENVIO_GRAPHQL_URL", "https://example.test")
-    monkeypatch.setattr(escrow, "live_event_cutover_block", lambda: index_start)
-    monkeypatch.setattr(escrow, "fetch_chain_heads", lambda _: {1: ChainHead(1, block_number, block_number)})
-    indexed = MagicMock(
-        return_value=(
-            [
-                {
-                    "eventName": "TotalAssetsUpdated",
-                    "contractAddress": ESCROW,
-                    "blockTimestamp": NOW - 10,
-                }
-            ],
-            1,
-        )
-    )
-    monkeypatch.setattr(escrow, "fetch_range", indexed)
+    rows = [
+        {"eventName": "TotalAssetsUpdated", "contractAddress": ESCROW.lower(), "blockTimestamp": NOW - 20},
+        {"eventName": "TotalAssetsUpdated", "contractAddress": ESCROW.lower(), "blockTimestamp": NOW - 10},
+        {"eventName": "TokensSent", "contractAddress": ESCROW.lower(), "blockTimestamp": NOW - 5},
+    ]
+    fetch = MagicMock(return_value=rows)
+    monkeypatch.setattr(escrow, "fetch_indexed_rows", fetch)
     client = MagicMock()
     client.eth.get_block.return_value = {"timestamp": NOW - STALE_SECONDS - 1}
-    history = client.get_contract.return_value.events.TotalAssetsUpdated.return_value.get_logs
-    history.return_value = [{"args": {"_timestamp": NOW - 20_000}}]
 
-    assert escrow.book_reports(client, [EscrowBook(CORE, ESCROW, Decimal(10))], block_number, NOW) == {ESCROW: NOW - 10}
-    assert indexed.call_args.args[4] == index_start - 1
-    assert history.call_args.kwargs["to_block"] == index_start - 1
+    reports = escrow.book_reports(client, [EscrowBook(CORE, ESCROW, Decimal(10))], 22_600_000, NOW)
+
+    assert reports == ({ESCROW: NOW - 10}, True)
+    assert fetch.call_args.args[1:3] == (index_start, 22_600_000)
+    assert fetch.call_args.args[4] == NOW - STALE_SECONDS
+    client.eth.get_block.assert_called_once_with(index_start)
+    client.get_contract.assert_not_called()
+
+
+def test_young_index_defers_stale_verdict_without_a_report(monkeypatch: pytest.MonkeyPatch) -> None:
+    from protocols.infinifi import escrow
+    from protocols.infinifi.junior import EscrowBook
+
+    monkeypatch.setattr(escrow, "book_reports", lambda *_: ({}, False))
+    monkeypatch.setattr(escrow, "live_event_cutover_block", lambda: None)
+    monkeypatch.setattr(escrow, "get_fresh_last_value_for_key_from_file", lambda *_: 0)
+    monkeypatch.setattr(escrow, "get_last_value_for_key_from_file", lambda *_: 0)
+    monkeypatch.setattr(escrow, "write_last_value_with_timestamp_to_file", lambda *_: None)
+    deliver = MagicMock()
+    monkeypatch.setattr(escrow, "require_delivery", deliver)
+    monkeypatch.setattr(escrow, "was_funded_at", lambda *_: True)
+    monkeypatch.setattr(escrow, "funding_cutoff_block", lambda *_: 100)
+    escrow.check_escrow_books(MagicMock(), 200, NOW, [EscrowBook(CORE, ESCROW, Decimal(10))])
+    deliver.assert_not_called()
+
+
+def test_escrow_cash_scan_reads_envio_and_skips_book_reports(monkeypatch: pytest.MonkeyPatch) -> None:
+    from protocols.infinifi import escrow
+    from protocols.infinifi.junior import EscrowBook
+
+    state: dict[str, object] = {f"infinifi_escrow_events_{ESCROW.lower()}": 150}
+    monkeypatch.setattr(escrow, "book_reports", lambda *_: ({ESCROW: NOW}, True))
+    monkeypatch.setattr(escrow, "live_event_cutover_block", lambda: None)
+    monkeypatch.setattr(escrow, "get_fresh_last_value_for_key_from_file", lambda *_: 0)
+    monkeypatch.setattr(escrow, "get_last_value_for_key_from_file", lambda _f, key: state.get(key, 0))
+    monkeypatch.setattr(
+        escrow, "write_last_value_with_timestamp_to_file", lambda _f, key, value: state.__setitem__(key, value)
+    )
+    logs = [{"event": "TotalAssetsUpdated"}, {"event": "TokensSent", "transactionHash": b"\x01" * 32}]
+    indexed = MagicMock(return_value=logs)
+    monkeypatch.setattr(escrow, "indexed_logs", indexed)
+    built = MagicMock(return_value=None)
+    monkeypatch.setattr(escrow, "build_custody_alert", built)
+    client = MagicMock()
+
+    escrow.check_escrow_books(client, 200, NOW, [EscrowBook(CORE, ESCROW, Decimal(10))])
+
+    indexed.assert_called_once_with(client, ESCROW, escrow._ESCROW_ABI, 151, 200)
+    assert [call.args[2]["event"] for call in built.call_args_list] == ["TokensSent"]
+    assert state[f"infinifi_escrow_events_{ESCROW.lower()}"] == 200
+
+
+def test_skipped_issuer_price_alert_is_sent_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    from protocols.infinifi import escrow
+
+    state: dict[str, object] = {}
+    monkeypatch.setattr(escrow, "ISSUER_CHECKS", escrow.ISSUER_CHECKS[:1])
+    monkeypatch.setattr(escrow, "price_gap", lambda *_: Decimal("0.5"))
+    monkeypatch.setattr(escrow, "_feed_price", lambda *_: Decimal(1))
+    monkeypatch.setattr(escrow, "get_fresh_last_value_for_key_from_file", lambda _f, key, _age: state.get(key, 0))
+    monkeypatch.setattr(
+        escrow, "write_last_value_with_timestamp_to_file", lambda _f, key, value: state.__setitem__(key, value)
+    )
+    client = MagicMock()
+    client.get_contract.return_value.functions.decimals.return_value.call.return_value = 6
+    client.get_contract.return_value.functions.totalAssets.return_value.call.return_value = 10**6
+    client.get_contract.return_value.functions.balanceOf.return_value.call.return_value = 10**6
+    sent: list = []
+    monkeypatch.setattr(escrow, "send_alert", lambda _alert: False)
+    escrow.check_issuer_prices(client, 100)
+    monkeypatch.setattr(escrow, "send_alert", lambda alert: sent.append(alert) or True)
+    escrow.check_issuer_prices(client, 101)
+    escrow.check_issuer_prices(client, 102)
+    assert len(sent) == 1

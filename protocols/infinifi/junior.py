@@ -13,7 +13,6 @@ name-matched "safe farm" list is not used.
 """
 
 import json
-import os
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -40,6 +39,7 @@ from protocols.infinifi.common import (
     usd,
     view,
 )
+from protocols.infinifi.indexed import fetch_indexed_rows
 from protocols.infinifi.risk_stream import INFINIFI_RISK_STREAM
 from utils.alert import Alert, AlertSeverity
 from utils.cache import (
@@ -51,7 +51,6 @@ from utils.cache import (
 )
 from utils.chains import Chain
 from utils.logger import get_logger
-from utils.subscriber.envio import EnvioQueryError, fetch_chain_heads, fetch_range, http_poster
 from utils.telegram import send_error_message
 from utils.web3_wrapper import ChainManager, Web3Client
 
@@ -482,12 +481,7 @@ def fetch_logs(client: Web3Client, from_block: int, to_block: int) -> list[dict]
 
 def indexed_positions(from_block: int, to_block: int, since: int | None = None) -> list[dict]:
     """Read unwinding history from Envio once it has indexed the requested block."""
-    post = http_poster(os.environ["ENVIO_GRAPHQL_URL"])
-    head = fetch_chain_heads(post).get(1)
-    if head is None or head.latest_processed_block < to_block:
-        raise EnvioQueryError(f"InfiniFi unwinding history has not reached block {to_block}")
-    rows, _ = fetch_range(post, _UNWIND_STREAM, 1, {UNWINDING_MODULE}, from_block - 1, to_block, 500, 60, since)
-    return rows
+    return fetch_indexed_rows({UNWINDING_MODULE}, from_block, to_block, _UNWIND_STREAM, since)
 
 
 def indexed_unwind_log(row: dict) -> dict:

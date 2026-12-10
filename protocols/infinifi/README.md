@@ -189,14 +189,15 @@ sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
   also catch persistent withdrawals through existing token allowances.
 - **Stale book**: MEDIUM alert when an escrow funded for at least 48 hours has
   no `TotalAssetsUpdated` report in that period. Deposits, withdrawals, and
-  router calls do not refresh report age.
+  router calls do not refresh report age. Reports come from Envio. Until the
+  index spans 48 hours, an escrow with no indexed report is not judged stale.
 - **Custody events**: `TokensSent` and `TokensWithdrawn` alert at MEDIUM.
   Whitelist changes and router calls with outgoing ERC-20 transfers or positive
   approvals alert at HIGH. These alerts leave emergency dispatch disabled.
 
 `issuer_prices.py` runs daily. It values each escrow's position-token balance at the issuer feed and compares it with `totalAssets()`. GDADF alerts when the book is more than 5% above that value. mF-ONE and New Silver 2 alert when the two differ by more than 2% in either direction. HIGH, without emergency dispatch.
 
-The hourly custody and access jobs scan finalized logs before the live cutover.
+Before the live cutover, the hourly custody and access jobs read finalized events from Envio and decode them from their receipts.
 After cutover, the Envio subscriber delivers custody and access events at
 inclusion. The hourly balance, report-freshness, and redemption checks continue.
 

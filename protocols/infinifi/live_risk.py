@@ -26,6 +26,7 @@ from protocols.infinifi.common import (
     tx_link,
     view,
 )
+from protocols.infinifi.indexed import indexed_log
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.chains import Chain
 from utils.logger import get_logger
@@ -86,17 +87,6 @@ _ALERT_EVENTS = (
 _INCLUSION_NOTE = "Observed at block inclusion. Finality pending."
 _AlertSource = Callable[[dict[str, Any]], Alert | None]
 _Publisher = Callable[[Alert, str], bool]
-
-
-def indexed_log(client: Web3Client, receipt: Any, event: dict[str, Any], abi: list[dict]) -> dict:
-    """Decode the exact emitter and log index reported by Envio from a canonical receipt."""
-    address = to_checksum_address(event["contractAddress"])
-    contract = client.get_contract(address, abi)
-    logs = getattr(contract.events, event["eventName"])().process_receipt(receipt, errors=DISCARD)
-    for log in logs:
-        if int(log["logIndex"]) == int(event["logIndex"]) and log["address"].lower() == address.lower():
-            return dict(log)
-    raise ValueError(f"RPC receipt does not contain indexed {event['eventName']}")
 
 
 def _outland_message(client: Web3Client, receipt: Any, event: dict[str, Any]) -> str | None:

@@ -11,7 +11,6 @@ from protocols.infinifi.common import (
     GATEWAY,
     SIUSD,
     address_link,
-    chunk_ranges,
     event,
     live_event_cutover_block,
     require_delivery,
@@ -21,6 +20,7 @@ from protocols.infinifi.common import (
     usd,
     view,
 )
+from protocols.infinifi.indexed import indexed_logs
 from utils.alert import Alert, AlertSeverity
 from utils.cache import (
     cache_filename,
@@ -232,10 +232,6 @@ def emergency_message(log: dict, amount: str) -> str:
     )
 
 
-def _names(abi: list[dict]) -> list[str]:
-    return [item["name"] for item in abi if item.get("type") == "event"]
-
-
 def scan_events(
     client: Web3Client,
     address: str,
@@ -271,13 +267,7 @@ def scan_events(
     if not previous:
         write_last_value_with_timestamp_to_file(cache_filename, cursor_key, block_number)
         return
-    contract = client.get_contract(address, abi)
-    logs: list[dict] = []
-    for start, end in chunk_ranges(previous + 1, block_number):
-        for name in _names(abi):
-            logs.extend(getattr(contract.events, name)().get_logs(from_block=start, to_block=end))
-    logs.sort(key=lambda entry: (entry["blockNumber"], entry["logIndex"]))
-    for log in logs:
+    for log in indexed_logs(client, address, abi, previous + 1, block_number):
         on_log(log)
     write_last_value_with_timestamp_to_file(cache_filename, cursor_key, block_number)
 

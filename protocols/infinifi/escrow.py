@@ -1,6 +1,5 @@
 """RWA escrow custody, report freshness, and issuer valuation checks."""
 
-import os
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -10,10 +9,8 @@ from web3.exceptions import BadFunctionCallOutput, ContractLogicError
 from web3.logs import DISCARD
 
 from protocols.infinifi.common import (
-    UNWINDING_DEPLOY_BLOCK,
     USD_STABLE_SYMBOLS,
     address_link,
-    chunk_ranges,
     event,
     indexed_event_start_block,
     live_event_cutover_block,
@@ -24,6 +21,7 @@ from protocols.infinifi.common import (
     usd,
     view,
 )
+from protocols.infinifi.indexed import fetch_indexed_rows, indexed_logs
 from protocols.infinifi.junior import EscrowBook, read_books
 from protocols.infinifi.risk_stream import INFINIFI_RISK_STREAM
 from utils.alert import Alert, AlertSeverity, send_alert
@@ -37,7 +35,6 @@ from utils.cache import (
 )
 from utils.chains import Chain
 from utils.logger import get_logger
-from utils.subscriber.envio import EnvioQueryError, fetch_chain_heads, fetch_range, http_poster
 from utils.telegram import send_error_message
 from utils.web3_wrapper import ChainManager, Web3Client
 
@@ -311,40 +308,35 @@ def check_router_balances(client: Web3Client, block_number: int, books: list[Esc
         write_last_value_with_timestamp_to_file(cache_filename, key, str(current))
 
 
-def book_reports(client: Web3Client, books: list[EscrowBook], block_number: int, now: int) -> dict[str, int]:
-    """Read recent book reports, independently of transfers or router calls."""
+def book_reports(
+    client: Web3Client, books: list[EscrowBook], block_number: int, now: int
+) -> tuple[dict[str, int], bool]:
+    """Read the latest book report of each funded escrow in the freshness window.
+
+    Args:
+        client: Ethereum RPC client.
+        books: Escrow farms.
+        block_number: Finalized block to read through.
+        now: Unix time of that block.
+
+    Returns:
+        Escrow to its latest ``TotalAssetsUpdated`` time in the window, and whether
+        the index covers the whole window. In the first 48 hours after the index
+        starts, an escrow without an indexed report may still have reported earlier.
+    """
     funded = {book.escrow for book in books if book.book_usd > 0}
     if not funded:
-        return {}
-    first = max(UNWINDING_DEPLOY_BLOCK, block_number - 20_000)
-    while first > UNWINDING_DEPLOY_BLOCK and int(client.eth.get_block(first)["timestamp"]) >= now - STALE_SECONDS:
-        first = max(UNWINDING_DEPLOY_BLOCK, first - 10_000)
-
+        return {}, True
+    index_start = indexed_event_start_block()
+    cutoff = now - STALE_SECONDS
+    covered = int(client.eth.get_block(index_start)["timestamp"]) <= cutoff
+    rows = fetch_indexed_rows(funded, index_start, block_number, _CUSTODY_STREAM, cutoff)
     reports: dict[str, int] = {}
-    index_start = indexed_event_start_block() if live_event_cutover_block() else None
-    if index_start and block_number >= index_start:
-        post = http_poster(os.environ["ENVIO_GRAPHQL_URL"])
-        head = fetch_chain_heads(post).get(1)
-        if head is None or head.latest_processed_block < block_number:
-            raise EnvioQueryError(f"InfiniFi escrow reports have not reached block {block_number}")
-        rows, _ = fetch_range(post, _CUSTODY_STREAM, 1, funded, max(first, index_start) - 1, block_number, 500, 60)
-        reports = {
-            _checksum(row["contractAddress"]): int(row["blockTimestamp"])
-            for row in rows
-            if row["eventName"] == "TotalAssetsUpdated"
-        }
-
-    # The first 48 hours after Envio deployment can depend on the last report
-    # before the index starts. Read that bounded window only for freshness.
-    last_rpc_block = min(block_number, index_start - 1) if index_start else block_number
-    if first <= last_rpc_block:
-        for address in funded:
-            contract = client.get_contract(address, _ESCROW_ABI)
-            for start, end in chunk_ranges(first, last_rpc_block):
-                logs = contract.events.TotalAssetsUpdated().get_logs(from_block=start, to_block=end)
-                if logs:
-                    reports[address] = max(reports.get(address, 0), *(int(log["args"]["_timestamp"]) for log in logs))
-    return reports
+    for row in rows:
+        if row["eventName"] == "TotalAssetsUpdated":
+            address = _checksum(row["contractAddress"])
+            reports[address] = max(reports.get(address, 0), int(row["blockTimestamp"]))
+    return reports, covered
 
 
 def router_movements(client: Web3Client, escrow: str, log: dict, receipt: dict) -> list[str]:
@@ -438,7 +430,7 @@ def was_funded_at(client: Web3Client, escrow: str, block_number: int) -> bool:
 
 def check_escrow_books(client: Web3Client, block_number: int, now: int, books: list[EscrowBook]) -> None:
     """Alert on stale reports and scan custody events through the block before live cutover."""
-    reports = book_reports(client, books, block_number, now)
+    reports, covered = book_reports(client, books, block_number, now)
     cutover = live_event_cutover_block()
     scan_end = min(block_number, cutover - 1) if cutover else block_number
     cutoff_block: int | None = None
@@ -447,6 +439,10 @@ def check_escrow_books(client: Web3Client, block_number: int, now: int, books: l
         message = (
             stale_message(book.escrow, reports.get(book.escrow), now, book.book_usd) if book.book_usd > 0 else None
         )
+        if message is not None and not covered and book.escrow not in reports:
+            # The last report may predate the index. Wait until the index spans 48 hours.
+            logger.info("Escrow %s has no indexed report yet; staleness check deferred", book.escrow)
+            message = None
         if message is not None:
             if cutoff_block is None:
                 cutoff_block = funding_cutoff_block(client, block_number, now - STALE_SECONDS)
@@ -464,12 +460,11 @@ def check_escrow_books(client: Web3Client, block_number: int, now: int, books: l
         if previous >= scan_end:
             continue
         if previous:
-            contract = client.get_contract(book.escrow, _ESCROW_ABI)
-            logs: list[dict] = []
-            for start, end in chunk_ranges(previous + 1, scan_end):
-                for name in _CASH_EVENTS:
-                    logs.extend(getattr(contract.events, name)().get_logs(from_block=start, to_block=end))
-            logs.sort(key=lambda entry: (entry["blockNumber"], entry["logIndex"]))
+            logs = [
+                log
+                for log in indexed_logs(client, book.escrow, _ESCROW_ABI, previous + 1, scan_end)
+                if log["event"] in _CASH_EVENTS
+            ]
             seen_router_calls = set()
             for log in logs:
                 tx = transaction_hash(log)
@@ -528,9 +523,13 @@ def check_issuer_prices(client: Web3Client, block_number: int) -> None:
         breached = price_breach(gap, check.threshold, check.one_sided)
         # Daily cache uses a 36h freshness window, so a missed day re-arms the alert.
         last = int(get_fresh_last_value_for_key_from_file(cache_filename, key, DAILY_CACHE_STALE_AFTER_SECONDS))
+        latched = breached
         if breached and last == 0:
-            send_alert(Alert(AlertSeverity.HIGH, price_message(check, book, fair, gap), PROTOCOL, dispatch=False))
-        write_last_value_with_timestamp_to_file(cache_filename, key, 1 if breached else 0)
+            # A skipped alert leaves the latch open, so the next run sends it again.
+            latched = send_alert(
+                Alert(AlertSeverity.HIGH, price_message(check, book, fair, gap), PROTOCOL, dispatch=False)
+            )
+        write_last_value_with_timestamp_to_file(cache_filename, key, 1 if latched else 0)
 
 
 def main() -> None:
