@@ -378,8 +378,8 @@ is killed and restarted. `Restart=always` also covers a crash, after which
 with another start block. The indexer config hard-codes the emitters at block
 26594126. A new Outland vault or a replaced iUSD oracle needs a config edit there.
 The hourly jobs send a one-time alert when either happens. The hourly loss and
-Outland scans read their events from Envio, and an Outland vault missing from
-the config falls back to an RPC scan.
+Outland scans read their events from Envio and never scan logs over RPC. Until
+the config lists a new Outland vault, nothing sees its assets updates.
 
 Add `infinifi` to the existing `EVENT_SUBSCRIBER_STREAMS` list and restart
 `monitoring-timelock-subscriber`. In `INFINIFI_LIVE_DELIVERY=shadow`, compare
@@ -392,7 +392,7 @@ at or after the first indexed block, after confirming its HTTP checkpoint is cur
 `INFINIFI_LIVE_DELIVERY=production` and `INFINIFI_LIVE_FROM_BLOCK=<block>` in
 the shared service environment. Restart both the subscriber and the scheduled
 runner before that block. The scheduled loss and Outland scans cover blocks below
-the boundary, plus every block for an Outland vault the indexer does not watch. The live consumer starts at the boundary, with independent
+the boundary. The live consumer starts at the boundary, with independent
 shadow and production delivery state. The hourly state checks continue, including
 the finalized PPS and iUSD oracle emergency rules. Inclusion notifications
 never dispatch.
