@@ -67,14 +67,17 @@ and are not part of the ratio.
   7 days exceed 10% of junior (locked plus unwinding). Same once-per-breach rule.
 
 The cursor and open positions are stored together. The hourly monitor reads
-lifecycle events from Envio, which indexes them from block 26594127. On its
-first run it replays the earlier events from deployment over RPC, once. Starting
-the indexer's UnwindingModule at the deployment block would remove that RPC
-replay. In live production, the subscriber alerts at inclusion on large starts
-and waves that cross the threshold on a start from the cutover block onward. The hourly check still reads balances and computes the coverage floor.
-The first hourly run restores open positions and establishes a baseline.
-Live wave alerts can use pre-index starts from the seven-day lookback to assess
-a new crossing.
+lifecycle events only from Envio, which indexes them from block 26594127. It
+does not scan logs over RPC. In live production, the subscriber alerts at
+inclusion on large starts and waves that cross the threshold on a start from
+the cutover block onward. The hourly check still reads balances and computes the
+coverage floor. The first hourly run establishes a baseline.
+
+TODO: positions opened before the index are not tracked. Their unwinding iUSD
+(`totalReceiptTokens()` minus the tracked positions' balances) is left out of
+the floor and named in the floor alert. Wave checks miss starts before the index
+until 16/12/2026. Starting InfinifiUnwindingModule at the UnwindingModule
+deployment block (22540451) in the yearn-envio config would remove both gaps.
 
 ## L2 Vault Reports
 

@@ -26,11 +26,9 @@ from protocols.infinifi.common import (
     FARM_REGISTRY,
     LOCKING_CONTROLLER,
     MATURITY_FARM_TYPE,
-    UNWINDING_DEPLOY_BLOCK,
     UNWINDING_MODULE,
     USD_STABLE_SYMBOLS,
     address_link,
-    chunk_ranges,
     event,
     indexed_event_start_block,
     live_event_cutover_block,
@@ -65,7 +63,6 @@ ISSUER_COVERAGE_MIN = Decimal("0.50")
 SINGLE_UNWIND_WEI = 500_000 * 10**18
 WAVE_FRACTION = Decimal("0.10")
 WAVE_SECONDS = 7 * 24 * 60 * 60
-MAINNET_SLOT_SECONDS = 12
 
 # Escrows that are one issuer. Every other funded escrow is its own issuer.
 FASANARA_ESCROWS = frozenset(
@@ -455,30 +452,6 @@ def decode_state(raw: object) -> JuniorState:
         raise ValueError(f"InfiniFi junior cache is unreadable: {error}") from error
 
 
-def _event_names() -> list[str]:
-    return [item["name"] for item in _UNWIND_ABI if item.get("type") == "event"]
-
-
-def fetch_logs(client: Web3Client, from_block: int, to_block: int) -> list[dict]:
-    """Read unwinding events in bounded ranges, in execution order.
-
-    Args:
-        client: Ethereum RPC client.
-        from_block: First block, inclusive.
-        to_block: Last block, inclusive.
-
-    Returns:
-        Decoded logs.
-    """
-    contract = client.get_contract(UNWINDING_MODULE, _UNWIND_ABI)
-    logs: list[dict] = []
-    for start, end in chunk_ranges(from_block, to_block):
-        for name in _event_names():
-            logs.extend(getattr(contract.events, name)().get_logs(from_block=start, to_block=end))
-    logs.sort(key=lambda entry: (entry["blockNumber"], entry["logIndex"]))
-    return logs
-
-
 def indexed_positions(from_block: int, to_block: int, since: int | None = None) -> list[dict]:
     """Read unwinding history from Envio once it has indexed the requested block."""
     post = http_poster(os.environ["ENVIO_GRAPHQL_URL"])
@@ -532,18 +505,8 @@ def live_unwind_message(client: Web3Client, event_row: dict, log: dict) -> str |
         for row in history
         if row["eventName"] == "UnwindingStarted" and (int(row["blockNumber"]), int(row["logIndex"])) < (block, index)
     )
-    # Ethereum can produce at most one block per slot. Load only the part of the
-    # seven-day lookback before Envio starts, solely to compute a new crossing.
-    # This RPC read stops once the index is seven days old.
-    lookback_start = max(UNWINDING_DEPLOY_BLOCK, block - WAVE_SECONDS // MAINNET_SLOT_SECONDS)
-    if lookback_start < index_start:
-        contract = client.get_contract(UNWINDING_MODULE, _UNWIND_ABI)
-        for first, last in chunk_ranges(lookback_start, index_start - 1):
-            previous += sum(
-                int(entry["args"]["receiptTokens"])
-                for entry in contract.events.UnwindingStarted().get_logs(from_block=first, to_block=last)
-                if int(entry["args"]["timestamp"]) >= cutoff
-            )
+    # TODO: starts before the index are not counted, so for its first seven days
+    # (to 16/12/2026) the wave can cross later than it did on chain.
     junior = read_junior_total(client, block)
     threshold = junior * WAVE_FRACTION
     messages = [single_unwind_message(start, log["args"]["user"])]
@@ -642,6 +605,7 @@ def _line_messages(
     issuers: list[tuple[str, Decimal]],
     secondary_usd: Decimal,
     when: int,
+    untracked_usd: Decimal = Decimal(0),
 ) -> tuple[str | None, str | None]:
     """Return the RWA-book alert and the largest-issuer alert, each or neither.
 
@@ -651,6 +615,7 @@ def _line_messages(
         issuers: Issuer books, largest first.
         secondary_usd: Maturity farms that are not RWA escrows.
         when: Unix time the horizon falls on.
+        untracked_usd: Unwinding iUSD in positions opened before the index, left out of the floor.
 
     Returns:
         The book-line message and the issuer-line message. A line that holds is None.
@@ -664,6 +629,10 @@ def _line_messages(
     header = (
         f"If every locked holder started unwinding now, {usd(floor_usd)} of junior would still be slashable on {date}."
     )
+    if untracked_usd > 0:
+        header += (
+            f"\nUnwinding iUSD in positions opened before the Envio index, left out of the floor: {usd(untracked_usd)}"
+        )
     rwa_message = None
     if rwa_ratio < RWA_COVERAGE_MIN:
         rwa_message = (
@@ -705,6 +674,7 @@ def check_floor(
     books: list[EscrowBook],
     secondary_usd: Decimal,
     when: int,
+    untracked_usd: Decimal = Decimal(0),
 ) -> None:
     """Alert once per coverage line while the 4-week floor is under that line.
 
@@ -716,10 +686,11 @@ def check_floor(
         books: Funded RWA escrows.
         secondary_usd: Maturity assets excluded from the book.
         when: Unix time the horizon falls on.
+        untracked_usd: Unwinding iUSD in positions opened before the index.
     """
     rwa_book = sum((book.book_usd for book in books), start=Decimal(0))
     issuers = issuer_books(books)
-    rwa_message, issuer_message = _line_messages(floor_usd, rwa_book, issuers, secondary_usd, when)
+    rwa_message, issuer_message = _line_messages(floor_usd, rwa_book, issuers, secondary_usd, when, untracked_usd)
     _latch_breach(_FLOOR_RWA_KEY, rwa_message)
     _latch_breach(_FLOOR_ISSUER_KEY, issuer_message)
 
@@ -778,26 +749,19 @@ def sync_positions(client: Web3Client, state: JuniorState, block_number: int) ->
             f"Junior cursor {state.cursor} exceeds finalized block {block_number}; "
             "check whether the Ethereum RPC is behind."
         )
-    start_block = state.cursor + 1 if state.cursor else UNWINDING_DEPLOY_BLOCK
-    index_start = indexed_event_start_block()
+    # TODO: yearn-envio indexes UnwindingModule only from the index start, so positions
+    # opened earlier are not tracked. Their receipt tokens are reported as untracked and
+    # left out of the floor. Starting InfinifiUnwindingModule at the UnwindingModule
+    # deployment block (22540451) in the yearn-envio config would track them.
+    start_block = state.cursor + 1 if state.cursor else indexed_event_start_block()
     cutover = live_event_cutover_block()
-    opened: list[tuple[str, Start]] = []
-    # TODO: yearn-envio indexes UnwindingModule only from index_start, so rebuilding
-    # positions from deployment still needs eth_getLogs. That happens once, on the
-    # first run. Starting InfinifiUnwindingModule at UNWINDING_DEPLOY_BLOCK in the
-    # yearn-envio config would let this read Envio only.
-    rpc_end = min(block_number, index_start - 1)
-    if start_block <= rpc_end:
-        opened = apply_logs(state, fetch_logs(client, start_block, rpc_end))
-    first_indexed = max(start_block, index_start)
-    if first_indexed <= block_number:
-        names = {"UnwindingStarted", "UnwindingCanceled", "Withdrawal"}
-        rows = [row for row in indexed_positions(first_indexed, block_number) if row["eventName"] in names]
-        # Starts from the live cutover on are alerted at inclusion by the subscriber.
-        before = [row for row in rows if not cutover or int(row["blockNumber"]) < cutover]
-        after = [row for row in rows if cutover and int(row["blockNumber"]) >= cutover]
-        opened += apply_logs(state, [indexed_unwind_log(row) for row in before])
-        apply_logs(state, [indexed_unwind_log(row) for row in after])
+    names = {"UnwindingStarted", "UnwindingCanceled", "Withdrawal"}
+    rows = [row for row in indexed_positions(start_block, block_number) if row["eventName"] in names]
+    # Starts from the live cutover on are alerted at inclusion by the subscriber.
+    before = [row for row in rows if not cutover or int(row["blockNumber"]) < cutover]
+    after = [row for row in rows if cutover and int(row["blockNumber"]) >= cutover]
+    opened = apply_logs(state, [indexed_unwind_log(row) for row in before])
+    apply_logs(state, [indexed_unwind_log(row) for row in after])
     state.cursor = block_number
     return opened
 
@@ -820,17 +784,26 @@ def main() -> None:
             state.positions, balances, current, FLOOR_HORIZON_WEEKS
         )
         junior_wei = read_junior_total(client, block_number)
+        unwinding = client.get_contract(UNWINDING_MODULE, _UNWIND_ABI).functions.totalReceiptTokens()
+        untracked_wei = max(0, int(unwinding.call(block_identifier=block_number)) - sum(balances.values()))
         books, secondary = read_books(client, block_number)
         logger.info(
-            "Junior floor %s, junior %s, %s open unwinds, RWA book %s",
+            "Junior floor %s, junior %s, %s open unwinds, %s unwinding untracked, RWA book %s",
             usd(token_amount(floor_wei, 18)),
             usd(token_amount(junior_wei, 18)),
             len(state.positions),
+            usd(token_amount(untracked_wei, 18)),
             usd(sum((book.book_usd for book in books), start=Decimal(0))),
         )
         # Alerts go out before the cursor moves. A crash during send leaves the
         # cursor in place, so the next run scans the same events again.
-        check_floor(token_amount(floor_wei, 18), books, secondary, epoch_start(current + FLOOR_HORIZON_WEEKS))
+        check_floor(
+            token_amount(floor_wei, 18),
+            books,
+            secondary,
+            epoch_start(current + FLOOR_HORIZON_WEEKS),
+            token_amount(untracked_wei, 18),
+        )
         cutover = live_event_cutover_block()
         if has_baseline and (not cutover or block_number < cutover):
             check_flights(opened, state.starts, junior_wei, now)
