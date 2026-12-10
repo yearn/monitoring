@@ -138,6 +138,8 @@ def _read(client: Web3Client, block_number: int) -> tuple[int, Decimal, int, Dec
 
 def booked_withdrawals(client: Web3Client, start: int, end: int, decimals: int) -> Decimal:
     """Sum emitted withdrawals, including reUSD withdrawn after conversion in the same interval."""
+    # TODO: yearn-envio does not index this farm's AssetsUpdated, so this reads eth_getLogs.
+    # It runs only after maturity, when booked assets fell since the last reading.
     updates = client.get_contract(FARM, _FARM_ABI).events.AssetsUpdated()
     withdrawn = 0
     for first, last in chunk_ranges(start, end, size=2_000):
