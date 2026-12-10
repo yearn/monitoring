@@ -15,7 +15,6 @@ from utils.alert import Alert, send_alert
 
 EXPLORER = "https://etherscan.io"
 WAD = 10**18
-LOG_BLOCK_RANGE = 50_000
 
 # Asset tokens whose unit is treated as one dollar.
 USD_STABLE_SYMBOLS = frozenset({"USDC", "USDT", "DAI", "USDS"})
@@ -48,9 +47,6 @@ INDEXED_OUTLAND_VAULTS = frozenset(
 # FarmRegistry farm types. 1 is instant-withdrawal farms.
 LIQUID_FARM_TYPE = 1
 MATURITY_FARM_TYPE = 2
-
-# UnwindingModule was deployed in this block. The junior-floor backfill starts here.
-UNWINDING_DEPLOY_BLOCK = 22_540_451
 
 
 def view(name: str, outputs: list[str], inputs: list[str] | None = None) -> dict:
@@ -123,27 +119,6 @@ def transaction_hash(log: dict) -> str:
     """Return the 0x-prefixed hash of a web3 log entry."""
     raw = log["transactionHash"].hex()
     return raw if raw.startswith("0x") else f"0x{raw}"
-
-
-def chunk_ranges(start: int, end: int, size: int = LOG_BLOCK_RANGE) -> list[tuple[int, int]]:
-    """Split an inclusive block span into bounded ranges.
-
-    Args:
-        start: First block, inclusive.
-        end: Last block, inclusive.
-        size: Maximum blocks in one ``eth_getLogs`` request.
-
-    Returns:
-        Empty when ``end`` is before ``start``.
-    """
-    if end < start:
-        return []
-    ranges: list[tuple[int, int]] = []
-    block = start
-    while block <= end:
-        ranges.append((block, min(block + size - 1, end)))
-        block += size
-    return ranges
 
 
 def indexed_event_start_block() -> int:

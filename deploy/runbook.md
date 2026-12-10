@@ -379,9 +379,8 @@ with another start block. The indexer config hard-codes the emitters at block
 26594126 and registers later maturity escrows from `FarmsAdded`. A new Outland
 vault or a replaced iUSD oracle needs a config edit there. The hourly jobs send
 a one-time alert when either happens. The hourly loss, Outland, junior, custody
-and access scans read their events from Envio. An Outland vault missing from the
-config falls back to an RPC scan, and the junior first run replays the history
-before the index over RPC once.
+and access scans read their events from Envio and never scan logs over RPC.
+Until the config lists a new Outland vault, nothing sees its assets updates.
 
 Add `infinifi` to the existing `EVENT_SUBSCRIBER_STREAMS` list and restart
 `monitoring-timelock-subscriber`. In `INFINIFI_LIVE_DELIVERY=shadow`, use the
@@ -392,12 +391,10 @@ For production, retain the shadow inbox and choose a future mainnet cutover
 block at or after the first indexed block. Set `INFINIFI_LIVE_DELIVERY=production`
 and `INFINIFI_LIVE_FROM_BLOCK=<cutover block>`, then restart the subscriber and
 scheduled runner before cutover. The scheduled event alerts cover blocks below
-the cutover, plus every block for an Outland vault the indexer does not watch.
-The live consumer starts at the cutover with independent shadow and production
-delivery state. Hourly state checks continue, including the finalized PPS and
-iUSD oracle emergency rules. Inclusion notifications have emergency dispatch
-disabled. The rolling seven-day unwind check reads the part of its lookback
-before the index starts over RPC, which stops once the index is seven days old.
+the cutover. The live consumer starts at the cutover with independent shadow
+and production delivery state. Hourly state checks continue, including the
+finalized PPS and iUSD oracle emergency rules. Inclusion notifications have
+emergency dispatch disabled.
 
 To return delivery to the hourly scans, set the shared mode to `shadow`
 and restart both units. The parked cursors catch up through the live interval,

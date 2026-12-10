@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from protocols.infinifi.common import UNWINDING_DEPLOY_BLOCK, token_amount
+from protocols.infinifi.common import token_amount
 from protocols.infinifi.junior import (
     FASANARA_ESCROWS,
     NEW_SILVER_ESCROWS,
@@ -256,7 +256,7 @@ def test_live_wave_uses_event_order_within_the_block(monkeypatch: pytest.MonkeyP
     assert live_unwind_message(MagicMock(), row, log) is None
 
 
-def test_live_wave_uses_pre_index_starts_as_baseline(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_live_wave_counts_only_indexed_starts(monkeypatch: pytest.MonkeyPatch) -> None:
     unit = 10**18
     start_block = 22_600_000
     monkeypatch.setenv("INFINIFI_EVENT_START_BLOCK", str(start_block))
@@ -264,17 +264,12 @@ def test_live_wave_uses_pre_index_starts_as_baseline(monkeypatch: pytest.MonkeyP
     indexed = MagicMock(return_value=[])
     monkeypatch.setattr("protocols.infinifi.junior.indexed_positions", indexed)
     client = MagicMock()
-    history = client.get_contract.return_value.events.UnwindingStarted.return_value.get_logs
-    history.return_value = [
-        _started(USER, SUNDAY - 1, 4, 90_000 * unit),
-        _started(USER, SUNDAY - 7 * 24 * 3600 - 1, 4, 90_000 * unit),
-    ]
     log = _started(USER, SUNDAY, 4, 15_000 * unit)
     row = {"blockNumber": start_block + 1_000, "logIndex": 1, "transactionHash": "0xab"}
 
-    assert "$105,000" in (live_unwind_message(client, row, log) or "")
+    assert live_unwind_message(client, row, log) is None
     indexed.assert_called_once_with(start_block, row["blockNumber"], SUNDAY - 7 * 24 * 3600)
-    assert history.call_args.kwargs["to_block"] == start_block - 1
+    client.get_contract.return_value.events.UnwindingStarted.return_value.get_logs.assert_not_called()
 
 
 def _row(name: str, block: int, timestamp: int, **fields: object) -> dict:
@@ -306,17 +301,26 @@ def test_sync_reads_envio_after_the_index_start_without_rpc_logs(monkeypatch: py
     assert state.cursor == 1100
 
 
-def test_sync_backfills_history_before_the_index_over_rpc(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("INFINIFI_EVENT_START_BLOCK", str(UNWINDING_DEPLOY_BLOCK + 10))
+def test_first_sync_starts_at_the_index_without_rpc_logs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("INFINIFI_EVENT_START_BLOCK", "1000")
     monkeypatch.delenv("INFINIFI_LIVE_DELIVERY", raising=False)
-    fetch = MagicMock(return_value=[{**_started(USER, SUNDAY, 4, 10**18), "blockNumber": 1, "logIndex": 0}])
-    indexed = MagicMock(return_value=[])
-    monkeypatch.setattr("protocols.infinifi.junior.fetch_logs", fetch)
+    indexed = MagicMock(return_value=[_row("UnwindingStarted", 1010, SUNDAY, amount=str(10**18), epoch="4")])
     monkeypatch.setattr("protocols.infinifi.junior.indexed_positions", indexed)
+    client = MagicMock()
     state = JuniorState(0, {}, [])
 
-    sync_positions(MagicMock(), state, UNWINDING_DEPLOY_BLOCK + 20)
+    sync_positions(client, state, 1020)
 
-    assert fetch.call_args.args[1:] == (UNWINDING_DEPLOY_BLOCK, UNWINDING_DEPLOY_BLOCK + 9)
-    indexed.assert_called_once_with(UNWINDING_DEPLOY_BLOCK + 10, UNWINDING_DEPLOY_BLOCK + 20)
+    indexed.assert_called_once_with(1000, 1020)
+    client.get_contract.assert_not_called()
     assert list(state.positions) == [position_key(USER, SUNDAY)]
+
+
+def test_floor_alert_names_untracked_unwinding(monkeypatch: pytest.MonkeyPatch) -> None:
+    alerts: list = []
+    monkeypatch.setattr("protocols.infinifi.junior.get_fresh_last_value_for_key_from_file", lambda *_: 0)
+    monkeypatch.setattr("protocols.infinifi.junior.write_last_value_with_timestamp_to_file", lambda *_: None)
+    monkeypatch.setattr("protocols.infinifi.junior.send_alert", lambda alert: alerts.append(alert) or True)
+    books = [EscrowBook("0x" + "11" * 20, "0x" + "55" * 20, Decimal(100))]
+    check_floor(Decimal(10), books, Decimal(0), SUNDAY, Decimal(3_560_000))
+    assert "left out of the floor: $3,560,000.00" in alerts[0].message
