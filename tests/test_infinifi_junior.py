@@ -320,7 +320,7 @@ def test_floor_alert_names_untracked_unwinding(monkeypatch: pytest.MonkeyPatch) 
     alerts: list = []
     monkeypatch.setattr("protocols.infinifi.junior.get_fresh_last_value_for_key_from_file", lambda *_: 0)
     monkeypatch.setattr("protocols.infinifi.junior.write_last_value_with_timestamp_to_file", lambda *_: None)
-    monkeypatch.setattr("protocols.infinifi.junior.send_alert", lambda alert: alerts.append(alert) or True)
+    monkeypatch.setattr("protocols.infinifi.junior.require_delivery", alerts.append)
     books = [EscrowBook("0x" + "11" * 20, "0x" + "55" * 20, Decimal(100))]
     check_floor(Decimal(10), books, Decimal(0), SUNDAY, Decimal(3_560_000))
     assert "left out of the floor: $3,560,000.00" in alerts[0].message
