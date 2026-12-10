@@ -198,7 +198,7 @@ protocols:
       - name: "Loss Waterfall"
         description: "Nonzero LossesApplied, CriticalLoss, VaultLoss, or iUSD oracle price below 1 (CRITICAL). Live Envio notifications never dispatch emergency actions"
       - name: "PT-reUSD Maturity"
-        description: "After 10 Dec 2026 maturity, PT still held 7 days later (MEDIUM) or farm assets drop >1% and $10k after booked primary or secondary token withdrawals (HIGH, no emergency dispatch)"
+        description: "After 10 Dec 2026 maturity, PT still held 7 days later (MEDIUM)"
       - name: "Timelock"
         description: "Long and short timelock events via Envio, with farm deposit routes, caps, and funding for registrations"
 

@@ -27,9 +27,9 @@ even when both totals are read on-chain.
 
 Reads and event cursors use finalized Ethereum blocks. The first reading of a
 vault initializes its cursor; subsequent runs inspect every assets update since
-that cursor, including across monitoring gaps. Updates for the vaults in the
-yearn-envio config come from Envio; any other vault is read over RPC and
-triggers a one-time alert to add it to the indexer. Token transfers never serve as
+that cursor, including across monitoring gaps. Updates come from Envio, which
+watches the vaults in its config. Any other vault gets a one-time alert to add
+it to the indexer and keeps only the staleness check. Token transfers never serve as
 loss baselines. Cursors are keyed by vault address, so migrations start fresh.
 """
 
@@ -64,7 +64,6 @@ DROP_THRESHOLD = Decimal(Config.get_env("INFINIFI_L2_VAULT_DROP_THRESHOLD", "0.5
 INFLATE_THRESHOLD = Decimal(Config.get_env("INFINIFI_L2_VAULT_INFLATE_THRESHOLD", "0.2") or "0.2")
 MIN_VALUE = Decimal(Config.get_env("INFINIFI_L2_VAULT_MIN_VALUE", "10000") or "10000")
 STALE_HOURS = Config.get_env_int("INFINIFI_L2_VAULT_STALE_HOURS", 50)
-LOG_BLOCK_RANGE = 2000
 
 _HUB_ABI = [
     {
@@ -172,13 +171,10 @@ def _vault_update(log: dict) -> VaultUpdate:
 
 
 def fetch_updates(client: Web3Client, vault: str, from_block: int, to_block: int) -> list[VaultUpdate]:
-    """Read assets-update events, preserving execution order.
-
-    Indexed vaults are read from Envio. A vault missing from the indexer config
-    falls back to bounded ``eth_getLogs`` ranges until the config lists it.
+    """Read an indexed vault's assets-update events from Envio, in execution order.
 
     Args:
-        client: Ethereum RPC client.
+        client: Ethereum RPC client, used for receipts of indexed events.
         vault: Mainnet vault emitting the events.
         from_block: First block to inspect, inclusive.
         to_block: Last finalized block to inspect, inclusive.
@@ -186,15 +182,7 @@ def fetch_updates(client: Web3Client, vault: str, from_block: int, to_block: int
     Returns:
         Each update's booked before/after values in execution order.
     """
-    if to_checksum_address(vault) in INDEXED_OUTLAND_VAULTS:
-        return [_vault_update(log) for log in indexed_logs(client, vault, _VAULT_ABI, from_block, to_block)]
-    event = client.get_contract(vault, _VAULT_ABI).events.PortalUpdate()
-    updates = []
-    for start in range(from_block, to_block + 1, LOG_BLOCK_RANGE):
-        logs = event.get_logs(from_block=start, to_block=min(start + LOG_BLOCK_RANGE - 1, to_block))
-        for log in sorted(logs, key=lambda entry: (entry["blockNumber"], entry["logIndex"])):
-            updates.append(_vault_update(log))
-    return updates
+    return [_vault_update(log) for log in indexed_logs(client, vault, _VAULT_ABI, from_block, to_block)]
 
 
 def check_indexed_vaults(reports: list[VaultReport]) -> None:
@@ -208,8 +196,8 @@ def check_indexed_vaults(reports: list[VaultReport]) -> None:
     message = (
         "⚠️ *Infinifi Outland Vault Not Indexed*\n\n"
         f"PortalHub lists vaults that yearn-envio does not index:\n{lines}\n\n"
-        "Live alerts miss their assets updates. The hourly monitor reads them over RPC "
-        "until InfinifiOutlandVault in the yearn-envio config lists them."
+        "No monitor sees their assets updates, only their report staleness. Add them to "
+        "InfinifiOutlandVault in the yearn-envio config and to INDEXED_OUTLAND_VAULTS here."
     )
     check_unindexed(f"{PROTOCOL}_l2_vault_unindexed", [report.vault for report in missing], message)
 
@@ -312,10 +300,11 @@ def check_report(report: VaultReport, now: int, client: Web3Client, block_number
             f"Vault {report.vault}: cached block {previous_block} exceeds finalized block "
             f"{block_number}; check whether the Ethereum RPC is behind."
         )
-    # Live delivery owns only the vaults the indexer watches. The hourly scan keeps every other vault.
-    cutover = live_event_cutover_block() if report.vault in INDEXED_OUTLAND_VAULTS else None
+    cutover = live_event_cutover_block()
     scan_end = min(block_number, cutover - 1) if cutover else block_number
-    if previous_block < scan_end:
+    # Assets updates come from Envio. A vault outside the indexer config is reported by
+    # check_indexed_vaults; its cursor waits until the indexer lists it.
+    if report.vault in INDEXED_OUTLAND_VAULTS and previous_block < scan_end:
         if previous_block:
             for update in fetch_updates(client, report.vault, previous_block + 1, scan_end):
                 message = drop_message(report, update) or inflate_message(report, update)

@@ -86,7 +86,7 @@ The hourly monitor or live event stream sends MEDIUM alerts for booked updates. 
 - **Asset jump**: an executed `PortalUpdate` raises farm-share value by more than `INFINIFI_L2_VAULT_INFLATE_THRESHOLD` (default `0.2`) and at least the same minimum. The jump is a signal to investigate the report. OutlandVault computes the iUSD it mints separately from this asset change, so the increase is not itself a mint. A first report, with `oldAssets` of 0, is not an increase of an existing book.
 - **Stale report**: a vault holding at least the minimum value has had no assets update for more than `INFINIFI_L2_VAULT_STALE_HOURS` (default `50` hours for all chains, including Base and Monad). Base had three intervals of roughly 48h 22m–48h 32m between November 1–15, 2026; the shared 50-hour threshold allows for those observed intervals plus delivery, processing and finality delays.
 
-The hourly monitor discovers every registered chain from PortalHub, including Base (8453) and Monad (143). It reads assets updates for the vaults in the yearn-envio config from Envio. A vault PortalHub lists but the config does not, such as a new chain, gets a one-time MEDIUM alert to add it to the indexer. Until then the hourly monitor scans it over RPC, including after the live cutover. For Monad, it monitors the mainnet OutlandVault's processed reports and booked losses. It does not track individual CCIP accounting messages or CCTP USDC transfers through to completion.
+The hourly monitor discovers every registered chain from PortalHub, including Base (8453) and Monad (143). It reads assets updates for the vaults in the yearn-envio config from Envio. A vault PortalHub lists but the config does not, such as a new chain, gets a one-time MEDIUM alert to add it to the indexer config and to `INDEXED_OUTLAND_VAULTS`. Until then only its report staleness is checked: the monitors do not scan logs over RPC. For Monad, it monitors the mainnet OutlandVault's processed reports and booked losses. It does not track individual CCIP accounting messages or CCTP USDC transfers through to completion.
 
 This monitor reads only mainnet contracts. The API mismatch check was removed because outbound bridge transfers raise the mirrored L2 value before the assets reach L2 farms. On October 12, 2026, an $800,000 transfer produced a mismatch while CCTP awaited Ethereum finality. The API matched live Monad accounting before settlement and lagged after the funds arrived. Replacing the API with L2 RPC reads would still produce a temporary gap during settlement. A reliable cross-chain comparison would need to reconcile transfers in flight and snapshot timing. The reserves and allocation monitor in `main.py` still uses the API.
 
@@ -118,10 +118,11 @@ for the cutover boundary and rollback.
 
 ## PT-reUSD Maturity
 
-`pendle.py` reads farm `0xe9E44C0A68C49aDe51CdA5e027909C5996B5c71a`, which holds PT-reUSD maturing 10 December 2026. Before maturity it only stores `assets()`. After maturity:
+`pendle.py` reads farm `0xe9E44C0A68C49aDe51CdA5e027909C5996B5c71a`, which holds PT-reUSD maturing 10 December 2026. After maturity:
 
-- **Unwind loss**: HIGH alert, without emergency dispatch, if `assets()` falls by more than 1% and at least $10,000 after subtracting booked USDC or secondary-token withdrawals. The monitor reads the farm's `AssetsUpdated` logs between finalized samples only when the book falls after maturity. This also accounts for reUSD released from PT and withdrawn between samples.
 - **Still held**: MEDIUM alert if the farm's PT balance is still at least 1,000 tokens a week after maturity. reUSD redemption is KYC-gated, so USDC within that week is not expected. The alert fires once until the balance drops below that floor.
+
+TODO: a post-maturity unwind-loss check needs the farm's `AssetsUpdated` events to tell a loss from a booked withdrawal. yearn-envio does not index them, and the monitors do not scan logs over RPC, so that check does not run.
 
 All vault reads and event cursors use finalized Ethereum blocks. On the first run for a vault, the monitor initializes a cursor at the current finalized block without replaying historical losses. Later runs scan every `PortalUpdate` since that cursor in bounded block ranges. Cursors never expire, so monitoring gaps and a loss followed by recovery between runs do not hide a booked loss. The cursor advances only after event reads and loss alerts succeed. Alert dedupe for stale reports uses the 3h fresh window. Cursors are keyed by vault address, so a planned vault migration starts fresh.
 
@@ -137,7 +138,7 @@ It compares cached `totalSupply` deltas and alerts when the increase is above:
 
 Skipped share-price alerts keep their observed low and retry with one emergency event ID. A skipped seven-day liquidity alert keeps its streak and retries on the next qualifying reading.
 
-Hourly delta baselines expire after 3 hours and initialize from the next valid observation. The 10% coverage breach and the iUSD oracle breach re-arm after that same gap. The seven-day liquidity streak restarts when the latest reading is more than 3 hours old, so downtime does not count as time below 5% of TVL. siUSD share-price and PT-reUSD baselines do not expire. A redemption-pressure breach is cleared only when the API reports a pending amount.
+Hourly delta baselines expire after 3 hours and initialize from the next valid observation. The 10% coverage breach and the iUSD oracle breach re-arm after that same gap. The seven-day liquidity streak restarts when the latest reading is more than 3 hours old, so downtime does not count as time below 5% of TVL. The siUSD share-price baseline does not expire. A redemption-pressure breach is cleared only when the API reports a pending amount.
 
 ### Emergency dispatch
 
@@ -149,7 +150,7 @@ for siUSD collateral, except where a check sets `dispatch=False`:
 - **Backing per iUSD below 0.999** and **finalized iUSD oracle price below 1** (CRITICAL) dispatch cap reductions and reallocation.
 - **Loss-waterfall logs** and **live event notifications** reach Telegram without emergency dispatch.
 - **siUSD share price** (CRITICAL) dispatches only after a 1bp drawdown from the peak. A smaller decrease still alerts.
-- **Seven-day liquidity under 5% of TVL** (HIGH) and the **PT-reUSD unwind loss** (HIGH) do not dispatch.
+- **Seven-day liquidity under 5% of TVL** (HIGH) does not dispatch.
 - **L2 asset jump** (MEDIUM) does not dispatch. It asks for an investigation. The vault mints iUSD separately from the reported asset change.
 
 The dispatcher uses a per-destination cooldown for HIGH alerts. CRITICAL alerts bypass that cooldown. The dispatcher
