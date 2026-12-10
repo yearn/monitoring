@@ -26,11 +26,24 @@ ACCOUNTING = to_checksum_address("0x7A5C5dbA4fbD0e1e1A2eCDBe752fAe55f6E842B3")
 FARM_REGISTRY = to_checksum_address("0xF5f2718708f471e43968271956CC01aaA8c46119")
 LOCKING_CONTROLLER = to_checksum_address("0x1d95cC100D6Cd9C7BbDbD7Cb328d99b3D6037fF7")
 UNWINDING_MODULE = to_checksum_address("0x7092A43aE5407666C78dBEA657a1891f42b3dFcc")
+# The indexer watches PriceSet only on this oracle. A replaced oracle needs an indexer config edit.
 ORACLE_IUSD = to_checksum_address("0x8ABc952f91dB6695E765744ae340BC5eA4B344c1")
 REDEEM_CONTROLLER = to_checksum_address("0xCb1747E89a43DEdcF4A2b831a0D94859EFeC7601")
 CORE = to_checksum_address("0xF6d48735EcCf12bDC1DF2674b1ce3fcb3bD25490")
 EMERGENCY_WITHDRAWAL = to_checksum_address("0xa406aFC7967C63C5c454AD1f0e0dB9a761fe26e9")
 GATEWAY = to_checksum_address("0x3f04b65Ddbd87f9CE0A2e7Eb24d80e7fb87625b5")
+PORTAL_HUB = to_checksum_address("0x13025F34C1ec2A16bF68f3a3c4e986a3E85CED61")
+
+# yearn-envio#79 indexes InfiniFi risk events from this block. Its emitters are
+# the ones registered at the block before, hard-coded in the indexer config.
+INDEXED_EVENT_START_BLOCK = 26_594_127
+# OutlandVaults in the indexer config (Base, Monad). A new chain needs an indexer config edit.
+INDEXED_OUTLAND_VAULTS = frozenset(
+    {
+        to_checksum_address("0x4197F2ADFCe9fDeB36B02e96737Ddf646C841e45"),
+        to_checksum_address("0x77776F422B7EB0A95ccD35fBd088A5957D4408eA"),
+    }
+)
 
 # FarmRegistry farm types. 1 is instant-withdrawal farms.
 LIQUID_FARM_TYPE = 1
@@ -133,11 +146,14 @@ def chunk_ranges(start: int, end: int, size: int = LOG_BLOCK_RANGE) -> list[tupl
     return ranges
 
 
-def indexed_event_start_block() -> int | None:
-    """Return the Envio deployment's first indexed InfiniFi mainnet block."""
+def indexed_event_start_block() -> int:
+    """Return the first mainnet block the Envio deployment indexes for InfiniFi.
+
+    ``INFINIFI_EVENT_START_BLOCK`` overrides the block for a redeployed indexer.
+    """
     raw = os.getenv("INFINIFI_EVENT_START_BLOCK")
     if not raw:
-        return None
+        return INDEXED_EVENT_START_BLOCK
     block = int(raw)
     if block <= 0:
         raise ValueError("INFINIFI_EVENT_START_BLOCK must be positive")
@@ -151,9 +167,8 @@ def live_event_cutover_block() -> int | None:
     value = int(os.getenv("INFINIFI_LIVE_FROM_BLOCK", "0"))
     if value <= 0:
         raise ValueError("INFINIFI_LIVE_FROM_BLOCK must be positive for production delivery")
-    index_start = indexed_event_start_block()
-    if index_start is None or value < index_start:
-        raise ValueError("Set INFINIFI_EVENT_START_BLOCK to the Envio deployment block before live delivery")
+    if value < indexed_event_start_block():
+        raise ValueError("INFINIFI_LIVE_FROM_BLOCK must not precede the first indexed InfiniFi block")
     return value
 
 

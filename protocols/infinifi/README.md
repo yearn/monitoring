@@ -83,11 +83,12 @@ and are not part of the ratio.
 - **Wave**: HIGH alert, without emergency dispatch, when starts over the last
   7 days exceed 10% of junior (locked plus unwinding). Same once-per-breach rule.
 
-The cursor and open positions are stored together. The hourly monitor replays
-the lifecycle events from deployment on its first run. In live production,
-Envio supplies lifecycle events from the cutover block onward and the subscriber
-alerts at inclusion on large starts and waves that cross the threshold on a
-start. The hourly check still reads balances and computes the coverage floor.
+The cursor and open positions are stored together. The hourly monitor reads
+lifecycle events from Envio, which indexes them from block 26594127. On its
+first run it replays the earlier events from deployment over RPC, once. Starting
+the indexer's UnwindingModule at the deployment block would remove that RPC
+replay. In live production, the subscriber alerts at inclusion on large starts
+and waves that cross the threshold on a start from the cutover block onward. The hourly check still reads balances and computes the coverage floor.
 The first hourly run restores open positions and establishes a baseline.
 Live wave alerts can use pre-index starts from the seven-day lookback to assess
 a new crossing.
@@ -102,7 +103,7 @@ The hourly monitor or live event stream sends MEDIUM alerts for booked updates. 
 - **Asset jump**: an executed `PortalUpdate` raises farm-share value by more than `INFINIFI_L2_VAULT_INFLATE_THRESHOLD` (default `0.2`) and at least the same minimum. The jump is a signal to investigate the report. OutlandVault computes the iUSD it mints separately from this asset change, so the increase is not itself a mint. A first report, with `oldAssets` of 0, is not an increase of an existing book.
 - **Stale report**: a vault holding at least the minimum value has had no assets update for more than `INFINIFI_L2_VAULT_STALE_HOURS` (default `50` hours for all chains, including Base and Monad). Base had three intervals of roughly 48h 22m–48h 32m between November 1–15, 2026; the shared 50-hour threshold allows for those observed intervals plus delivery, processing and finality delays.
 
-The hourly monitor discovers every registered chain from PortalHub, including Base (8453) and Monad (143). For Monad, it monitors the mainnet OutlandVault's processed reports and booked losses. It does not track individual CCIP accounting messages or CCTP USDC transfers through to completion.
+The hourly monitor discovers every registered chain from PortalHub, including Base (8453) and Monad (143). It reads assets updates for the vaults in the yearn-envio config from Envio. A vault PortalHub lists but the config does not, such as a new chain, gets a one-time MEDIUM alert to add it to the indexer. Until then the hourly monitor scans it over RPC, including after the live cutover. For Monad, it monitors the mainnet OutlandVault's processed reports and booked losses. It does not track individual CCIP accounting messages or CCTP USDC transfers through to completion.
 
 This monitor reads only mainnet contracts. The API mismatch check was removed because outbound bridge transfers raise the mirrored L2 value before the assets reach L2 farms. On October 12, 2026, an $800,000 transfer produced a mismatch while CCTP awaited Ethereum finality. The API matched live Monad accounting before settlement and lagged after the funds arrived. Replacing the API with L2 RPC reads would still produce a temporary gap during settlement. A reliable cross-chain comparison would need to reconcile transfers in flight and snapshot timing. The reserves and allocation monitor in `main.py` still uses the API.
 
@@ -114,7 +115,9 @@ These checks detect booked losses, inflated assets updates, and stale reporting.
 
 - **Share price**: CRITICAL alert on any decrease of siUSD `convertToAssets(1e18)`. The baseline does not expire, so a drop during a monitoring gap is still reported. Emergency dispatch waits for a 1bp drawdown from the peak since the last dispatch, the same rule as the 3Jane PPS monitor. A smaller decrease still alerts.
 - **Loss events**: CRITICAL notification on nonzero `LossesApplied` (LockingController), `CriticalLoss` (UnwindingModule), and `VaultLoss` (siUSD). Emergency dispatch uses the finalized share-price and oracle checks. The hourly fallback records a cursor on its first run.
-- **iUSD oracle**: CRITICAL alert when the active iUSD oracle's `price()` is below 1e18. Yield sharing writes that price down only after the safety buffer, junior, and siUSD have absorbed the loss. The alert fires once per breach and re-arms after recovery or a monitoring gap over 3 hours.
+- **iUSD oracle**: CRITICAL alert when the active iUSD oracle's `price()` is below 1e18. Yield sharing writes that price down only after the safety buffer, junior, and siUSD have absorbed the loss. The alert fires once per breach and re-arms after recovery or a monitoring gap over 3 hours. If `Accounting.oracle(iUSD)` is no longer the oracle the indexer watches, a one-time MEDIUM alert asks for the yearn-envio config edit. Live below-par alerts stay off until then.
+
+The loss-event scan reads Envio rows and decodes each event from its transaction receipt, not from `eth_getLogs`.
 
 ## Live loss and Outland alerts
 
@@ -124,7 +127,7 @@ groups loss-waterfall and below-par oracle events by transaction. Outland update
 same drop and increase thresholds as the scheduled monitor. Reconciled reorgs can issue
 a correction for a previously delivered alert.
 
-After the indexer serves the new entity, add `infinifi` to `EVENT_SUBSCRIBER_STREAMS`.
+[yearn-envio#79](https://github.com/yearn/yearn-envio/pull/79) indexes the events from mainnet block 26594127. Add `infinifi` to `EVENT_SUBSCRIBER_STREAMS`.
 The default delivery mode is `shadow`, which sends to the internal errors chat when
 configured. `observe` records decisions only. Compare the live and scheduled results
 before enabling production. See the [subscriber runbook](../../deploy/runbook.md#infinifi-live-risk-alerts)

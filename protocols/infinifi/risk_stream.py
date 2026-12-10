@@ -7,10 +7,10 @@ from protocols.infinifi.common import (
     FARM_REGISTRY,
     GATEWAY,
     LOCKING_CONTROLLER,
+    PORTAL_HUB,
     SIUSD,
     UNWINDING_MODULE,
 )
-from protocols.infinifi.l2_vaults import PORTAL_HUB
 from utils.subscriber.stream import EventStream, StreamLabel, StreamScope
 
 INFINIFI_RISK_STREAM = EventStream(

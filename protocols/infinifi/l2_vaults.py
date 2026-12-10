@@ -27,7 +27,9 @@ even when both totals are read on-chain.
 
 Reads and event cursors use finalized Ethereum blocks. The first reading of a
 vault initializes its cursor; subsequent runs inspect every assets update since
-that cursor, including across monitoring gaps. Token transfers never serve as
+that cursor, including across monitoring gaps. Updates for the vaults in the
+yearn-envio config come from Envio; any other vault is read over RPC and
+triggers a one-time alert to add it to the indexer. Token transfers never serve as
 loss baselines. Cursors are keyed by vault address, so migrations start fresh.
 """
 
@@ -37,7 +39,8 @@ from decimal import Decimal
 
 from eth_utils import to_checksum_address
 
-from protocols.infinifi.common import live_event_cutover_block, transaction_hash
+from protocols.infinifi.common import INDEXED_OUTLAND_VAULTS, PORTAL_HUB, live_event_cutover_block, transaction_hash
+from protocols.infinifi.indexed import check_unindexed, indexed_logs
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.cache import (
     HOURLY_CACHE_STALE_AFTER_SECONDS,
@@ -49,12 +52,12 @@ from utils.cache import (
 from utils.chains import Chain
 from utils.config import Config
 from utils.logger import get_logger
+from utils.telegram import send_error_message
 from utils.web3_wrapper import ChainManager, Web3Client
 
 PROTOCOL = "infinifi"
 logger = get_logger(f"{PROTOCOL}.l2_vaults")
 
-PORTAL_HUB = "0x13025F34C1ec2A16bF68f3a3c4e986a3E85CED61"
 EXPLORER = "https://etherscan.io/address"
 
 DROP_THRESHOLD = Decimal(Config.get_env("INFINIFI_L2_VAULT_DROP_THRESHOLD", "0.5") or "0.5")
@@ -158,8 +161,21 @@ def fetch_reports(client: Web3Client, block_number: int) -> list[VaultReport]:
     return reports
 
 
+def _vault_update(log: dict) -> VaultUpdate:
+    args = log["args"]
+    return VaultUpdate(
+        int(args["timestamp"]),
+        Decimal(int(args["oldAssets"])) / Decimal(10**18),
+        Decimal(int(args["newAssets"])) / Decimal(10**18),
+        transaction_hash(log),
+    )
+
+
 def fetch_updates(client: Web3Client, vault: str, from_block: int, to_block: int) -> list[VaultUpdate]:
-    """Read assets-update events in bounded block ranges, preserving execution order.
+    """Read assets-update events, preserving execution order.
+
+    Indexed vaults are read from Envio. A vault missing from the indexer config
+    falls back to bounded ``eth_getLogs`` ranges until the config lists it.
 
     Args:
         client: Ethereum RPC client.
@@ -170,21 +186,32 @@ def fetch_updates(client: Web3Client, vault: str, from_block: int, to_block: int
     Returns:
         Each update's booked before/after values in execution order.
     """
+    if to_checksum_address(vault) in INDEXED_OUTLAND_VAULTS:
+        return [_vault_update(log) for log in indexed_logs(client, vault, _VAULT_ABI, from_block, to_block)]
     event = client.get_contract(vault, _VAULT_ABI).events.PortalUpdate()
     updates = []
     for start in range(from_block, to_block + 1, LOG_BLOCK_RANGE):
         logs = event.get_logs(from_block=start, to_block=min(start + LOG_BLOCK_RANGE - 1, to_block))
         for log in sorted(logs, key=lambda entry: (entry["blockNumber"], entry["logIndex"])):
-            args = log["args"]
-            updates.append(
-                VaultUpdate(
-                    int(args["timestamp"]),
-                    Decimal(int(args["oldAssets"])) / Decimal(10**18),
-                    Decimal(int(args["newAssets"])) / Decimal(10**18),
-                    transaction_hash(log),
-                )
-            )
+            updates.append(_vault_update(log))
     return updates
+
+
+def check_indexed_vaults(reports: list[VaultReport]) -> None:
+    """Alert once when PortalHub lists an OutlandVault the indexer does not watch.
+
+    Args:
+        reports: Every vault PortalHub lists at the finalized block.
+    """
+    missing = [report for report in reports if report.vault not in INDEXED_OUTLAND_VAULTS]
+    lines = "\n".join(f"- {_chain_name(report.chain_id)}: {_link(report.vault)}" for report in missing)
+    message = (
+        "⚠️ *Infinifi Outland Vault Not Indexed*\n\n"
+        f"PortalHub lists vaults that yearn-envio does not index:\n{lines}\n\n"
+        "Live alerts miss their assets updates. The hourly monitor reads them over RPC "
+        "until InfinifiOutlandVault in the yearn-envio config lists them."
+    )
+    check_unindexed(f"{PROTOCOL}_l2_vault_unindexed", [report.vault for report in missing], message)
 
 
 def drop_message(report: VaultReport, update: VaultUpdate) -> str | None:
@@ -285,7 +312,8 @@ def check_report(report: VaultReport, now: int, client: Web3Client, block_number
             f"Vault {report.vault}: cached block {previous_block} exceeds finalized block "
             f"{block_number}; check whether the Ethereum RPC is behind."
         )
-    cutover = live_event_cutover_block()
+    # Live delivery owns only the vaults the indexer watches. The hourly scan keeps every other vault.
+    cutover = live_event_cutover_block() if report.vault in INDEXED_OUTLAND_VAULTS else None
     scan_end = min(block_number, cutover - 1) if cutover else block_number
     if previous_block < scan_end:
         if previous_block:
@@ -302,7 +330,13 @@ def main() -> None:
     client = ChainManager.get_client(Chain.MAINNET)
     block_number = int(client.eth.get_block("finalized")["number"])
     now = int(datetime.now(UTC).timestamp())
-    for report in fetch_reports(client, block_number):
+    reports = fetch_reports(client, block_number)
+    try:
+        check_indexed_vaults(reports)
+    except Exception as error:
+        logger.error("Outland indexer coverage check failed: %s", error)
+        send_error_message(f"Infinifi Outland indexer coverage check failed: {error}", PROTOCOL)
+    for report in reports:
         logger.info(
             "L2 vault %s %s: %s USD, last update %s",
             _chain_name(report.chain_id),

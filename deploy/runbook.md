@@ -372,29 +372,32 @@ is killed and restarted. `Restart=always` also covers a crash, after which
 
 ### InfiniFi live risk alerts
 
-In the `yearn-envio` checkout, run `node bin/prepare-infinifi.mjs` with
-`ENVIO_RPC_URL_ETHEREUM` set when preparing the indexer deployment. Put the
-four settings it prints into the Envio indexer environment. This seeds currently
-registered emitters and sets the first indexed block to the one after the
-snapshot. Keep the settings stable across restarts.
+[yearn-envio#79](https://github.com/yearn/yearn-envio/pull/79) indexes
+`InfinifiRiskEvent` from mainnet block 26594127, the default for
+`INFINIFI_EVENT_START_BLOCK`. Set that variable only if the indexer is redeployed
+with another start block. The indexer config hard-codes the emitters at block
+26594126 and registers later maturity escrows from `FarmsAdded`. A new Outland
+vault or a replaced iUSD oracle needs a config edit there. The hourly jobs send
+a one-time alert when either happens. The hourly loss, Outland, junior, custody
+and access scans read their events from Envio. An Outland vault missing from the
+config falls back to an RPC scan, and the junior first run replays the history
+before the index over RPC once.
 
-Copy `INFINIFI_EVENT_START_BLOCK` to the shared monitoring service environment.
-Once the indexer is processing new blocks, add `infinifi` to
-`EVENT_SUBSCRIBER_STREAMS` and restart `monitoring-timelock-subscriber`.
-In `INFINIFI_LIVE_DELIVERY=shadow`, use the subscriber's `health` and
-`report` for the `infinifi` stream to verify transport, checkpoint progress,
-and pending deliveries.
+Add `infinifi` to the existing `EVENT_SUBSCRIBER_STREAMS` list and restart
+`monitoring-timelock-subscriber`. In `INFINIFI_LIVE_DELIVERY=shadow`, use the
+subscriber's `health` and `report` for the `infinifi` stream to verify
+transport, checkpoint progress, and pending deliveries.
 
 For production, retain the shadow inbox and choose a future mainnet cutover
 block at or after the first indexed block. Set `INFINIFI_LIVE_DELIVERY=production`
 and `INFINIFI_LIVE_FROM_BLOCK=<cutover block>`, then restart the subscriber and
 scheduled runner before cutover. The scheduled event alerts cover blocks below
-the cutover. The live consumer starts at the cutover with independent shadow
-and production delivery state. Hourly state checks continue, including the
-finalized PPS and iUSD oracle emergency rules. Inclusion notifications have
-emergency dispatch disabled. The rolling seven-day unwind and 48-hour escrow
-freshness checks can read the portion of their lookbacks before the index starts
-to establish a baseline.
+the cutover, plus every block for an Outland vault the indexer does not watch.
+The live consumer starts at the cutover with independent shadow and production
+delivery state. Hourly state checks continue, including the finalized PPS and
+iUSD oracle emergency rules. Inclusion notifications have emergency dispatch
+disabled. The rolling seven-day unwind check reads the part of its lookback
+before the index starts over RPC, which stops once the index is seven days old.
 
 To return delivery to the hourly scans, set the shared mode to `shadow`
 and restart both units. The parked cursors catch up through the live interval,
