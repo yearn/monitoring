@@ -525,7 +525,7 @@ def live_unwind_message(client: Web3Client, event_row: dict, log: dict) -> str |
     block = int(event_row["blockNumber"])
     index = int(event_row["logIndex"])
     cutoff = timestamp - WAVE_SECONDS
-    index_start = indexed_event_start_block() or UNWINDING_DEPLOY_BLOCK
+    index_start = indexed_event_start_block()
     history = indexed_positions(index_start, block, cutoff)
     previous = sum(
         int(row["amount"])
@@ -534,6 +534,7 @@ def live_unwind_message(client: Web3Client, event_row: dict, log: dict) -> str |
     )
     # Ethereum can produce at most one block per slot. Load only the part of the
     # seven-day lookback before Envio starts, solely to compute a new crossing.
+    # This RPC read stops once the index is seven days old.
     lookback_start = max(UNWINDING_DEPLOY_BLOCK, block - WAVE_SECONDS // MAINNET_SLOT_SECONDS)
     if lookback_start < index_start:
         contract = client.get_contract(UNWINDING_MODULE, _UNWIND_ABI)
@@ -778,13 +779,25 @@ def sync_positions(client: Web3Client, state: JuniorState, block_number: int) ->
             "check whether the Ethereum RPC is behind."
         )
     start_block = state.cursor + 1 if state.cursor else UNWINDING_DEPLOY_BLOCK
+    index_start = indexed_event_start_block()
     cutover = live_event_cutover_block()
-    fallback_end = min(block_number, cutover - 1) if cutover else block_number
-    opened = apply_logs(state, fetch_logs(client, start_block, fallback_end)) if start_block <= fallback_end else []
-    if cutover and block_number >= cutover and start_block <= block_number:
-        rows = indexed_positions(max(start_block, cutover), block_number)
+    opened: list[tuple[str, Start]] = []
+    # TODO: yearn-envio indexes UnwindingModule only from index_start, so rebuilding
+    # positions from deployment still needs eth_getLogs. That happens once, on the
+    # first run. Starting InfinifiUnwindingModule at UNWINDING_DEPLOY_BLOCK in the
+    # yearn-envio config would let this read Envio only.
+    rpc_end = min(block_number, index_start - 1)
+    if start_block <= rpc_end:
+        opened = apply_logs(state, fetch_logs(client, start_block, rpc_end))
+    first_indexed = max(start_block, index_start)
+    if first_indexed <= block_number:
         names = {"UnwindingStarted", "UnwindingCanceled", "Withdrawal"}
-        apply_logs(state, [indexed_unwind_log(row) for row in rows if row["eventName"] in names])
+        rows = [row for row in indexed_positions(first_indexed, block_number) if row["eventName"] in names]
+        # Starts from the live cutover on are alerted at inclusion by the subscriber.
+        before = [row for row in rows if not cutover or int(row["blockNumber"]) < cutover]
+        after = [row for row in rows if cutover and int(row["blockNumber"]) >= cutover]
+        opened += apply_logs(state, [indexed_unwind_log(row) for row in before])
+        apply_logs(state, [indexed_unwind_log(row) for row in after])
     state.cursor = block_number
     return opened
 

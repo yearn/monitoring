@@ -89,6 +89,17 @@ def test_coverage_below_ten_percent_alerts_once(reserve_state: dict[str, Any]) -
     assert "Free iUSD: $50,000,000.00" in alert.message
 
 
+def test_skipped_coverage_alert_is_sent_again(reserve_state: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(liquidity, "send_alert", lambda _alert: False)
+    check_liquid_coverage(_snapshot("4000000"))
+    assert reserve_state["values"][liquidity._COVERAGE_KEY] == 0
+
+    monkeypatch.setattr(liquidity, "send_alert", lambda alert: reserve_state["alerts"].append(alert) or True)
+    check_liquid_coverage(_snapshot("4000000"))
+    assert len(reserve_state["alerts"]) == 1
+    assert reserve_state["values"][liquidity._COVERAGE_KEY] == 1
+
+
 def test_coverage_at_ten_percent_is_quiet(reserve_state: dict[str, Any]) -> None:
     check_liquid_coverage(_snapshot("5000000"))
     assert reserve_state["alerts"] == []

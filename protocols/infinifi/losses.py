@@ -12,6 +12,8 @@ import json
 from datetime import UTC, datetime
 from uuid import uuid4
 
+from eth_utils import to_checksum_address
+
 from protocols.infinifi.common import (
     ACCOUNTING,
     IUSD,
@@ -21,13 +23,13 @@ from protocols.infinifi.common import (
     UNWINDING_MODULE,
     WAD,
     address_link,
-    chunk_ranges,
     event,
     live_event_cutover_block,
     transaction_hash,
     tx_link,
     view,
 )
+from protocols.infinifi.indexed import check_unindexed, indexed_logs
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.cache import (
     HOURLY_CACHE_STALE_AFTER_SECONDS,
@@ -53,6 +55,7 @@ _PPS_KEY = f"{PROTOCOL}_siusd_pps"
 _PPS_PEAK_KEY = f"{PROTOCOL}_siusd_pps_peak"
 _PPS_PENDING_KEY = f"{PROTOCOL}_siusd_pps_pending"
 _ORACLE_KEY = f"{PROTOCOL}_iusd_oracle_breach"
+_ORACLE_INDEXED_KEY = f"{PROTOCOL}_iusd_oracle_unindexed"
 
 _SIUSD_ABI = [
     view("convertToAssets", ["uint256"], ["uint256"]),
@@ -147,8 +150,26 @@ def check_oracle_price(price: int, block_number: int, oracle: str = ORACLE_IUSD)
             "Yield sharing writes this price down only after the safety buffer, junior, and siUSD "
             "have taken the loss."
         )
-        send_alert(Alert(AlertSeverity.CRITICAL, message, PROTOCOL))
+        if not send_alert(Alert(AlertSeverity.CRITICAL, message, PROTOCOL)):
+            raise RuntimeError("Telegram skipped the iUSD oracle alert")
     write_last_value_with_timestamp_to_file(cache_filename, _ORACLE_KEY, 1 if breached else 0)
+
+
+def check_indexed_oracle(oracle: str) -> None:
+    """Alert once when Accounting uses an iUSD oracle the indexer does not watch.
+
+    Args:
+        oracle: Active iUSD oracle from ``Accounting.oracle(iUSD)``.
+    """
+    missing = [] if to_checksum_address(oracle) == ORACLE_IUSD else [to_checksum_address(oracle)]
+    message = (
+        "⚠️ *Infinifi iUSD Oracle Not Indexed*\n\n"
+        f"Accounting now uses iUSD oracle {address_link(oracle)}, but yearn-envio indexes "
+        f"PriceSet only on {address_link(ORACLE_IUSD)}.\n\n"
+        "Live below-par oracle alerts are off until InfinifiPriceOracle in the yearn-envio config "
+        "lists the new oracle. The hourly oracle price check still runs."
+    )
+    check_unindexed(_ORACLE_INDEXED_KEY, missing, message)
 
 
 def _loss_message(title: str, detail: str, contract: str, log: dict) -> str:
@@ -203,10 +224,10 @@ def loss_alert(contract: str, log: dict) -> str | None:
 
 
 def fetch_logs(client: Web3Client, address: str, abi: list[dict], from_block: int, to_block: int) -> list[dict]:
-    """Read one contract's events in bounded ranges, in execution order.
+    """Read one contract's indexed events, in execution order.
 
     Args:
-        client: Ethereum RPC client.
+        client: Ethereum RPC client, used for receipts of indexed events.
         address: Contract that emits the events.
         abi: ABI containing the events to decode.
         from_block: First block, inclusive.
@@ -215,15 +236,7 @@ def fetch_logs(client: Web3Client, address: str, abi: list[dict], from_block: in
     Returns:
         Decoded logs sorted by block and log index.
     """
-    contract = client.get_contract(address, abi)
-    # Every event in the ABI. web3 exposes them as attributes named after the event.
-    names = [item["name"] for item in abi if item.get("type") == "event"]
-    logs: list[dict] = []
-    for start, end in chunk_ranges(from_block, to_block):
-        for name in names:
-            logs.extend(getattr(contract.events, name)().get_logs(from_block=start, to_block=end))
-    logs.sort(key=lambda entry: (entry["blockNumber"], entry["logIndex"]))
-    return logs
+    return indexed_logs(client, address, abi, from_block, to_block)
 
 
 def scan_contract(client: Web3Client, address: str, abi: list[dict], block_number: int) -> None:
@@ -278,6 +291,7 @@ def main() -> None:
             client.get_contract(oracle, _ORACLE_ABI).functions.price().call(block_identifier=block_number)
         )
         check_oracle_price(oracle_price, block_number, oracle)
+        check_indexed_oracle(oracle)
     except Exception as error:
         send_error_message(f"Infinifi iUSD oracle check failed at block {block_number}: {error}", PROTOCOL)
 
