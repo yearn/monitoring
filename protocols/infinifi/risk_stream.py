@@ -1,7 +1,6 @@
 """Envio scope for the InfiniFi loss, oracle and Outland event stream."""
 
-from protocols.infinifi.common import ACCOUNTING, LOCKING_CONTROLLER, SIUSD, UNWINDING_MODULE
-from protocols.infinifi.l2_vaults import PORTAL_HUB
+from protocols.infinifi.common import ACCOUNTING, LOCKING_CONTROLLER, PORTAL_HUB, SIUSD, UNWINDING_MODULE
 from utils.subscriber.stream import EventStream, StreamLabel, StreamScope
 
 INFINIFI_RISK_STREAM = EventStream(

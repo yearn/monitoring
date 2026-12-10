@@ -18,7 +18,9 @@ from protocols.infinifi.l2_vaults import (
 )
 from utils.chains import Chain
 
-VAULT = "0x4197F2ADFCe9fDeB36B02e96737Ddf646C841e45"
+# Not in the indexer config, so the hourly monitor reads it over RPC.
+VAULT = "0x2222222222222222222222222222222222222222"
+INDEXED_VAULT = "0x4197F2ADFCe9fDeB36B02e96737Ddf646C841e45"
 NOW = 1_791_000_000
 HOUR = 3600
 BLOCK = 10000
@@ -280,6 +282,65 @@ class TestCheckReport(unittest.TestCase):
         self.assertIn("Report Stale", send.call_args.args[0].message)
 
 
+class TestIndexerCoverage(unittest.TestCase):
+    CURSOR_KEY = f"infinifi_l2_vault_update_block_{INDEXED_VAULT.lower()}"
+
+    def _env(self) -> dict[str, str]:
+        return {
+            "INFINIFI_LIVE_DELIVERY": "production",
+            "INFINIFI_LIVE_FROM_BLOCK": str(BLOCK - 100),
+            "INFINIFI_EVENT_START_BLOCK": "1",
+        }
+
+    def test_indexed_vault_reads_envio_up_to_the_cutover(self) -> None:
+        cache = _Cache(NOW)
+        cache.set(self.CURSOR_KEY, BLOCK - 300, HOUR)
+        client = MagicMock()
+        report = VaultReport(8453, INDEXED_VAULT, Decimal("0"), NOW)
+        with (
+            patch.dict("os.environ", self._env()),
+            patch.object(l2_vaults, "indexed_logs", return_value=[_event("50000", "0", BLOCK - 200)]) as indexed,
+            patch.object(l2_vaults, "get_last_value_for_key_from_file", side_effect=cache.last),
+            patch.object(l2_vaults, "get_fresh_last_value_for_key_from_file", side_effect=cache.fresh),
+            patch.object(l2_vaults, "write_last_value_with_timestamp_to_file", side_effect=cache.write),
+            patch.object(l2_vaults, "send_alert") as send,
+        ):
+            check_report(report, NOW, client, BLOCK)
+        indexed.assert_called_once_with(client, INDEXED_VAULT, l2_vaults._VAULT_ABI, BLOCK - 299, BLOCK - 101)
+        client.get_contract.return_value.events.PortalUpdate.return_value.get_logs.assert_not_called()
+        self.assertIn("Value Drop", send.call_args.args[0].message)
+        self.assertEqual(cache.values[self.CURSOR_KEY], BLOCK - 101)
+
+    def test_unindexed_vault_keeps_the_hourly_scan_after_cutover(self) -> None:
+        cache = _Cache(NOW)
+        key = f"infinifi_l2_vault_update_block_{VAULT.lower()}"
+        cache.set(key, BLOCK - 300, HOUR)
+        client = MagicMock()
+        client.get_contract.return_value.events.PortalUpdate.return_value.get_logs.return_value = [
+            _event("50000", "0", BLOCK - 50)
+        ]
+        with (
+            patch.dict("os.environ", self._env()),
+            patch.object(l2_vaults, "get_last_value_for_key_from_file", side_effect=cache.last),
+            patch.object(l2_vaults, "get_fresh_last_value_for_key_from_file", side_effect=cache.fresh),
+            patch.object(l2_vaults, "write_last_value_with_timestamp_to_file", side_effect=cache.write),
+            patch.object(l2_vaults, "send_alert") as send,
+        ):
+            check_report(_report("0"), NOW, client, BLOCK)
+        self.assertIn("Value Drop", send.call_args.args[0].message)
+        self.assertEqual(cache.values[key], BLOCK)
+
+    def test_unindexed_vaults_are_named_once(self) -> None:
+        reports = [_report("1", chain_id=8453), VaultReport(8453, INDEXED_VAULT, Decimal("1"), NOW)]
+        with patch.object(l2_vaults, "check_unindexed") as check:
+            l2_vaults.check_indexed_vaults(reports)
+        key, missing, message = check.call_args.args
+        self.assertEqual(key, "infinifi_l2_vault_unindexed")
+        self.assertEqual(missing, [VAULT])
+        self.assertIn(f"[{VAULT}](https://etherscan.io/address/{VAULT})", message)
+        self.assertIn("InfinifiOutlandVault", message)
+
+
 class TestMain(unittest.TestCase):
     @patch.object(l2_vaults.ChainManager, "get_client")
     @patch("requests.sessions.Session.request")
@@ -305,9 +366,12 @@ class TestMain(unittest.TestCase):
             patch.object(l2_vaults, "get_fresh_last_value_for_key_from_file", side_effect=cache.fresh),
             patch.object(l2_vaults, "write_last_value_with_timestamp_to_file", side_effect=cache.write),
             patch.object(l2_vaults, "send_alert") as send,
+            patch.object(l2_vaults, "check_unindexed") as unindexed,
         ):
             clock.now.return_value = datetime.fromtimestamp(NOW, UTC)
             l2_vaults.main()
+
+        self.assertEqual(unindexed.call_args.args[1], [VAULT])
 
         get_client.assert_called_once_with(Chain.MAINNET)
         client.eth.get_block.assert_called_once_with("finalized")

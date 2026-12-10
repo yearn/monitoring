@@ -183,9 +183,11 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
         last = int(
             get_fresh_last_value_for_key_from_file(cache_filename, _COVERAGE_KEY, HOURLY_CACHE_STALE_AFTER_SECONDS)
         )
+        latched = breached
         if breached and last == 0:
-            send_alert(Alert(AlertSeverity.HIGH, _coverage_message(snapshot, coverage), PROTOCOL))
-        write_last_value_with_timestamp_to_file(cache_filename, _COVERAGE_KEY, 1 if breached else 0)
+            # A skipped alert leaves the latch open, so the next run sends it again.
+            latched = send_alert(Alert(AlertSeverity.HIGH, _coverage_message(snapshot, coverage), PROTOCOL))
+        write_last_value_with_timestamp_to_file(cache_filename, _COVERAGE_KEY, 1 if latched else 0)
 
     below_tvl = snapshot.tvl_usd > 0 and snapshot.liquidity_usd < snapshot.tvl_usd * TVL_RATIO_MIN
     since = int(get_last_value_for_key_from_file(cache_filename, _TVL_SINCE_KEY) or 0)

@@ -37,6 +37,7 @@ def test_retry_restart_grouping_and_reorg(tmp_path: Path, monkeypatch) -> None:
     """Skipped delivery survives restart and each included transaction alerts once."""
     monkeypatch.setenv("INFINIFI_LIVE_DELIVERY", "production")
     monkeypatch.setenv("INFINIFI_LIVE_FROM_BLOCK", "100")
+    monkeypatch.setenv("INFINIFI_EVENT_START_BLOCK", "100")
     inbox = EventInbox(INFINIFI_RISK_STREAM, str(tmp_path / "inbox.db"))
     now = 1200.0
     build = MagicMock(return_value=Alert(AlertSeverity.CRITICAL, "waterfall", "infinifi", dispatch=False))
