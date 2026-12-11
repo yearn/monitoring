@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from protocols.infinifi.common import SIUSD, WAD
-from protocols.infinifi.live_risk import LiveRiskConsumer, _waterfall_messages
+from protocols.infinifi.live_risk import LiveRiskConsumer, _waterfall_messages, build_risk_alert
 from protocols.infinifi.risk_stream import INFINIFI_RISK_STREAM, infinifi_risk_scope
 from protocols.timelock.event_subscriber import parse_streams
 from utils.alert import Alert, AlertSeverity
@@ -64,6 +64,40 @@ def test_retry_restart_grouping_and_reorg(tmp_path: Path, monkeypatch) -> None:
     assert sender.call_args.args[0].dispatch is False
     assert make().process_once() == 0
     assert sender.call_count == 3
+
+
+def test_non_alert_event_is_not_a_waterfall(monkeypatch) -> None:
+    """An indexed log outside the alert set must not read a receipt or page the waterfall."""
+
+    def fail(_chain: object) -> None:
+        raise AssertionError("receipt read")
+
+    monkeypatch.setattr("protocols.infinifi.live_risk.ChainManager.get_client", fail)
+    assert build_risk_alert(_event(100, 6, "UnwindingCanceled")) is None
+    assert build_risk_alert(_event(100, 7, "TotalAssetsUpdated")) is None
+
+
+def test_siusd_pause_is_not_replayed_as_the_loss_waterfall(monkeypatch) -> None:
+    """A pause in a loss transaction keeps its own page and does not rebuild the waterfall."""
+    client = MagicMock()
+    client.eth.get_transaction_receipt.return_value = {"blockHash": bytes.fromhex(f"{100:064x}"), "logs": []}
+    monkeypatch.setattr("protocols.infinifi.live_risk.ChainManager.get_client", lambda _chain: client)
+    log = {
+        "event": "Paused",
+        "logIndex": 4,
+        "address": SIUSD,
+        "args": {"account": SIUSD},
+        "transactionHash": bytes.fromhex("ab" * 32),
+    }
+    monkeypatch.setattr("protocols.infinifi.live_risk.indexed_log", lambda *_args: log)
+
+    alert = build_risk_alert(_event(100, 4, "Paused"))
+
+    assert alert is not None
+    assert "siUSD Vault Withdrawals Paused" in alert.message
+    assert "Loss" not in alert.message
+    assert alert.dispatch is False
+    client.get_contract.assert_not_called()
 
 
 def test_waterfall_ignores_zero_vault_loss_and_checks_emitter() -> None:

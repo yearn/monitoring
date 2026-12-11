@@ -59,9 +59,12 @@ CREATE TABLE IF NOT EXISTS infinifi_live_decisions (
 )
 """
 
-# Only loss waterfall legs share a transaction-level alert.
+# Only loss waterfall legs share a transaction-level alert. CallSuccess stays
+# per router so one router's cash movement does not close another's decision.
+_WATERFALL_EVENTS = frozenset({"LossesApplied", "CriticalLoss", "VaultLoss", "PriceSet"})
+_WATERFALL_SQL = ", ".join(f"'{name}'" for name in sorted(_WATERFALL_EVENTS))
 _EVENT_GROUP = (
-    "CASE WHEN e.event_name IN ('LossesApplied', 'CriticalLoss', 'VaultLoss', 'PriceSet') "
+    f"CASE WHEN e.event_name IN ({_WATERFALL_SQL}) "
     "THEN 'waterfall' WHEN e.event_name = 'CallSuccess' "
     "THEN 'router:' || lower(json_extract(e.payload_json, '$.contractAddress')) ELSE e.event_id END"
 )
@@ -75,14 +78,8 @@ _ACCESS_EVENTS = {
 _ALERT_EVENTS = (
     frozenset(_ACCESS_EVENTS)
     | frozenset(escrow._CASH_EVENTS)
-    | {
-        "LossesApplied",
-        "CriticalLoss",
-        "VaultLoss",
-        "PriceSet",
-        "PortalUpdate",
-        "UnwindingStarted",
-    }
+    | _WATERFALL_EVENTS
+    | {"PortalUpdate", "UnwindingStarted"}
 )
 _INCLUSION_NOTE = "Observed at block inclusion. Finality pending."
 _AlertSource = Callable[[dict[str, Any]], Alert | None]
@@ -151,7 +148,11 @@ def _waterfall_messages(client: Web3Client, receipt: Any, event: dict[str, Any])
 
 
 def build_risk_alert(event: dict[str, Any]) -> Alert | None:
-    """Check receipt provenance and render an inclusion-time alert with dispatch disabled."""
+    """Check receipt provenance and render an inclusion-time alert with dispatch disabled.
+
+    A pause, cash movement, or other indexed log in a loss transaction keeps its
+    own alert. It does not rebuild the waterfall page.
+    """
     name = event["eventName"]
     if name not in _ALERT_EVENTS:
         return None
@@ -183,9 +184,11 @@ def build_risk_alert(event: dict[str, Any]) -> Alert | None:
     elif name == "PortalUpdate":
         message = _outland_message(client, receipt, event)
         severity = AlertSeverity.MEDIUM
-    else:
+    elif name in _WATERFALL_EVENTS:
         message = "\n\n".join(_waterfall_messages(client, receipt, event))
         severity = AlertSeverity.CRITICAL
+    else:
+        return None
     if not message:
         return None
     return Alert(severity, f"{message}\n\n{_INCLUSION_NOTE}", "infinifi", dispatch=False)

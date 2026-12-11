@@ -104,9 +104,8 @@ def test_recovered_share_price_still_notifies_without_dispatch(monkeypatch) -> N
     assert state[losses._PPS_PENDING_KEY] == "0"
 
 
-def test_oracle_below_par_alerts_once_until_recovery(monkeypatch) -> None:
-    state: dict[str, object] = {}
-    alerts: list = []
+def _patch_loss_cache(monkeypatch, state: dict[str, object]) -> None:
+    monkeypatch.setattr(losses, "get_last_value_for_key_from_file", lambda _f, key: state.get(key, 0))
     monkeypatch.setattr(
         losses,
         "get_fresh_last_value_for_key_from_file",
@@ -115,6 +114,12 @@ def test_oracle_below_par_alerts_once_until_recovery(monkeypatch) -> None:
     monkeypatch.setattr(
         losses, "write_last_value_with_timestamp_to_file", lambda _f, key, value: state.__setitem__(key, value)
     )
+
+
+def test_oracle_below_par_alerts_once_until_recovery(monkeypatch) -> None:
+    state: dict[str, object] = {}
+    alerts: list = []
+    _patch_loss_cache(monkeypatch, state)
     monkeypatch.setattr(losses, "send_alert", lambda alert: alerts.append(alert) or True)
 
     losses.check_oracle_price(WAD - 1, 10)
@@ -125,6 +130,27 @@ def test_oracle_below_par_alerts_once_until_recovery(monkeypatch) -> None:
     assert len(alerts) == 2
     assert "below 1" in alerts[0].message
     assert alerts[0].severity == AlertSeverity.CRITICAL
+    assert alerts[0].dispatch_id and alerts[0].dispatch_id != alerts[1].dispatch_id
+    assert state[losses._ORACLE_DISPATCH_KEY] == 0
+
+
+def test_skipped_oracle_alert_reuses_one_dispatch_id(monkeypatch) -> None:
+    state: dict[str, object] = {}
+    _patch_loss_cache(monkeypatch, state)
+    send = MagicMock(side_effect=[False, True])
+    monkeypatch.setattr(losses, "send_alert", send)
+
+    with pytest.raises(RuntimeError, match="Telegram skipped the iUSD oracle alert"):
+        losses.check_oracle_price(WAD - 1, 10)
+    assert losses._ORACLE_KEY not in state
+    first = send.call_args.args[0]
+    assert first.dispatch is True and first.dispatch_id
+
+    losses.check_oracle_price(WAD - 1, 11)
+    retry = send.call_args.args[0]
+    assert retry.dispatch_id == first.dispatch_id
+    assert state[losses._ORACLE_KEY] == 1
+    assert state[losses._ORACLE_DISPATCH_KEY] == 0
 
 
 def test_loss_events_name_the_waterfall_step() -> None:

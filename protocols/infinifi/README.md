@@ -33,7 +33,7 @@ Live delivery begins at the Envio cutover. Scheduled state checks continue.
 | Area | What triggers an alert |
 | --- | --- |
 | Backing and price | iUSD backing below 0.999, iUSD oracle below $1, or any siUSD share-price drop. |
-| Liquidity and redemptions | Withdrawable liquidity falls below 10% of free iUSD (supply outside locks and unwinds), or below 5% of TVL for seven days. Unfunded redemptions exceed 80% of liquidity (any demand at zero liquidity), or the on-chain queue or funded claims are nonempty. |
+| Liquidity and redemptions | Withdrawable liquidity falls below 10% of free iUSD (supply outside locks and unwinds), or below 5% of TVL for seven days. Unfunded redemptions exceed 80% of liquidity (any demand at zero liquidity), or the on-chain queue or funded claims are nonempty. A liquid farm whose asset is not USDC, USDT, DAI, or USDS and that still holds liquidity is excluded and named on the errors channel. Coverage and redemption pressure do not emergency-dispatch while that sum is only a lower bound. |
 | Junior cover | Four-week slashable junior falls below 30% of the RWA book or 50% of the largest issuer's book. |
 | Supply and allocation | iUSD supply grows over 5%, an eligible farm's allocation moves over 30%, or a farm with zero previous allocation rises above 3% of TVL. |
 | Escrow and Outland | Router accounting or tracked position-token balances fall, a funded escrow goes over 48 hours without a book report, an Outland report is stale over 50 hours, or a watched escrow's book diverges from its issuer price. |
@@ -126,7 +126,9 @@ The loss-event scan reads Envio rows and decodes each event from its transaction
 
 The continuous subscriber uses Envio's `InfinifiRiskEvent` stream with WebSocket delivery,
 HTTP reconciliation and a durable SQLite inbox. It validates the receipt's block hash and
-groups loss-waterfall and below-par oracle events by transaction. Outland updates use the
+groups loss-waterfall and below-par oracle events by transaction. Another indexed
+event in that transaction, such as siUSD `Paused`, is not paged again as the same
+waterfall. Outland updates use the
 same drop and increase thresholds as the scheduled monitor. Reconciled reorgs can issue
 a correction for a previously delivered alert.
 
@@ -156,7 +158,7 @@ It compares cached `totalSupply` deltas and alerts when the increase is above:
 
 ## Cache Freshness
 
-Skipped share-price alerts keep their observed low and retry with one emergency event ID. A skipped seven-day liquidity alert keeps its streak and retries on the next qualifying reading.
+Skipped share-price, 10% coverage, and below-par oracle alerts retry with one emergency event ID, so a missed Telegram send does not open a second withdrawal after the destination cooldown. A skipped seven-day liquidity alert keeps its streak and retries on the next qualifying reading. It does not dispatch.
 
 Hourly delta baselines expire after 3 hours and initialize from the next valid observation. The 10% coverage breach and the iUSD oracle breach re-arm after that same gap. The seven-day liquidity streak restarts when the latest reading is more than 3 hours old, so downtime does not count as time below 5% of TVL. The siUSD share-price baseline does not expire. A redemption-pressure breach clears after a successful on-chain reading within the limit.
 

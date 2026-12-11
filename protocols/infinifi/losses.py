@@ -55,6 +55,7 @@ _PPS_KEY = f"{PROTOCOL}_siusd_pps"
 _PPS_PEAK_KEY = f"{PROTOCOL}_siusd_pps_peak"
 _PPS_PENDING_KEY = f"{PROTOCOL}_siusd_pps_pending"
 _ORACLE_KEY = f"{PROTOCOL}_iusd_oracle_breach"
+_ORACLE_DISPATCH_KEY = f"{PROTOCOL}_iusd_oracle_dispatch_id"
 _ORACLE_INDEXED_KEY = f"{PROTOCOL}_iusd_oracle_unindexed"
 
 _SIUSD_ABI = [
@@ -72,6 +73,23 @@ _ORACLE_ABI = [
 
 def _pps(raw: int) -> str:
     return f"{raw / WAD:.8f}"
+
+
+def _reuse_dispatch_id(key: str) -> str:
+    """Return the emergency id stored for this breach, creating it before the send."""
+    stored = get_last_value_for_key_from_file(cache_filename, key)
+    if isinstance(stored, str) and stored not in {"", "0"}:
+        return stored
+    dispatch_id = uuid4().hex
+    write_last_value_with_timestamp_to_file(cache_filename, key, dispatch_id)
+    return dispatch_id
+
+
+def _clear_dispatch_id(key: str) -> None:
+    """Drop a stored emergency id once the breach is delivered or has recovered."""
+    stored = get_last_value_for_key_from_file(cache_filename, key)
+    if isinstance(stored, str) and stored not in {"", "0"}:
+        write_last_value_with_timestamp_to_file(cache_filename, key, 0)
 
 
 def check_share_price(current: int) -> None:
@@ -133,6 +151,9 @@ def check_share_price(current: int) -> None:
 def check_oracle_price(price: int, block_number: int, oracle: str = ORACLE_IUSD) -> None:
     """Alert when the iUSD oracle is below one dollar.
 
+    A skipped Telegram send leaves the breach unlatched and retries with the
+    same emergency id. Recovery drops that id so the next breach can dispatch.
+
     Args:
         price: Active iUSD oracle's price as an 18-decimal integer.
         block_number: Block the price was read at.
@@ -150,8 +171,12 @@ def check_oracle_price(price: int, block_number: int, oracle: str = ORACLE_IUSD)
             "Yield sharing writes this price down only after the safety buffer, junior, and siUSD "
             "have taken the loss."
         )
-        if not send_alert(Alert(AlertSeverity.CRITICAL, message, PROTOCOL)):
+        dispatch_id = _reuse_dispatch_id(_ORACLE_DISPATCH_KEY)
+        if not send_alert(Alert(AlertSeverity.CRITICAL, message, PROTOCOL, dispatch_id=dispatch_id)):
             raise RuntimeError("Telegram skipped the iUSD oracle alert")
+        _clear_dispatch_id(_ORACLE_DISPATCH_KEY)
+    elif not breached:
+        _clear_dispatch_id(_ORACLE_DISPATCH_KEY)
     write_last_value_with_timestamp_to_file(cache_filename, _ORACLE_KEY, 1 if breached else 0)
 
 
