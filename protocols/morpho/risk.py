@@ -27,6 +27,7 @@ MARKETS_RISK_1 = {
         "0xab04bdfbeef6de62e3020d44710d6461eccfb901b9659f866844805fca115f2f",  # cbBTC/WBTC -> lltv 94.5%, oracle: MetaOracleDeviationTimelock — primary fixed 1:1 cbBTC/WBTC (price 1e36); backup MorphoChainlinkOracleV2 Chainlink cbBTC/USD and Chainlink BTC/USD.
         "0x34377fc4f617c51818e92c79df31ff270c6a91bc94ad32e367fdf59b9f4ac5dd",  # weETH/USDC -> lltv 77%, oracle: weETH/ETH exchange-rate adapter (weETH.getRate()) + Chainlink ETH/USD; Morpho dummy quote feed (USDC = $1).
         "0xf6a056627a51e511ec7f48332421432ea6971fc148d8f3c451e14ea108026549",  # LBTC/WBTC -> lltv 94.5%, oracle: readstone exchange rate LBTC/BTC and chainlink WBTC/BTC
+        "0xb7843fe78e7e7fd3106a1b939645367967d1f986c2e45edb8932ad1896450877",  # XAUT/USDT -> lltv 77%, oracle: Chainlink XAUT/USD and Chainlink USDT/USD. -> usdt and xaut have same issuer we trust them both
     ],
     Chain.BASE: [
         "0x7fc498ddcb7707d6f85f6dc81f61edb6dc8d7f1b47a83b55808904790564929a",  # cbETH/EURC -> lltv 86%, oracle: Chainlink cbETH/ETH and Chainlink ETH/USD and Chainlink EURC/USD.
@@ -76,7 +77,6 @@ MARKETS_RISK_1 = {
         "0xbb4fb94ca819744df6a8f3932fffad47d31e8d76d3c48216878295c4cf588caf",  # weETH/vbUSDT -> lltv 86%, oracle: RedStone weETH/ETH fundamental price, Chainlink ETH/USD and Chainlink USDT/USD.
         "0x0a8f3fd0965bfa6e94339cca629bec6ddac99f697ac74d808aa2d9f2c46b5f68",  # weETH/vbUSDT -> lltv 86%, oracle: Chainlink weETH/ETH, Chainlink ETH/USD and Chainlink USDT/USD.
         "0x80e60fe453223b0f84a567724f88190bef708420d24397157067d424429783e9",  # avKAT/KAT -> llt 77%, oracle ERC4626 avKAT/KAT vault rate
-        "0xb7843fe78e7e7fd3106a1b939645367967d1f986c2e45edb8932ad1896450877",  # XAUT/USDT -> lltv 77%, oracle: Chainlink XAUT/USD and Chainlink USDT/USD. -> usdt and xaut have same issuer we trust them both
     ],
 }
 
@@ -305,9 +305,9 @@ MIN_VAULT_ASSETS_USD = 10_000
 
 
 def get_market_allocation_threshold(market_risk_level: int, vault_risk_level: int) -> float:
-    """Return the maximum allocation for a market/vault risk-tier pair."""
+    """Return the maximum allocation for a market/vault risk-tier pair with small buffer."""
     adjusted_risk = max(1, market_risk_level - (vault_risk_level - 1))
-    return ALLOCATION_TIERS[adjusted_risk]
+    return ALLOCATION_TIERS[adjusted_risk] * 1.0001
 
 
 def _build_market_risk_levels() -> dict[tuple[Chain, str], int]:
