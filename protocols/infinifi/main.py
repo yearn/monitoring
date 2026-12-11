@@ -256,7 +256,19 @@ def main():
         onchain_liquidity: float | None = None
         try:
             snapshot = fetch_liquid_snapshot(client, supply_block_number)
-            onchain_liquidity = float(snapshot.liquidity_usd)
+            if snapshot.unpriced:
+                send_error_message(
+                    "Infinifi liquid snapshot excluded farms with an unknown asset: "
+                    + "; ".join(snapshot.unpriced)
+                    + ". Their liquidity is not priced as dollars. Coverage and redemption "
+                    "pressure will not emergency-dispatch while the sum is only a lower bound.",
+                    PROTOCOL,
+                )
+                # Redemption pressure uses this sum as the denominator. An undercount
+                # can only raise the ratio, so leave an open breach unchanged.
+                onchain_liquidity = None
+            else:
+                onchain_liquidity = float(snapshot.liquidity_usd)
             logger.info(
                 "Withdrawable liquidity: $%s (%.2f%% of free iUSD)",
                 f"{snapshot.liquidity_usd:,.2f}",

@@ -2,8 +2,8 @@
 
 Farm liquidity and escrow book values are denominated in the farm's asset
 token. Every funded farm today uses USDC, so a unit of that token is one
-dollar. A liquid or escrow farm whose asset is not one of these stables is
-refused rather than priced as if it were.
+dollar. A farm whose asset is not one of these stables is left out of a
+liquidity sum rather than priced as if it were.
 """
 
 import os

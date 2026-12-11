@@ -12,6 +12,7 @@ risk review.
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from uuid import uuid4
 
 from protocols.infinifi.common import (
     ACCOUNTING,
@@ -46,6 +47,7 @@ TVL_RATIO_MIN = Decimal("0.05")
 TVL_RATIO_DURATION_SECONDS = 7 * 24 * 60 * 60
 
 _COVERAGE_KEY = f"{PROTOCOL}_liquid_coverage_breach"
+_COVERAGE_DISPATCH_KEY = f"{PROTOCOL}_liquid_coverage_dispatch_id"
 _TVL_SINCE_KEY = f"{PROTOCOL}_liquid_tvl_below_since"
 _TVL_SEEN_KEY = f"{PROTOCOL}_liquid_tvl_below_seen"
 _TVL_BREACH_KEY = f"{PROTOCOL}_liquid_tvl_breach"
@@ -69,6 +71,9 @@ class LiquidSnapshot:
     free_supply_usd: Decimal
     tvl_usd: Decimal
     block_number: int
+    # Farms with nonzero liquidity whose asset is not a known USD stable.
+    # Their tokens are not counted, so liquidity_usd is a lower bound.
+    unpriced: tuple[str, ...] = ()
 
     @property
     def coverage(self) -> Decimal | None:
@@ -86,15 +91,15 @@ def fetch_liquid_snapshot(client: Web3Client, block_number: int) -> LiquidSnapsh
         block_number: Block used for every read.
 
     Returns:
-        Liquidity, free iUSD supply, and accounting TVL in dollars.
-
-    Raises:
-        ValueError: A liquid farm's asset is not a known USD stable. Pricing it
-            at one dollar would make the coverage figure meaningless.
+        Liquidity, free iUSD supply, and accounting TVL in dollars. Farms whose
+        asset is not a known USD stable are omitted from the sum and named on
+        ``unpriced`` when they still hold liquidity. A zero balance is ignored,
+        so one unknown asset cannot hide the other farms' withdrawable liquidity.
     """
     registry = client.get_contract(FARM_REGISTRY, _REGISTRY_ABI)
     farms = registry.functions.getTypeFarms(LIQUID_FARM_TYPE).call(block_identifier=block_number)
     liquidity = Decimal(0)
+    unpriced: list[str] = []
     for farm in farms:
         farm_contract = client.get_contract(farm, _FARM_ABI)
         raw_liquidity = int(farm_contract.functions.liquidity().call(block_identifier=block_number))
@@ -102,10 +107,9 @@ def fetch_liquid_snapshot(client: Web3Client, block_number: int) -> LiquidSnapsh
         token = client.get_contract(asset, _ERC20_ABI)
         symbol = str(token.functions.symbol().call(block_identifier=block_number))
         if symbol not in USD_STABLE_SYMBOLS:
-            raise ValueError(
-                f"Liquid farm {farm} asset {symbol} ({asset}) is not a known USD stable; "
-                "refusing to treat its liquidity as dollars"
-            )
+            if raw_liquidity > 0:
+                unpriced.append(f"{symbol} farm {farm} asset {asset}")
+            continue
         decimals = int(token.functions.decimals().call(block_identifier=block_number))
         liquidity += token_amount(raw_liquidity, decimals)
 
@@ -120,7 +124,25 @@ def fetch_liquid_snapshot(client: Web3Client, block_number: int) -> LiquidSnapsh
         free_supply_usd=token_amount(supply - locked - unwinding, 18),
         tvl_usd=token_amount(tvl, 18),
         block_number=block_number,
+        unpriced=tuple(unpriced),
     )
+
+
+def _reuse_dispatch_id(key: str) -> str:
+    """Return the emergency id stored for this breach, creating it before the send."""
+    stored = get_last_value_for_key_from_file(cache_filename, key)
+    if isinstance(stored, str) and stored not in {"", "0"}:
+        return stored
+    dispatch_id = uuid4().hex
+    write_last_value_with_timestamp_to_file(cache_filename, key, dispatch_id)
+    return dispatch_id
+
+
+def _clear_dispatch_id(key: str) -> None:
+    """Drop a stored emergency id once the breach is delivered or has recovered."""
+    stored = get_last_value_for_key_from_file(cache_filename, key)
+    if isinstance(stored, str) and stored not in {"", "0"}:
+        write_last_value_with_timestamp_to_file(cache_filename, key, 0)
 
 
 def _coverage_message(snapshot: LiquidSnapshot, coverage: Decimal) -> str:
@@ -154,10 +176,15 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
     """Alert when withdrawable liquidity fails either coverage line.
 
     The 10% free-iUSD line alerts once per breach and re-arms after recovery or
-    a monitoring gap. The 5%-of-TVL line alerts once the breach has been observed
-    for seven days of readings at most three hours apart, and stays quiet until
-    liquidity recovers. A longer gap restarts that clock. It does not
-    emergency-dispatch: a week of thin liquidity is a reassessment, not a confirmed loss.
+    a monitoring gap. A skipped Telegram send leaves that latch open and retries
+    with the same emergency id, so a failed delivery does not open a second
+    withdrawal after the destination cooldown. The 5%-of-TVL line alerts once the
+    breach has been observed for seven days of readings at most three hours apart,
+    and stays quiet until liquidity recovers. A longer gap restarts that clock.
+    It does not emergency-dispatch: a week of thin liquidity is a reassessment,
+    not a confirmed loss. An unpriced farm makes the liquidity figure a lower
+    bound, so a low reading is not dispatched and does not latch; a healthy
+    lower bound still clears an open coverage breach.
 
     Args:
         snapshot: Liquidity, free supply, and TVL from one block.
@@ -172,6 +199,12 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
             "Infinifi free iUSD supply is zero; liquid coverage check skipped",
             PROTOCOL,
         )
+    elif snapshot.unpriced and coverage >= COVERAGE_MIN:
+        # Excluded liquidity can only raise coverage, so this lower bound is healthy.
+        write_last_value_with_timestamp_to_file(cache_filename, _COVERAGE_KEY, 0)
+        _clear_dispatch_id(_COVERAGE_DISPATCH_KEY)
+    elif snapshot.unpriced:
+        logger.warning("Liquid coverage left unchanged; unpriced farms: %s", "; ".join(snapshot.unpriced))
     else:
         logger.info(
             "Liquid coverage %.2f%% ($%s / $%s free iUSD)",
@@ -185,9 +218,24 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
         )
         latched = breached
         if breached and last == 0:
-            # A skipped alert leaves the latch open, so the next run sends it again.
-            latched = send_alert(Alert(AlertSeverity.HIGH, _coverage_message(snapshot, coverage), PROTOCOL))
+            # A skipped alert leaves the latch open and reuses this emergency id.
+            dispatch_id = _reuse_dispatch_id(_COVERAGE_DISPATCH_KEY)
+            latched = send_alert(
+                Alert(
+                    AlertSeverity.HIGH,
+                    _coverage_message(snapshot, coverage),
+                    PROTOCOL,
+                    dispatch_id=dispatch_id,
+                )
+            )
+            if latched:
+                _clear_dispatch_id(_COVERAGE_DISPATCH_KEY)
+        elif not breached:
+            _clear_dispatch_id(_COVERAGE_DISPATCH_KEY)
         write_last_value_with_timestamp_to_file(cache_filename, _COVERAGE_KEY, 1 if latched else 0)
+
+    if snapshot.unpriced:
+        return
 
     below_tvl = snapshot.tvl_usd > 0 and snapshot.liquidity_usd < snapshot.tvl_usd * TVL_RATIO_MIN
     since = int(get_last_value_for_key_from_file(cache_filename, _TVL_SINCE_KEY) or 0)
