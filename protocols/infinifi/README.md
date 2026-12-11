@@ -158,7 +158,7 @@ It compares cached `totalSupply` deltas and alerts when the increase is above:
 
 ## Cache Freshness
 
-Skipped share-price, 10% coverage, and below-par oracle alerts retry with one emergency event ID, so a missed Telegram send does not open a second withdrawal after the destination cooldown. A skipped seven-day liquidity alert keeps its streak and retries on the next qualifying reading. It does not dispatch.
+Skipped share-price, 10% coverage, below-par oracle, backing, and redemption-pressure alerts retry with one emergency event ID, so a missed Telegram send does not open a second withdrawal after the destination cooldown. A skipped seven-day liquidity alert keeps its streak and retries on the next qualifying reading. It does not dispatch.
 
 Hourly delta baselines expire after 3 hours and initialize from the next valid observation. The 10% coverage breach and the iUSD oracle breach re-arm after that same gap. The seven-day liquidity streak restarts when the latest reading is more than 3 hours old, so downtime does not count as time below 5% of TVL. The siUSD share-price baseline does not expire. A redemption-pressure breach clears after a successful on-chain reading within the limit.
 

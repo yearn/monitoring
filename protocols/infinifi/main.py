@@ -1,5 +1,6 @@
 from decimal import Decimal
 from math import isfinite
+from uuid import uuid4
 
 from web3 import Web3
 
@@ -82,17 +83,41 @@ def parse_amount(value: object) -> float | None:
     return amount if isfinite(amount) and amount >= 0 else None
 
 
+def _reuse_dispatch_id(cache_key: str) -> str:
+    """Return the emergency id stored for this breach, creating it before the send."""
+    key = f"{cache_key}_dispatch_id"
+    stored = get_last_value_for_key_from_file(cache_filename, key)
+    if isinstance(stored, str) and stored not in {"", "0"}:
+        return stored
+    dispatch_id = uuid4().hex
+    write_last_value_with_timestamp_to_file(cache_filename, key, dispatch_id)
+    return dispatch_id
+
+
+def _clear_dispatch_id(cache_key: str) -> None:
+    """Drop a stored emergency id once the breach is delivered or has recovered."""
+    key = f"{cache_key}_dispatch_id"
+    stored = get_last_value_for_key_from_file(cache_filename, key)
+    if isinstance(stored, str) and stored not in {"", "0"}:
+        write_last_value_with_timestamp_to_file(cache_filename, key, 0)
+
+
 def send_breach_alert_once(cache_key, alert_message, severity=AlertSeverity.HIGH):
+    """Alert once per breach, retrying a skipped Telegram send with the same emergency id."""
     last_state = int(
         get_fresh_last_value_for_key_from_file(cache_filename, cache_key, HOURLY_CACHE_STALE_AFTER_SECONDS)
     )
-    if last_state == 0 and not send_alert(Alert(severity, alert_message, PROTOCOL)):
-        return
+    if last_state == 0:
+        dispatch_id = _reuse_dispatch_id(cache_key)
+        if not send_alert(Alert(severity, alert_message, PROTOCOL, dispatch_id=dispatch_id)):
+            return
+        _clear_dispatch_id(cache_key)
     write_last_value_with_timestamp_to_file(cache_filename, cache_key, 1)
 
 
 def clear_breach_state(cache_key):
     write_last_value_with_timestamp_to_file(cache_filename, cache_key, 0)
+    _clear_dispatch_id(cache_key)
 
 
 def _format_iusd_units(raw_value: int) -> Decimal:

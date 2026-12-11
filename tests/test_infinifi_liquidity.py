@@ -348,6 +348,33 @@ def test_infinifi_backing_uses_same_block_accounting_not_lagging_api_tvl(
     assert reserve_state["values"][f"{infinifi.PROTOCOL}_backing_per_iusd_breach"] == 0
 
 
+def test_skipped_backing_alert_reuses_one_dispatch_id(
+    monkeypatch: pytest.MonkeyPatch, reserve_state: dict[str, Any]
+) -> None:
+    sent: list = []
+
+    def send(alert: object) -> bool:
+        sent.append(alert)
+        return len(sent) > 1
+
+    monkeypatch.setattr(infinifi, "send_alert", send)
+    key = f"{infinifi.PROTOCOL}_backing_per_iusd_breach"
+    run_main(monkeypatch, {}, onchain_assets=99_800_000 * 10**18)
+    assert reserve_state["values"].get(key, 0) == 0
+    assert sent[0].severity == AlertSeverity.CRITICAL
+    assert sent[0].dispatch is True and sent[0].dispatch_id
+
+    run_main(monkeypatch, {}, onchain_assets=99_800_000 * 10**18)
+    assert sent[1].dispatch_id == sent[0].dispatch_id
+    assert reserve_state["values"][key] == 1
+    assert reserve_state["values"][f"{key}_dispatch_id"] == 0
+
+    run_main(monkeypatch, {}, onchain_assets=100_000_000 * 10**18)
+    assert reserve_state["values"][key] == 0
+    assert reserve_state["values"][f"{key}_dispatch_id"] == 0
+    assert len(sent) == 2
+
+
 def test_infinifi_backing_below_threshold_alerts_critical(
     monkeypatch: pytest.MonkeyPatch, reserve_state: dict[str, Any]
 ) -> None:
