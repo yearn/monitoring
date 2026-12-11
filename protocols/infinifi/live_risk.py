@@ -57,10 +57,9 @@ CREATE TABLE IF NOT EXISTS infinifi_live_decisions (
 """
 
 # Only loss waterfall legs share a transaction-level alert.
-_EVENT_GROUP = (
-    "CASE WHEN e.event_name IN ('LossesApplied', 'CriticalLoss', 'VaultLoss', 'PriceSet') "
-    "THEN 'waterfall' ELSE e.event_id END"
-)
+_WATERFALL_EVENTS = frozenset({"LossesApplied", "CriticalLoss", "VaultLoss", "PriceSet"})
+_WATERFALL_SQL = ", ".join(f"'{name}'" for name in sorted(_WATERFALL_EVENTS))
+_EVENT_GROUP = f"CASE WHEN e.event_name IN ({_WATERFALL_SQL}) THEN 'waterfall' ELSE e.event_id END"
 _AlertSource = Callable[[dict[str, Any]], Alert | None]
 _Publisher = Callable[[Alert, str], bool]
 
@@ -138,14 +137,19 @@ def _waterfall_messages(client: Web3Client, receipt: Any, event: dict[str, Any])
 
 
 def build_risk_alert(event: dict[str, Any]) -> Alert | None:
-    """Check receipt provenance and render an inclusion-time alert with dispatch disabled."""
+    """Check receipt provenance and render an inclusion-time alert with dispatch disabled.
+
+    Events outside the loss waterfall, an unwind start, and an Outland update
+    are recorded without a page. A pause or other log in the same transaction
+    must not rebuild the waterfall alert.
+    """
+    name = event["eventName"]
+    if name not in _WATERFALL_EVENTS | {"UnwindingStarted", "PortalUpdate"}:
+        return None
     client = ChainManager.get_client(Chain.MAINNET)
     receipt = client.eth.get_transaction_receipt(event["transactionHash"])
     if bytes(receipt["blockHash"]).hex() != event["blockHash"].lower().removeprefix("0x"):
         raise ValueError("RPC and Envio disagree on the transaction block hash")
-    name = event["eventName"]
-    if name in {"UnwindingCanceled", "Withdrawal"}:
-        return None
     if name == "UnwindingStarted":
         if event["contractAddress"].lower() != UNWINDING_MODULE.lower():
             return None

@@ -109,7 +109,9 @@ The loss-event scan reads Envio rows and decodes each event from its transaction
 
 The continuous subscriber uses Envio's `InfinifiRiskEvent` stream with WebSocket delivery,
 HTTP reconciliation and a durable SQLite inbox. It validates the receipt's block hash and
-groups loss-waterfall and below-par oracle events by transaction. Outland updates use the
+groups loss-waterfall and below-par oracle events by transaction. Another indexed
+event in that transaction, such as siUSD `Paused`, is not paged again as the same
+waterfall. Outland updates use the
 same drop and increase thresholds as the scheduled monitor. Reconciled reorgs can issue
 a correction for a previously delivered alert.
 
