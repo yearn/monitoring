@@ -13,7 +13,6 @@ name-matched "safe farm" list is not used.
 """
 
 import json
-import os
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -32,13 +31,15 @@ from protocols.infinifi.common import (
     event,
     indexed_event_start_block,
     live_event_cutover_block,
+    require_delivery,
     token_amount,
     tx_link,
     usd,
     view,
 )
+from protocols.infinifi.indexed import fetch_indexed_rows
 from protocols.infinifi.risk_stream import INFINIFI_RISK_STREAM
-from utils.alert import Alert, AlertSeverity, send_alert
+from utils.alert import Alert, AlertSeverity
 from utils.cache import (
     HOURLY_CACHE_STALE_AFTER_SECONDS,
     cache_filename,
@@ -48,7 +49,6 @@ from utils.cache import (
 )
 from utils.chains import Chain
 from utils.logger import get_logger
-from utils.subscriber.envio import EnvioQueryError, fetch_chain_heads, fetch_range, http_poster
 from utils.telegram import send_error_message
 from utils.web3_wrapper import ChainManager, Web3Client
 
@@ -454,12 +454,7 @@ def decode_state(raw: object) -> JuniorState:
 
 def indexed_positions(from_block: int, to_block: int, since: int | None = None) -> list[dict]:
     """Read unwinding history from Envio once it has indexed the requested block."""
-    post = http_poster(os.environ["ENVIO_GRAPHQL_URL"])
-    head = fetch_chain_heads(post).get(1)
-    if head is None or head.latest_processed_block < to_block:
-        raise EnvioQueryError(f"InfiniFi unwinding history has not reached block {to_block}")
-    rows, _ = fetch_range(post, _UNWIND_STREAM, 1, {UNWINDING_MODULE}, from_block - 1, to_block, 500, 60, since)
-    return rows
+    return fetch_indexed_rows({UNWINDING_MODULE}, from_block, to_block, _UNWIND_STREAM, since)
 
 
 def indexed_unwind_log(row: dict) -> dict:
@@ -564,16 +559,21 @@ def _asset_usd(client: Web3Client, farm_contract: Any, block_number: int) -> Dec
     return token_amount(raw, decimals)
 
 
-def read_books(client: Web3Client, block_number: int) -> tuple[list[EscrowBook], Decimal]:
-    """Split maturity farms into funded RWA escrows and everything else.
+def read_books(
+    client: Web3Client, block_number: int, *, include_empty: bool = False
+) -> tuple[list[EscrowBook], Decimal]:
+    """Split maturity farms into RWA escrows and everything else.
 
     Args:
         client: Ethereum RPC client.
         block_number: Block to read at.
+        include_empty: When True, escrow farms with a zero book are included.
+            The junior floor leaves them out. The escrow event scan keeps them
+            so a book that falls to zero is still watched.
 
     Returns:
-        Funded escrow farms, and the booked assets of maturity farms that have
-        no escrow. A farm whose ``escrow()`` reverts is in the second group.
+        Escrow farms, and the booked assets of maturity farms that have no
+        escrow. A farm whose ``escrow()`` reverts is in the second group.
 
     Raises:
         ValueError: An escrow farm's asset is not a known USD stable, or its
@@ -594,7 +594,7 @@ def read_books(client: Web3Client, block_number: int) -> tuple[list[EscrowBook],
                 logger.warning("Skipping maturity farm %s: %s", farm, error)
             continue
         book = _asset_usd(client, farm_contract, block_number)
-        if book > 0:
+        if book > 0 or include_empty:
             books.append(EscrowBook(to_checksum_address(farm), escrow, book))
     return books, secondary
 
@@ -693,12 +693,6 @@ def check_floor(
     rwa_message, issuer_message = _line_messages(floor_usd, rwa_book, issuers, secondary_usd, when, untracked_usd)
     _latch_breach(_FLOOR_RWA_KEY, rwa_message)
     _latch_breach(_FLOOR_ISSUER_KEY, issuer_message)
-
-
-def require_delivery(alert: Alert) -> None:
-    """Leave the cursor or latch available for retry when delivery is skipped."""
-    if not send_alert(alert):
-        raise RuntimeError("Telegram skipped the InfiniFi junior alert")
 
 
 def check_flights(opened: list[tuple[str, Start]], starts: list[Start], junior_wei: int, now: int) -> None:

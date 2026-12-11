@@ -10,9 +10,11 @@ from typing import Any
 from eth_utils import keccak, to_checksum_address
 from web3.logs import DISCARD
 
-from protocols.infinifi import junior, l2_vaults, losses
+from protocols.infinifi import access, escrow, junior, l2_vaults, losses
 from protocols.infinifi.common import (
     ACCOUNTING,
+    CORE,
+    EMERGENCY_WITHDRAWAL,
     IUSD,
     LOCKING_CONTROLLER,
     SIUSD,
@@ -24,6 +26,7 @@ from protocols.infinifi.common import (
     tx_link,
     view,
 )
+from protocols.infinifi.indexed import indexed_log
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.chains import Chain
 from utils.logger import get_logger
@@ -56,23 +59,31 @@ CREATE TABLE IF NOT EXISTS infinifi_live_decisions (
 )
 """
 
-# Only loss waterfall legs share a transaction-level alert.
+# Only loss waterfall legs share a transaction-level alert. CallSuccess stays
+# per router so one router's cash movement does not close another's decision.
 _WATERFALL_EVENTS = frozenset({"LossesApplied", "CriticalLoss", "VaultLoss", "PriceSet"})
 _WATERFALL_SQL = ", ".join(f"'{name}'" for name in sorted(_WATERFALL_EVENTS))
-_EVENT_GROUP = f"CASE WHEN e.event_name IN ({_WATERFALL_SQL}) THEN 'waterfall' ELSE e.event_id END"
+_EVENT_GROUP = (
+    f"CASE WHEN e.event_name IN ({_WATERFALL_SQL}) "
+    "THEN 'waterfall' WHEN e.event_name = 'CallSuccess' "
+    "THEN 'router:' || lower(json_extract(e.payload_json, '$.contractAddress')) ELSE e.event_id END"
+)
+_ACCESS_EVENTS = {
+    "RoleGranted": ((CORE,), access._ROLE_ABI),
+    "RoleRevoked": ((CORE,), access._ROLE_ABI),
+    "Paused": (access.WITHDRAWAL_PAUSE_CONTRACTS, access._PAUSE_ABI),
+    "Unpaused": (access.WITHDRAWAL_PAUSE_CONTRACTS, access._PAUSE_ABI),
+    "EmergencyWithdraw": ((EMERGENCY_WITHDRAWAL,), access._EMERGENCY_ABI),
+}
+_ALERT_EVENTS = (
+    frozenset(_ACCESS_EVENTS)
+    | frozenset(escrow._CASH_EVENTS)
+    | _WATERFALL_EVENTS
+    | {"PortalUpdate", "UnwindingStarted"}
+)
+_INCLUSION_NOTE = "Observed at block inclusion. Finality pending."
 _AlertSource = Callable[[dict[str, Any]], Alert | None]
 _Publisher = Callable[[Alert, str], bool]
-
-
-def indexed_log(client: Web3Client, receipt: Any, event: dict[str, Any], abi: list[dict]) -> dict:
-    """Decode the exact emitter and log index reported by Envio from a canonical receipt."""
-    address = to_checksum_address(event["contractAddress"])
-    contract = client.get_contract(address, abi)
-    logs = getattr(contract.events, event["eventName"])().process_receipt(receipt, errors=DISCARD)
-    for log in logs:
-        if int(log["logIndex"]) == int(event["logIndex"]) and log["address"].lower() == address.lower():
-            return dict(log)
-    raise ValueError(f"RPC receipt does not contain indexed {event['eventName']}")
 
 
 def _outland_message(client: Web3Client, receipt: Any, event: dict[str, Any]) -> str | None:
@@ -139,19 +150,33 @@ def _waterfall_messages(client: Web3Client, receipt: Any, event: dict[str, Any])
 def build_risk_alert(event: dict[str, Any]) -> Alert | None:
     """Check receipt provenance and render an inclusion-time alert with dispatch disabled.
 
-    Events outside the loss waterfall, an unwind start, and an Outland update
-    are recorded without a page. A pause or other log in the same transaction
-    must not rebuild the waterfall alert.
+    A pause, cash movement, or other indexed log in a loss transaction keeps its
+    own alert. It does not rebuild the waterfall page.
     """
     name = event["eventName"]
-    if name not in _WATERFALL_EVENTS | {"UnwindingStarted", "PortalUpdate"}:
+    if name not in _ALERT_EVENTS:
+        return None
+    address = to_checksum_address(event["contractAddress"])
+    access_source = _ACCESS_EVENTS.get(name)
+    if access_source and address not in access_source[0]:
         return None
     client = ChainManager.get_client(Chain.MAINNET)
     receipt = client.eth.get_transaction_receipt(event["transactionHash"])
     if bytes(receipt["blockHash"]).hex() != event["blockHash"].lower().removeprefix("0x"):
         raise ValueError("RPC and Envio disagree on the transaction block hash")
+
+    if access_source:
+        log = indexed_log(client, receipt, event, access_source[1])
+        if alert := access.build_access_alert(client, address, log):
+            return Alert(alert.severity, f"{alert.message}\n\n{_INCLUSION_NOTE}", "infinifi", dispatch=False)
+        return None
+    if name in escrow._CASH_EVENTS:
+        log = indexed_log(client, receipt, event, escrow._ESCROW_ABI)
+        if alert := escrow.build_custody_alert(client, address, log, receipt):
+            return Alert(alert.severity, f"{alert.message}\n\n{_INCLUSION_NOTE}", "infinifi", dispatch=False)
+        return None
     if name == "UnwindingStarted":
-        if event["contractAddress"].lower() != UNWINDING_MODULE.lower():
+        if address != UNWINDING_MODULE:
             return None
         log = indexed_log(client, receipt, event, junior._UNWIND_ABI)
         message = junior.live_unwind_message(client, event, log)
@@ -159,12 +184,14 @@ def build_risk_alert(event: dict[str, Any]) -> Alert | None:
     elif name == "PortalUpdate":
         message = _outland_message(client, receipt, event)
         severity = AlertSeverity.MEDIUM
-    else:
+    elif name in _WATERFALL_EVENTS:
         message = "\n\n".join(_waterfall_messages(client, receipt, event))
         severity = AlertSeverity.CRITICAL
+    else:
+        return None
     if not message:
         return None
-    return Alert(severity, f"{message}\n\nObserved at block inclusion. Finality pending.", "infinifi", dispatch=False)
+    return Alert(severity, f"{message}\n\n{_INCLUSION_NOTE}", "infinifi", dispatch=False)
 
 
 def _publish(alert: Alert, mode: str) -> bool:
