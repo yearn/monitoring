@@ -13,7 +13,7 @@ from utils.cache import cache_filename, cache_timestamp_key, write_last_value_to
 from utils.defillama import PricePoint
 
 USDE_KEY = "ethereum:0x4c9EDD5852cd905f086C759E8383e09bff1E68B3"
-SYRUP_USDC_KEY = "ethereum:0x80ac24aa929eaf5013f6436cda2a7ba190f5cc0b"
+IUSD_KEY = "ethereum:0x48f9e38f3070AD8945DFEae3FA70987722E3D89c"
 USDE_CACHE_KEY = stables.CACHE_KEY_BREACH_PREFIX + USDE_KEY.replace(":", "_")
 # Default for _run: DeFiLlama recorded a fresh datapoint shortly before this run.
 NEW_SAMPLE: Any = object()
@@ -127,7 +127,7 @@ class TestDepegConfirmation(unittest.TestCase):
     def test_failed_send_does_not_skip_later_protocols(self):
         self.now += 600
         points = self._points("0.90", self.now)
-        points[SYRUP_USDC_KEY] = PricePoint(Decimal("0.50"), self.now)
+        points[IUSD_KEY] = PricePoint(Decimal("0.50"), self.now)
         with (
             patch.object(stables, "fetch_price_points", return_value=points),
             patch.object(stables, "send_alert", side_effect=[RuntimeError("telegram down"), True]) as send,
@@ -136,9 +136,9 @@ class TestDepegConfirmation(unittest.TestCase):
         ):
             stables.main()
 
-        self.assertEqual([call.args[0].protocol for call in send.call_args_list], ["ethena", "maple"])
+        self.assertEqual([call.args[0].protocol for call in send.call_args_list], ["ethena", "infinifi"])
         self.assertIn("ethena", str(raised.exception))
-        self.assertNotIn("maple", str(raised.exception))
+        self.assertNotIn("infinifi", str(raised.exception))
 
 
 if __name__ == "__main__":

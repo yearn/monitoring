@@ -47,11 +47,6 @@ MONITORED_TOKENS: list[tuple[str, str, str, Decimal]] = [
     ("sUSDe", "ethereum:0x9D39A5DE30e57443BfF2A8307A4256c8797A3497", "ethena", Decimal("1.1")),
     # infinifi
     ("iUSD", "ethereum:0x48f9e38f3070AD8945DFEae3FA70987722E3D89c", "infinifi", Decimal("0.97")),
-    # maple
-    ("syrupUSDC", "ethereum:0x80ac24aa929eaf5013f6436cda2a7ba190f5cc0b", "maple", Decimal("1.1")),
-    ("syrupUSDT", "ethereum:0x356b8d89c1e1239cbbb9de4815c39a1474d5ba7d", "maple", Decimal("1.1")),
-    # syrupUSDG is a newer pool with PPS ~1.01, so 1.1 would alert on every run
-    ("syrupUSDG", "ethereum:0x87b65c4aaffa76881f9e96f3e7ed945ddfc3cd7a", "maple", Decimal("1.0")),
     # ustb (superstate)
     ("USTB", "ethereum:0x43415eB6ff9DB7E26A15b704e7A3eDCe97d31C4e", "ustb", Decimal("10.5")),
     # cap
