@@ -1,5 +1,7 @@
 # Maple Finance Syrup Pool Monitoring
 
+> **Stopped (2026-12-11):** the hourly pool task stays disabled in `automation/jobs.yaml`. syrupUSDC, syrupUSDT, and syrupUSDG are no longer in the 10-minute stables peg check. The GovernorTimelock is no longer in the timelock monitor. The Maple DAO Safe was already unlisted.
+
 ## What it monitors
 
 - **PPS (Price Per Share):** `convertToAssets(1e6)` on each pool vs the value cached from the last run. Alerts on any decrease (HIGH); cache updates whenever PPS changes.
@@ -13,7 +15,7 @@
 - **Collateralization Ratio:** [`syrupGlobals`](https://docs.maple.finance/integrate/technical-resources/collateral-and-yield-disclosure) combined ratio (OC loans only; strategies excluded). Alerts when `collateralRatio` **<** **135%** (MEDIUM).
 - **Proof of Reserves Divergence:** Maple's third-party PoR attestation (`proofOfReserves.totalCollateralValue`) is cross-checked against `syrupGlobals.collateralValue`. Alerts when `syrupGlobals.collateralValue` is more than **10%** above PoR (MEDIUM); no alert when PoR is above `syrupGlobals`.
 - **Pool Delegate Cover:** Asset `balanceOf` on PoolDelegateCover vs cached prior. Alerts if balance hits **$0** after a non-zero cached value, or on any decrease vs that cached prior (MEDIUM).
-- **Stablecoin Peg (DeFiLlama):** `syrupUSDC`, `syrupUSDT`, and `syrupUSDG` prices monitored via [`stables/main.py`](../stables/main.py) (runs every 10 min). Depeg alert below **$0.97** (CRITICAL); fetch failure alerts LOW.
+- **Stablecoin Peg (DeFiLlama):** stopped. `syrupUSDC`, `syrupUSDT`, and `syrupUSDG` are no longer in [`stables/main.py`](../stables/main.py).
 
 ## Key Contracts
 
@@ -47,8 +49,6 @@ Severities match `AlertSeverity` in code (`utils.alert`): **CRITICAL** / **HIGH*
 | Collateralization ratio | `syrupGlobals.collateralRatio` **<** 135% (combined Syrup pools; OC loans only) | MEDIUM |
 | Proof of Reserves divergence | `syrupGlobals.collateralValue` exceeds `proofOfReserves.totalCollateralValue` by >10% | MEDIUM |
 | Delegate cover | Asset balance → $0 from cached non-zero, or any decrease vs cached prior | MEDIUM |
-| Stablecoin peg (DeFiLlama) | `syrupUSDC` / `syrupUSDT` / `syrupUSDG` price **<** $0.97 — see [`stables/main.py`](../stables/main.py) | CRITICAL |
-| DeFiLlama price fetch | Request fails — see [`stables/main.py`](../stables/main.py) | LOW |
 | Monitoring run failure | Uncaught exception in `main()` | LOW |
 
 ## Collateral Risk Scores
@@ -57,8 +57,8 @@ Scores are defined in [`maple/collateral.py`](./collateral.py#L35). Unknown asse
 
 ## Governance Monitoring
 
-- **DAO Multisig** ([`0xd6d4Bcde6c816F17889f1Dd3000aF0261B03a196`](https://etherscan.io/address/0xd6d4Bcde6c816F17889f1Dd3000aF0261B03a196)): Added to [safe monitoring](../safe/README.md). Alerts on queued multisig transactions.
-- **Governor Timelock** ([`0x2eFFf88747EB5a3FF00d4d8d0f0800E306C0426b`](https://etherscan.io/address/0x2eFFf88747EB5a3FF00d4d8d0f0800E306C0426b)): Added to [cross-protocol timelock monitoring](../timelock/README.md). Alerts on `ProposalScheduled` events.
+- **DAO Multisig** ([`0xd6d4Bcde6c816F17889f1Dd3000aF0261B03a196`](https://etherscan.io/address/0xd6d4Bcde6c816F17889f1Dd3000aF0261B03a196)): unlisted from [safe monitoring](../safe/README.md).
+- **Governor Timelock** ([`0x2eFFf88747EB5a3FF00d4d8d0f0800E306C0426b`](https://etherscan.io/address/0x2eFFf88747EB5a3FF00d4d8d0f0800E306C0426b)): unlisted from [cross-protocol timelock monitoring](../timelock/README.md).
 
 ## Running
 
@@ -68,7 +68,7 @@ uv run maple/main.py
 
 ## Frequency
 
-Runs hourly via the [monitoring runner](../automation/jobs.yaml).
+The hourly task is disabled in the [monitoring runner](../../automation/jobs.yaml).
 
 TVL delta baselines expire after 3 hours and initialize from the next valid observation. A zero delegate-cover state
 is re-armed after the same monitoring gap. PPS and non-zero cover-decrease history remain persistent because cumulative
