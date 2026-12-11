@@ -12,7 +12,7 @@ This folder contains monitoring scripts for the Infinifi protocol.
 
 ## Alerts
 
-- **Liquid Coverage**: HIGH alert if withdrawable liquidity is below **10% of free iUSD**. Liquidity is the sum of `liquidity()` on `FarmRegistry` type-1 farms, normalized by the asset's decimals. Free iUSD is `totalSupply` minus the LockingController and UnwindingModule balances, all at the same block as the backing read. The API `totalLiquidAssetNormalized` figure is logged only: it books farms whose `liquidity()` is zero. The alert fires once per breach and re-arms after recovery or a monitoring gap over 3 hours. A failed read skips the check and is reported to the errors channel.
+- **Liquid Coverage**: HIGH alert if withdrawable liquidity is below **10% of free iUSD**. Liquidity is the sum of `liquidity()` on `FarmRegistry` type-1 farms whose asset symbol is USDC, USDT, DAI, or USDS, normalized by the asset's decimals. A farm with another asset and a nonzero balance is left out of the sum and named on the errors channel; the sum is then only a lower bound, so coverage and redemption pressure do not emergency-dispatch. A zero balance on an unknown asset is ignored. Free iUSD is `totalSupply` minus the LockingController and UnwindingModule balances, all at the same block as the backing read. The API `totalLiquidAssetNormalized` figure is logged only: it books farms whose `liquidity()` is zero. The alert fires once per breach and re-arms after recovery or a monitoring gap over 3 hours. A failed read skips the check and is reported to the errors channel.
 - **Sustained thin liquidity**: HIGH alert, without emergency dispatch, if that same liquidity stays below **5% of on-chain TVL** (`Accounting.totalAssetsValue()`) for **seven days** of readings at most 3 hours apart. A longer gap restarts the streak. Recovery clears it.
 - **Reserve Ratio Breach**: Alert if liquid ratio falls below protocol `reserveRatio` target.
 - **Illiquid Ratio Breach**: Alert if illiquid ratio rises above protocol `illiquidTargetRatio`.
@@ -141,7 +141,7 @@ It compares cached `totalSupply` deltas and alerts when the increase is above:
 
 ## Cache Freshness
 
-Skipped share-price alerts keep their observed low and retry with one emergency event ID. A skipped seven-day liquidity alert keeps its streak and retries on the next qualifying reading.
+Skipped share-price, 10% coverage, and below-par oracle alerts retry with one emergency event ID, so a missed Telegram send does not open a second withdrawal after the destination cooldown. A skipped seven-day liquidity alert keeps its streak and retries on the next qualifying reading. It does not dispatch.
 
 Hourly delta baselines expire after 3 hours and initialize from the next valid observation. The 10% coverage breach and the iUSD oracle breach re-arm after that same gap. The seven-day liquidity streak restarts when the latest reading is more than 3 hours old, so downtime does not count as time below 5% of TVL. The siUSD share-price baseline does not expire. A redemption-pressure breach is cleared only when the API reports a pending amount.
 

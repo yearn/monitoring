@@ -14,9 +14,13 @@ DAY = 24 * 60 * 60
 
 
 def _snapshot(
-    liquidity_usd: str, free_supply: str = "50000000", tvl: str = "100000000", block: int = 1
+    liquidity_usd: str,
+    free_supply: str = "50000000",
+    tvl: str = "100000000",
+    block: int = 1,
+    unpriced: tuple[str, ...] = (),
 ) -> LiquidSnapshot:
-    return LiquidSnapshot(Decimal(liquidity_usd), Decimal(free_supply), Decimal(tvl), block)
+    return LiquidSnapshot(Decimal(liquidity_usd), Decimal(free_supply), Decimal(tvl), block, unpriced)
 
 
 @pytest.fixture
@@ -84,20 +88,29 @@ def test_coverage_below_ten_percent_alerts_once(reserve_state: dict[str, Any]) -
     alert = reserve_state["alerts"][0]
     assert alert.severity == AlertSeverity.HIGH
     assert alert.dispatch is True
+    assert alert.dispatch_id
     assert "below 10%" in alert.message
     assert "Liquidity: $4,000,000.00" in alert.message
     assert "Free iUSD: $50,000,000.00" in alert.message
 
 
 def test_skipped_coverage_alert_is_sent_again(reserve_state: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(liquidity, "send_alert", lambda _alert: False)
+    sent: list = []
+
+    def send(alert: object) -> bool:
+        sent.append(alert)
+        return len(sent) > 1
+
+    monkeypatch.setattr(liquidity, "send_alert", send)
     check_liquid_coverage(_snapshot("4000000"))
     assert reserve_state["values"][liquidity._COVERAGE_KEY] == 0
+    assert sent[0].dispatch is True and sent[0].dispatch_id
 
-    monkeypatch.setattr(liquidity, "send_alert", lambda alert: reserve_state["alerts"].append(alert) or True)
     check_liquid_coverage(_snapshot("4000000"))
-    assert len(reserve_state["alerts"]) == 1
+    assert len(sent) == 2
+    assert sent[1].dispatch_id == sent[0].dispatch_id
     assert reserve_state["values"][liquidity._COVERAGE_KEY] == 1
+    assert reserve_state["values"][liquidity._COVERAGE_DISPATCH_KEY] == 0
 
 
 def test_coverage_at_ten_percent_is_quiet(reserve_state: dict[str, Any]) -> None:
@@ -195,6 +208,75 @@ def test_tvl_ratio_boundary_is_quiet(reserve_state: dict[str, Any]) -> None:
     check_liquid_coverage(_snapshot("5000000", tvl="100000000"), now=1)
     check_liquid_coverage(_snapshot("5000000", tvl="100000000"), now=1 + 8 * DAY)
     assert reserve_state["alerts"] == []
+
+
+def test_unpriced_farm_keeps_known_liquidity_and_does_not_dispatch(
+    monkeypatch: pytest.MonkeyPatch, reserve_state: dict[str, Any]
+) -> None:
+    usdc_farm = "0x0000000000000000000000000000000000000001"
+    other_farm = "0x0000000000000000000000000000000000000002"
+    idle_farm = "0x0000000000000000000000000000000000000003"
+    usdc = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+    stc = "0x88887bE419578051FF9F4eb6C858A951921D8888"
+    ausd = "0x00000000eFE302BEAA2b3e6e1b18d08D69a9012a"
+
+    def contract(address: str, _abi: object) -> MagicMock:
+        calls = MagicMock()
+        if address == liquidity.FARM_REGISTRY:
+            calls.functions.getTypeFarms.return_value.call.return_value = [usdc_farm, other_farm, idle_farm]
+        elif address == usdc_farm:
+            calls.functions.liquidity.return_value.call.return_value = 1_000_000 * 10**6
+            calls.functions.assetToken.return_value.call.return_value = usdc
+        elif address == other_farm:
+            calls.functions.liquidity.return_value.call.return_value = 5 * 10**24
+            calls.functions.assetToken.return_value.call.return_value = stc
+        elif address == idle_farm:
+            calls.functions.liquidity.return_value.call.return_value = 0
+            calls.functions.assetToken.return_value.call.return_value = ausd
+        elif address == usdc:
+            calls.functions.symbol.return_value.call.return_value = "USDC"
+            calls.functions.decimals.return_value.call.return_value = 6
+        elif address == stc:
+            calls.functions.symbol.return_value.call.return_value = "stcUSD"
+        elif address == ausd:
+            calls.functions.symbol.return_value.call.return_value = "AUSD"
+        elif address == liquidity.IUSD:
+            calls.functions.totalSupply.return_value.call.return_value = 50_000_000 * 10**18
+            calls.functions.balanceOf.return_value.call.return_value = 0
+        elif address == liquidity.ACCOUNTING:
+            calls.functions.totalAssetsValue.return_value.call.return_value = 100_000_000 * 10**18
+        return calls
+
+    client = MagicMock()
+    client.get_contract.side_effect = contract
+    snapshot = liquidity.fetch_liquid_snapshot(client, 10)
+
+    assert snapshot.liquidity_usd == Decimal(1_000_000)
+    assert snapshot.unpriced == (f"stcUSD farm {other_farm} asset {stc}",)
+    assert snapshot.coverage == Decimal(1_000_000) / Decimal(50_000_000)
+
+    check_liquid_coverage(snapshot)
+    assert reserve_state["alerts"] == []
+    assert liquidity._COVERAGE_KEY not in reserve_state["values"]
+
+    run_main(
+        monkeypatch,
+        {"pendingRedemptionsAssetNormalized": 5_000_000},
+        snapshot=_snapshot("0", "80000000", "100000000", unpriced=snapshot.unpriced),
+    )
+    assert not any("Redemption Pressure" in alert.message for alert in reserve_state["alerts"])
+    assert not any("below 10%" in alert.message for alert in reserve_state["alerts"])
+    assert any("unknown asset" in error for error in reserve_state["errors"])
+
+
+def test_healthy_lower_bound_clears_an_open_coverage_breach(reserve_state: dict[str, Any]) -> None:
+    reserve_state["values"][liquidity._COVERAGE_KEY] = 1
+    reserve_state["values"][liquidity._COVERAGE_DISPATCH_KEY] = "stable-coverage"
+    check_liquid_coverage(_snapshot("20000000", unpriced=("stcUSD farm 0x1 asset 0x2",)))
+
+    assert reserve_state["alerts"] == []
+    assert reserve_state["values"][liquidity._COVERAGE_KEY] == 0
+    assert reserve_state["values"][liquidity._COVERAGE_DISPATCH_KEY] == 0
 
 
 def test_main_reports_a_failed_liquid_snapshot(monkeypatch: pytest.MonkeyPatch, reserve_state: dict[str, Any]) -> None:
