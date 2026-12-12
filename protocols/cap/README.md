@@ -19,25 +19,41 @@ stcUSD has no withdrawal pause, cooldown, queue, allowlist, or withdrawal-cap ov
 
 ## Data Monitoring
 
-The script [liquidity.py](./liquidity.py) is run daily via the [monitoring runner](../automation/jobs.yaml).
+The script [liquidity.py](./liquidity.py) runs hourly via the [monitoring runner](../../automation/jobs.yaml). All reads are pinned to one block.
 
-It monitors withdrawable liquidity for the CAP protocol's cUSD contract [`0xcCcc62962d17b8914c62D74FfB843d73B2a3cccC`](https://etherscan.io/address/0xcCcc62962d17b8914c62D74FfB843d73B2a3cccC#code):
+It monitors the reserves of the cUSD contract [`0xcCcc62962d17b8914c62D74FfB843d73B2a3cccC`](https://etherscan.io/address/0xcCcc62962d17b8914c62D74FfB843d73B2a3cccC#code):
 
-1. **Fetches all assets** from the cUSD contract
-2. **For each asset**, calculates total withdrawable liquidity:
-   - Withdrawable amount from the fractional reserve vault (via `maxWithdraw` for the cUSD contract)
-   - Direct token balance held by the cUSD contract
-3. **Sums normalized values** across all assets for both withdrawable liquidity and total TVL. TVL is the sum of cUSD's `totalSupplies(asset)` values, including borrowed assets. Both totals value backing assets at par after adjusting for token decimals; all reads are pinned to the same block.
-4. **Sends Telegram alert** when total withdrawable liquidity is **below 10% of total TVL** (high) or **below 3%** (critical). Exactly 10% does not alert; exactly 3% sends high. Alerts include each asset's withdrawable amount, total withdrawable liquidity, total TVL, the percentage, and the breached threshold amount. A zero TVL skips the ratio check.
+1. **Withdrawable liquidity.** For each reserve asset, withdrawable liquidity is the fractional reserve vault's `maxWithdraw` for cUSD plus cUSD's direct token balance. Supplied is cUSD's `totalSupplies(asset)`, which includes funds borrowed by agents. Both are normalized for token decimals and valued at par. An alert fires when the total **or any single asset** has withdrawable liquidity **below 10% of supplied** (HIGH) or **below 3%** (CRITICAL). Exactly 10% does not alert; exactly 3% sends HIGH. The alert lists each asset's share and fires again only when the breach worsens or after recovery. A zero TVL skips the check.
+2. **Reserve asset list.** A change to `cUSD.assets()` sends a MEDIUM alert. The first run stores the list silently.
+3. **Pauses.** `cUSD.paused()` or `cUSD.paused(asset)` blocks mints and redemptions (HIGH). A paused [Lender](https://etherscan.io/address/0x15622c3dbbc5614E6DFa9446603c1779647f01FC) reserve only blocks new borrowing (MEDIUM). The alert repeats when the set of paused items changes.
+4. **Oracle staleness.** For each asset, the [Cap Oracle](https://etherscan.io/address/0xcD7f45566bc0E7303fB92A93969BB4D3f6e662bb) `getPrice` timestamp must be within its `staleness(asset)` limit at the pinned block. A stale price or a reverting oracle read sends a HIGH alert.
 5. **RedStone Price Feed for cUSD_FUNDAMENTAL** if the value falls below 99980000, telegram alert is sent. [Tenderly alert](https://dashboard.tenderly.co/yearn/sam/alerts/rules/316f440e-457b-4cfa-a69e-f7f54230bf44)
+
+Pause, asset-list and oracle alerts do not trigger emergency withdrawal.
 
 ## Large Mint Monitoring (No Event Scanning)
 
 Large mint monitoring is integrated into [liquidity.py](./liquidity.py).
 
-It intentionally does **not** scan events. Instead, it compares cached `totalSupply` values and alerts when the increase is above:
+It intentionally does **not** scan events. Instead, it compares `totalSupply` with a cached baseline and alerts when the increase is above:
 
-- `CUSD_LARGE_MINT_THRESHOLD_PERCENT` (default: `0.05`, i.e. `5%` of previous `totalSupply`)
+- `CUSD_LARGE_MINT_THRESHOLD_PERCENT` (default: `0.05`, i.e. `5%` of the baseline `totalSupply`)
 
-The daily supply baseline expires after 36 hours and initializes from the next valid observation, preventing multiple
-missed daily runs from being treated as one large mint interval.
+The baseline is refreshed once it is 24 hours old, or right after an alert, so hourly runs compare against about a day of minting and one large mint alerts once. A baseline older than 36 hours is discarded and re-initialized from the next observation.
+
+## Agent Monitoring
+
+The hourly [agents.py](./agents.py) monitor reads every agent listed by the [Delegation contract](https://etherscan.io/address/0xF3E3Eae671000612CE3Fd15e1019154C1a4d693F) and its position from the [Lender](https://etherscan.io/address/0x15622c3dbbc5614E6DFa9446603c1779647f01FC) `agent()` view: restaker coverage, debt, LTV, liquidation threshold and health. Health is the liquidation threshold times coverage over debt. Coverage is priced by the Cap oracle, so health moves with the delegated collateral's price.
+
+1. **Health.** An agent with debt and health **below 1.10** sends a HIGH alert, and **below 1.0** a CRITICAL one. Each agent alerts once per level and re-arms after recovery. Cap's `targetHealth` (1.25) is where a liquidation restores an agent; live agents sit close to it, so it is not used as an alert floor.
+2. **Liquidations.** The Lender only lets anyone open or execute a liquidation while health is below 1.0 (`ValidationLogic.validateOpenLiquidation` and `validateLiquidation`), so the CRITICAL alert is the liquidation alert. It notes that a liquidation becomes executable after the Lender's `grace` period (12 hours), or at once in an emergency liquidation. `liquidationStart` is not read: it can only be set while health is below 1.0, and it stays set after a liquidation expires or is repaid.
+3. **Agent list.** A change to `Delegation.agents()` sends a LOW alert. The first run stores the list silently.
+
+Total debt over total coverage and the lowest health are logged each run. Agent alerts do not trigger emergency withdrawal: restaker collateral absorbs an agent default before cUSD holders do.
+
+## RPC Cost
+
+Both hourly scripts read through [Multicall3](../../utils/multicall.py), so the number of calls does not grow with agents or assets and no events are scanned:
+
+- `agents.py`: 3 calls per run (block number, `Delegation.agents()`, one multicall).
+- `liquidity.py`: 4 calls per run (block number, `cUSD.assets()`, one multicall for vault addresses, one for everything else).
