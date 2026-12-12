@@ -14,6 +14,10 @@ For every chain the PortalHub lists, this script alerts (MEDIUM) when:
 - an executed assets update books a farm-share value loss exceeding
   ``INFINIFI_L2_VAULT_DROP_THRESHOLD`` (default 50%), including a fall to 0,
   and at least ``INFINIFI_L2_VAULT_MIN_VALUE`` USD (default 10,000);
+- an executed assets update raises farm-share value by more than
+  ``INFINIFI_L2_VAULT_INFLATE_THRESHOLD`` (default 20%) and at least the same
+  minimum. That jump is a signal to investigate. The vault computes the iUSD
+  it mints separately from the reported asset change;
 - the vault has not received a report for ``INFINIFI_L2_VAULT_STALE_HOURS``
   (default 50h) while it holds at least the minimum value.
 
@@ -23,7 +27,9 @@ even when both totals are read on-chain.
 
 Reads and event cursors use finalized Ethereum blocks. The first reading of a
 vault initializes its cursor; subsequent runs inspect every assets update since
-that cursor, including across monitoring gaps. Token transfers never serve as
+that cursor, including across monitoring gaps. Updates come from Envio, which
+watches the vaults in its config. Any other vault gets a one-time alert to add
+it to the indexer and keeps only the staleness check. Token transfers never serve as
 loss baselines. Cursors are keyed by vault address, so migrations start fresh.
 """
 
@@ -33,6 +39,8 @@ from decimal import Decimal
 
 from eth_utils import to_checksum_address
 
+from protocols.infinifi.common import INDEXED_OUTLAND_VAULTS, PORTAL_HUB, live_event_cutover_block, transaction_hash
+from protocols.infinifi.indexed import check_unindexed, indexed_logs
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.cache import (
     HOURLY_CACHE_STALE_AFTER_SECONDS,
@@ -44,18 +52,18 @@ from utils.cache import (
 from utils.chains import Chain
 from utils.config import Config
 from utils.logger import get_logger
+from utils.telegram import send_error_message
 from utils.web3_wrapper import ChainManager, Web3Client
 
 PROTOCOL = "infinifi"
 logger = get_logger(f"{PROTOCOL}.l2_vaults")
 
-PORTAL_HUB = "0x13025F34C1ec2A16bF68f3a3c4e986a3E85CED61"
 EXPLORER = "https://etherscan.io/address"
 
 DROP_THRESHOLD = Decimal(Config.get_env("INFINIFI_L2_VAULT_DROP_THRESHOLD", "0.5") or "0.5")
+INFLATE_THRESHOLD = Decimal(Config.get_env("INFINIFI_L2_VAULT_INFLATE_THRESHOLD", "0.2") or "0.2")
 MIN_VALUE = Decimal(Config.get_env("INFINIFI_L2_VAULT_MIN_VALUE", "10000") or "10000")
 STALE_HOURS = Config.get_env_int("INFINIFI_L2_VAULT_STALE_HOURS", 50)
-LOG_BLOCK_RANGE = 2000
 
 _HUB_ABI = [
     {
@@ -152,11 +160,21 @@ def fetch_reports(client: Web3Client, block_number: int) -> list[VaultReport]:
     return reports
 
 
+def _vault_update(log: dict) -> VaultUpdate:
+    args = log["args"]
+    return VaultUpdate(
+        int(args["timestamp"]),
+        Decimal(int(args["oldAssets"])) / Decimal(10**18),
+        Decimal(int(args["newAssets"])) / Decimal(10**18),
+        transaction_hash(log),
+    )
+
+
 def fetch_updates(client: Web3Client, vault: str, from_block: int, to_block: int) -> list[VaultUpdate]:
-    """Read assets-update events in bounded block ranges, preserving execution order.
+    """Read an indexed vault's assets-update events from Envio, in execution order.
 
     Args:
-        client: Ethereum RPC client.
+        client: Ethereum RPC client, used for receipts of indexed events.
         vault: Mainnet vault emitting the events.
         from_block: First block to inspect, inclusive.
         to_block: Last finalized block to inspect, inclusive.
@@ -164,21 +182,24 @@ def fetch_updates(client: Web3Client, vault: str, from_block: int, to_block: int
     Returns:
         Each update's booked before/after values in execution order.
     """
-    event = client.get_contract(vault, _VAULT_ABI).events.PortalUpdate()
-    updates = []
-    for start in range(from_block, to_block + 1, LOG_BLOCK_RANGE):
-        logs = event.get_logs(from_block=start, to_block=min(start + LOG_BLOCK_RANGE - 1, to_block))
-        for log in sorted(logs, key=lambda entry: (entry["blockNumber"], entry["logIndex"])):
-            args = log["args"]
-            updates.append(
-                VaultUpdate(
-                    int(args["timestamp"]),
-                    Decimal(int(args["oldAssets"])) / Decimal(10**18),
-                    Decimal(int(args["newAssets"])) / Decimal(10**18),
-                    f"0x{log['transactionHash'].hex()}",
-                )
-            )
-    return updates
+    return [_vault_update(log) for log in indexed_logs(client, vault, _VAULT_ABI, from_block, to_block)]
+
+
+def check_indexed_vaults(reports: list[VaultReport]) -> None:
+    """Alert once when PortalHub lists an OutlandVault the indexer does not watch.
+
+    Args:
+        reports: Every vault PortalHub lists at the finalized block.
+    """
+    missing = [report for report in reports if report.vault not in INDEXED_OUTLAND_VAULTS]
+    lines = "\n".join(f"- {_chain_name(report.chain_id)}: {_link(report.vault)}" for report in missing)
+    message = (
+        "⚠️ *Infinifi Outland Vault Not Indexed*\n\n"
+        f"PortalHub lists vaults that yearn-envio does not index:\n{lines}\n\n"
+        "No monitor sees their assets updates, only their report staleness. Add them to "
+        "InfinifiOutlandVault in the yearn-envio config and to INDEXED_OUTLAND_VAULTS here."
+    )
+    check_unindexed(f"{PROTOCOL}_l2_vault_unindexed", [report.vault for report in missing], message)
 
 
 def drop_message(report: VaultReport, update: VaultUpdate) -> str | None:
@@ -204,6 +225,34 @@ def drop_message(report: VaultReport, update: VaultUpdate) -> str | None:
         f"Transaction: [{update.transaction_hash}](https://etherscan.io/tx/{update.transaction_hash})\n\n"
         "This assets update burned the vault's farm shares, booking a loss on mainnet. "
         "Check whether the update arrived over the bridge or through govReceive."
+    )
+
+
+def inflate_message(report: VaultReport, update: VaultUpdate) -> str | None:
+    """Describe an assets update that increases farm-share value past both thresholds.
+
+    Args:
+        report: Identifies the chain and mainnet vault.
+        update: The event's before/after farm-share values and transaction.
+
+    Returns:
+        The inflation alert, or None when the increase does not breach both thresholds.
+        A first report, whose previous value is 0, is not an inflation of an existing book.
+    """
+    rise = update.value - update.previous_value
+    if update.previous_value <= 0 or rise < MIN_VALUE or rise / update.previous_value <= INFLATE_THRESHOLD:
+        return None
+    return (
+        "⚠️ *Infinifi L2 Vault Value Increase*\n\n"
+        f"Chain: {_chain_name(report.chain_id)}\n"
+        f"Vault: {_link(report.vault)}\n"
+        f"Booked farm value: ${update.previous_value:,.2f} → ${update.value:,.2f} "
+        f"(+{rise / update.previous_value:.1%})\n"
+        f"Assets update: {_time(update.timestamp)}\n"
+        f"Transaction: [{update.transaction_hash}](https://etherscan.io/tx/{update.transaction_hash})\n\n"
+        "The booked farm value jumped. OutlandVault computes the iUSD it mints separately "
+        "from this asset change, so the jump is a signal to investigate the report. "
+        "Check whether the increase is a real deposit or an inflated update."
     )
 
 
@@ -251,21 +300,32 @@ def check_report(report: VaultReport, now: int, client: Web3Client, block_number
             f"Vault {report.vault}: cached block {previous_block} exceeds finalized block "
             f"{block_number}; check whether the Ethereum RPC is behind."
         )
-    if previous_block:
-        for update in fetch_updates(client, report.vault, previous_block + 1, block_number):
-            message = drop_message(report, update)
-            if message is not None:
-                send_alert(Alert(AlertSeverity.MEDIUM, message, PROTOCOL))
-    write_last_value_with_timestamp_to_file(cache_filename, cursor_key, block_number)
+    cutover = live_event_cutover_block()
+    scan_end = min(block_number, cutover - 1) if cutover else block_number
+    # Assets updates come from Envio. A vault outside the indexer config is reported by
+    # check_indexed_vaults; its cursor waits until the indexer lists it.
+    if report.vault in INDEXED_OUTLAND_VAULTS and previous_block < scan_end:
+        if previous_block:
+            for update in fetch_updates(client, report.vault, previous_block + 1, scan_end):
+                message = drop_message(report, update) or inflate_message(report, update)
+                if message is not None and not send_alert(Alert(AlertSeverity.MEDIUM, message, PROTOCOL)):
+                    raise RuntimeError(f"Telegram skipped Outland update {update.transaction_hash}")
+        write_last_value_with_timestamp_to_file(cache_filename, cursor_key, scan_end)
     _alert_once(f"{PROTOCOL}_l2_vault_stale_{report.vault.lower()}", stale_message(report, now))
 
 
 def main() -> None:
-    """Read finalized mainnet vault state and alert on booked losses and stale reports."""
+    """Read finalized mainnet vault state and alert on booked losses, inflated updates, and stale reports."""
     client = ChainManager.get_client(Chain.MAINNET)
     block_number = int(client.eth.get_block("finalized")["number"])
     now = int(datetime.now(UTC).timestamp())
-    for report in fetch_reports(client, block_number):
+    reports = fetch_reports(client, block_number)
+    try:
+        check_indexed_vaults(reports)
+    except Exception as error:
+        logger.error("Outland indexer coverage check failed: %s", error)
+        send_error_message(f"Infinifi Outland indexer coverage check failed: {error}", PROTOCOL)
+    for report in reports:
         logger.info(
             "L2 vault %s %s: %s USD, last update %s",
             _chain_name(report.chain_id),

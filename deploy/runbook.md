@@ -370,6 +370,40 @@ the watchdog only while HTTP reconciliation keeps completing, so a wedged worker
 is killed and restarted. `Restart=always` also covers a crash, after which
 `run_with_alert` posts to the internal errors feed and exits 0.
 
+### InfiniFi live risk alerts
+
+[yearn-envio#79](https://github.com/yearn/yearn-envio/pull/79) indexes
+`InfinifiRiskEvent` from mainnet block 26594127, the default for
+`INFINIFI_EVENT_START_BLOCK`. Set that variable only if the indexer is redeployed
+with another start block. The indexer config hard-codes the emitters at block
+26594126. A new Outland vault or a replaced iUSD oracle needs a config edit there.
+The hourly jobs send a one-time alert when either happens. The hourly loss and
+Outland scans read their events from Envio and never scan logs over RPC. Until
+the config lists a new Outland vault, nothing sees its assets updates.
+
+Add `infinifi` to the existing `EVENT_SUBSCRIBER_STREAMS` list and restart
+`monitoring-timelock-subscriber`. In `INFINIFI_LIVE_DELIVERY=shadow`, compare
+`[infinifi-live-shadow]` messages against hourly InfiniFi loss and L2 reports.
+Use the subscriber's `health` and `report` for the `infinifi` stream to
+verify transport, checkpoint progress, and pending deliveries.
+
+For production, retain the shadow inbox and choose a future mainnet block,
+at or after the first indexed block, after confirming its HTTP checkpoint is current. Put
+`INFINIFI_LIVE_DELIVERY=production` and `INFINIFI_LIVE_FROM_BLOCK=<block>` in
+the shared service environment. Restart both the subscriber and the scheduled
+runner before that block. The scheduled loss and Outland scans cover blocks below
+the boundary. The live consumer starts at the boundary, with independent
+shadow and production delivery state. The hourly state checks continue, including
+the finalized PPS and iUSD oracle emergency rules. Inclusion notifications
+never dispatch.
+
+To return delivery to the hourly scans, set the shared mode to `shadow`
+and restart both units. The parked cursors catch up through the live interval,
+which can repeat messages that already went out. A live Telegram response lost
+after acceptance can also cause a retry. Preserve the inbox and cache files
+for either transition.
+
+
 ### Controlled recovery tests
 
 Run each test, then confirm with `report` that the events from the test window

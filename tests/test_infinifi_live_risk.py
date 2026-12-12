@@ -1,0 +1,89 @@
+"""Regression tests for the InfiniFi live notification path."""
+
+from pathlib import Path
+from unittest.mock import MagicMock
+
+from protocols.infinifi.common import SIUSD, WAD
+from protocols.infinifi.live_risk import LiveRiskConsumer, _waterfall_messages
+from protocols.infinifi.risk_stream import INFINIFI_RISK_STREAM, infinifi_risk_scope
+from protocols.timelock.event_subscriber import parse_streams
+from utils.alert import Alert, AlertSeverity
+from utils.subscriber.inbox import SOURCE_HTTP, SOURCE_WS, EventInbox
+
+
+def _event(block: int, index: int, name: str = "VaultLoss") -> dict:
+    """Return one indexed event with shared block and transaction provenance."""
+    return {
+        "id": f"1_{block}_{index}",
+        "chainId": 1,
+        "blockNumber": block,
+        "blockHash": f"0x{block:064x}",
+        "blockTimestamp": 1000 + block,
+        "logIndex": index,
+        "eventName": name,
+        "transactionHash": f"0x{block + 1:064x}",
+        "scopeAddress": SIUSD,
+        "contractAddress": SIUSD,
+    }
+
+
+def test_worker_uses_registered_envio_stream_scope() -> None:
+    """The live risk stream can run alongside Morpho in the existing worker."""
+    assert parse_streams("morpho,infinifi") == ["morpho", "infinifi"]
+    assert SIUSD.lower() in infinifi_risk_scope().addresses[1]
+
+
+def test_retry_restart_grouping_and_reorg(tmp_path: Path, monkeypatch) -> None:
+    """Skipped delivery survives restart and each included transaction alerts once."""
+    monkeypatch.setenv("INFINIFI_LIVE_DELIVERY", "production")
+    monkeypatch.setenv("INFINIFI_LIVE_FROM_BLOCK", "100")
+    monkeypatch.setenv("INFINIFI_EVENT_START_BLOCK", "100")
+    inbox = EventInbox(INFINIFI_RISK_STREAM, str(tmp_path / "inbox.db"))
+    now = 1200.0
+    build = MagicMock(return_value=Alert(AlertSeverity.CRITICAL, "waterfall", "infinifi", dispatch=False))
+    sender = MagicMock(side_effect=[False, True, True])
+
+    def make() -> LiveRiskConsumer:
+        return LiveRiskConsumer(inbox, "production", build, sender, now=lambda: now)
+
+    older = _event(99, 0)
+    first, second = _event(100, 1), _event(100, 2)
+    consumer = make()
+    inbox.observe([older, first], SOURCE_WS, now)
+
+    assert consumer.process_once() == 0
+    inbox.observe([first, second], SOURCE_HTTP, now)
+    assert make().process_once() == 1
+    assert consumer.process_once() == 0
+    assert sender.call_count == 2
+
+    inbox.mark_missing(1, 100, 100, set(), SOURCE_HTTP, now)
+    assert make().process_once() == 0
+    assert "correction" in sender.call_args.args[0].message
+    assert sender.call_args.args[0].dispatch is False
+    assert make().process_once() == 0
+    assert sender.call_count == 3
+
+
+def test_waterfall_ignores_zero_vault_loss_and_checks_emitter() -> None:
+    """The two receipt logs that matter produce one set of nonzero, verified details."""
+    client = MagicMock()
+    events = client.get_contract.return_value.events
+    events.LossesApplied.return_value.process_receipt.return_value = []
+    events.CriticalLoss.return_value.process_receipt.return_value = []
+
+    def loss(address: str, amount: int) -> dict:
+        return {
+            "event": "VaultLoss",
+            "address": address,
+            "transactionHash": bytes(32),
+            "args": {"assets": amount, "epoch": 0, "timestamp": 1100},
+        }
+
+    events.VaultLoss.return_value.process_receipt.return_value = [
+        loss(SIUSD, 0),
+        loss("0x" + "00" * 20, WAD),
+        loss(SIUSD, 2 * WAD),
+    ]
+    (message,) = _waterfall_messages(client, {"logs": []}, _event(100, 0))
+    assert "$2.00" in message

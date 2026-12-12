@@ -80,6 +80,7 @@ class Alert:
             withdrawal hook. Set False for signals that are not yet confirmed
             (single third-party sample, rounding-sized moves) so they notify
             without moving funds.
+        dispatch_id: Stable emergency event ID for a notification that may be retried.
     """
 
     severity: AlertSeverity
@@ -87,6 +88,7 @@ class Alert:
     protocol: str
     channel: str = ""
     dispatch: bool = True
+    dispatch_id: str | None = None
 
 
 def _ensure_default_dispatch_hook() -> None:

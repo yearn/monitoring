@@ -13,11 +13,14 @@ from protocols.infinifi.l2_vaults import (
     drop_message,
     fetch_reports,
     fetch_updates,
+    inflate_message,
     stale_message,
 )
 from utils.chains import Chain
 
 VAULT = "0x4197F2ADFCe9fDeB36B02e96737Ddf646C841e45"
+# Not in the indexer config.
+UNINDEXED_VAULT = "0x2222222222222222222222222222222222222222"
 NOW = 1_791_000_000
 HOUR = 3600
 BLOCK = 10000
@@ -83,6 +86,29 @@ class TestDropMessage(unittest.TestCase):
                 self.assertEqual(drop_message(_report(value), _update(previous, value)) is not None, alerts)
 
 
+class TestInflateMessage(unittest.TestCase):
+    def test_increase_above_both_thresholds_alerts(self) -> None:
+        text = inflate_message(_report("70000"), _update("50000", "70000"))
+        assert text is not None
+        self.assertIn("$50,000.00 → $70,000.00 (+40.0%)", text)
+        self.assertIn("signal to investigate", text)
+        self.assertIn(TX_HASH, text)
+
+    def test_exactly_twenty_percent_is_quiet(self) -> None:
+        self.assertIsNone(inflate_message(_report("120000"), _update("100000", "120000")))
+
+    def test_small_absolute_increase_is_quiet(self) -> None:
+        self.assertIsNone(inflate_message(_report("14000"), _update("10000", "14000")))
+
+    def test_first_report_is_quiet(self) -> None:
+        self.assertIsNone(inflate_message(_report("50000"), _update("0", "50000")))
+
+    def test_boundary_just_over_twenty_percent_and_minimum(self) -> None:
+        text = inflate_message(_report("60001"), _update("50000", "60001"))
+        assert text is not None
+        self.assertIn("+20.0%", text)
+
+
 class TestStaleMessage(unittest.TestCase):
     def test_old_report_with_value_alerts(self) -> None:
         text = stale_message(_report("76368.80", hours_ago=51), NOW)
@@ -136,12 +162,14 @@ class TestCheckReport(unittest.TestCase):
         self, cache: _Cache, report: VaultReport, logs: list[dict] | Exception | None = None, block: int = BLOCK
     ) -> tuple[MagicMock, MagicMock]:
         client = MagicMock()
-        event = client.get_contract.return_value.events.PortalUpdate.return_value
+        indexed = MagicMock()
         if isinstance(logs, Exception):
-            event.get_logs.side_effect = logs
+            indexed.side_effect = logs
         else:
-            event.get_logs.return_value = logs or []
+            indexed.return_value = logs or []
+        client.indexed = indexed
         with (
+            patch.object(l2_vaults, "indexed_logs", indexed),
             patch.object(l2_vaults, "get_last_value_for_key_from_file", side_effect=cache.last),
             patch.object(l2_vaults, "get_fresh_last_value_for_key_from_file", side_effect=cache.fresh),
             patch.object(l2_vaults, "write_last_value_with_timestamp_to_file", side_effect=cache.write),
@@ -149,6 +177,14 @@ class TestCheckReport(unittest.TestCase):
         ):
             check_report(report, NOW, client, block)
         return send, client
+
+    def test_inflation_alerts_and_advances_cursor(self) -> None:
+        cache = _Cache(NOW)
+        cache.set(self.CURSOR_KEY, BLOCK - 300, HOUR)
+        send, _ = self._run(cache, _report("70000"), [_event("50000", "70000")])
+        send.assert_called_once()
+        self.assertIn("Value Increase", send.call_args.args[0].message)
+        self.assertEqual(cache.values[self.CURSOR_KEY], BLOCK)
 
     def test_loss_alerts_and_advances_cursor(self) -> None:
         cache = _Cache(NOW)
@@ -199,14 +235,16 @@ class TestCheckReport(unittest.TestCase):
             _report("1035033.709146", hours_ago=0),
             [_event("1035033.709146", "235033.709146", BLOCK - 1), _event("235033.709146", "1035033.709146")],
         )
-        send.assert_called_once()
-        self.assertIn("−77.3%", send.call_args.args[0].message)
+        messages = [call.args[0].message for call in send.call_args_list]
+        self.assertEqual(len(messages), 2)
+        self.assertIn("−77.3%", messages[0])
+        self.assertIn("+340.4%", messages[1])
 
     def test_first_run_initializes_cursor_without_replaying_history(self) -> None:
         cache = _Cache(NOW)
         send, client = self._run(cache, _report("0"), [_event("50000", "0")])
         send.assert_not_called()
-        client.get_contract.assert_not_called()
+        client.indexed.assert_not_called()
         self.assertEqual(cache.values[self.CURSOR_KEY], BLOCK)
 
     def test_same_block_does_not_replay_a_loss(self) -> None:
@@ -214,7 +252,7 @@ class TestCheckReport(unittest.TestCase):
         cache.set(self.CURSOR_KEY, BLOCK, HOUR)
         send, client = self._run(cache, _report("0"), [_event("50000", "0")])
         send.assert_not_called()
-        client.get_contract.return_value.events.PortalUpdate.return_value.get_logs.assert_not_called()
+        client.indexed.assert_not_called()
 
     def test_rpc_failure_does_not_advance_cursor(self) -> None:
         cache = _Cache(NOW)
@@ -246,6 +284,64 @@ class TestCheckReport(unittest.TestCase):
         self.assertIn("Report Stale", send.call_args.args[0].message)
 
 
+class TestIndexerCoverage(unittest.TestCase):
+    CURSOR_KEY = f"infinifi_l2_vault_update_block_{VAULT.lower()}"
+
+    def _env(self) -> dict[str, str]:
+        return {
+            "INFINIFI_LIVE_DELIVERY": "production",
+            "INFINIFI_LIVE_FROM_BLOCK": str(BLOCK - 100),
+            "INFINIFI_EVENT_START_BLOCK": "1",
+        }
+
+    def test_indexed_vault_reads_envio_up_to_the_cutover(self) -> None:
+        cache = _Cache(NOW)
+        cache.set(self.CURSOR_KEY, BLOCK - 300, HOUR)
+        client = MagicMock()
+        report = _report("0")
+        with (
+            patch.dict("os.environ", self._env()),
+            patch.object(l2_vaults, "indexed_logs", return_value=[_event("50000", "0", BLOCK - 200)]) as indexed,
+            patch.object(l2_vaults, "get_last_value_for_key_from_file", side_effect=cache.last),
+            patch.object(l2_vaults, "get_fresh_last_value_for_key_from_file", side_effect=cache.fresh),
+            patch.object(l2_vaults, "write_last_value_with_timestamp_to_file", side_effect=cache.write),
+            patch.object(l2_vaults, "send_alert") as send,
+        ):
+            check_report(report, NOW, client, BLOCK)
+        indexed.assert_called_once_with(client, VAULT, l2_vaults._VAULT_ABI, BLOCK - 299, BLOCK - 101)
+        self.assertIn("Value Drop", send.call_args.args[0].message)
+        self.assertEqual(cache.values[self.CURSOR_KEY], BLOCK - 101)
+
+    def test_unindexed_vault_is_not_scanned_and_keeps_its_stale_check(self) -> None:
+        cache = _Cache(NOW)
+        key = f"infinifi_l2_vault_update_block_{UNINDEXED_VAULT.lower()}"
+        cache.set(key, BLOCK - 300, HOUR)
+        client = MagicMock()
+        report = VaultReport(8453, UNINDEXED_VAULT, Decimal("76368.80"), NOW - 60 * HOUR)
+        with (
+            patch.object(l2_vaults, "indexed_logs") as indexed,
+            patch.object(l2_vaults, "get_last_value_for_key_from_file", side_effect=cache.last),
+            patch.object(l2_vaults, "get_fresh_last_value_for_key_from_file", side_effect=cache.fresh),
+            patch.object(l2_vaults, "write_last_value_with_timestamp_to_file", side_effect=cache.write),
+            patch.object(l2_vaults, "send_alert") as send,
+        ):
+            check_report(report, NOW, client, BLOCK)
+        indexed.assert_not_called()
+        client.get_contract.assert_not_called()
+        self.assertEqual(cache.values[key], BLOCK - 300)
+        self.assertIn("Report Stale", send.call_args.args[0].message)
+
+    def test_unindexed_vaults_are_named_once(self) -> None:
+        reports = [_report("1"), VaultReport(8453, UNINDEXED_VAULT, Decimal("1"), NOW)]
+        with patch.object(l2_vaults, "check_unindexed") as check:
+            l2_vaults.check_indexed_vaults(reports)
+        key, missing, message = check.call_args.args
+        self.assertEqual(key, "infinifi_l2_vault_unindexed")
+        self.assertEqual(missing, [UNINDEXED_VAULT])
+        self.assertIn(f"[{UNINDEXED_VAULT}](https://etherscan.io/address/{UNINDEXED_VAULT})", message)
+        self.assertIn("InfinifiOutlandVault", message)
+
+
 class TestMain(unittest.TestCase):
     @patch.object(l2_vaults.ChainManager, "get_client")
     @patch("requests.sessions.Session.request")
@@ -261,7 +357,6 @@ class TestMain(unittest.TestCase):
             0,
             NOW - 44 * HOUR,
         )
-        client.get_contract.return_value.events.PortalUpdate.return_value.get_logs.return_value = []
         cache = _Cache(NOW)
         cache.set(f"infinifi_l2_vault_update_block_{VAULT.lower()}", BLOCK - 300, HOUR)
 
@@ -271,9 +366,13 @@ class TestMain(unittest.TestCase):
             patch.object(l2_vaults, "get_fresh_last_value_for_key_from_file", side_effect=cache.fresh),
             patch.object(l2_vaults, "write_last_value_with_timestamp_to_file", side_effect=cache.write),
             patch.object(l2_vaults, "send_alert") as send,
+            patch.object(l2_vaults, "check_unindexed") as unindexed,
+            patch.object(l2_vaults, "indexed_logs", return_value=[]),
         ):
             clock.now.return_value = datetime.fromtimestamp(NOW, UTC)
             l2_vaults.main()
+
+        self.assertEqual(unindexed.call_args.args[1], [])
 
         get_client.assert_called_once_with(Chain.MAINNET)
         client.eth.get_block.assert_called_once_with("finalized")
@@ -299,28 +398,13 @@ class TestFetchReports(unittest.TestCase):
 
 
 class TestFetchUpdates(unittest.TestCase):
-    def test_normalizes_and_orders_updates(self) -> None:
+    def test_reads_envio_and_normalizes_updates(self) -> None:
         client = MagicMock()
-        event = client.get_contract.return_value.events.PortalUpdate.return_value
-        event.get_logs.return_value = [_event("0", "50000", BLOCK), _event("50000", "0", BLOCK - 1)]
-
-        updates = fetch_updates(client, VAULT, BLOCK - 300, BLOCK)
-
-        self.assertEqual(updates, [_update("50000", "0"), _update("0", "50000")])
-
-    def test_long_gaps_use_bounded_nonoverlapping_requests(self) -> None:
-        client = MagicMock()
-        event = client.get_contract.return_value.events.PortalUpdate.return_value
-        event.get_logs.side_effect = [[], [_event("50000", "0", 2500)]]
-
-        updates = fetch_updates(client, VAULT, 1, 2500)
-
+        with patch.object(l2_vaults, "indexed_logs", return_value=[_event("50000", "0", BLOCK - 1)]) as indexed:
+            updates = fetch_updates(client, VAULT, BLOCK - 300, BLOCK)
         self.assertEqual(updates, [_update("50000", "0")])
-        requests = [call.kwargs for call in event.get_logs.call_args_list]
-        self.assertEqual(requests[0]["from_block"], 1)
-        self.assertEqual(requests[-1]["to_block"], 2500)
-        self.assertEqual(requests[0]["to_block"] + 1, requests[1]["from_block"])
-        self.assertTrue(all(r["to_block"] - r["from_block"] < 2000 for r in requests))
+        indexed.assert_called_once_with(client, VAULT, l2_vaults._VAULT_ABI, BLOCK - 300, BLOCK)
+        client.get_contract.assert_not_called()
 
 
 if __name__ == "__main__":
