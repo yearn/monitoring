@@ -111,8 +111,6 @@ LIST_FIELDS = ("origin", "inclusion", "type", "kind", "category", "apiVersion", 
 COMPLETENESS_DIFF_FIELDS = ("origin", "isYearn", "type", "kind", "category", "apiVersion")
 GOVERNANCE_FIELDS = ("governance", "registry")
 # Routine v2 governance destinations, one Yearn multisig (chad) per chain.
-# https://github.com/yearn/chief-multisig-officer/blob/master/yearn/v3_constants.py
-# A change to the chad for that chain is logged and stored, not alerted.
 YEARN_GOVERNANCE_MULTISIGS: dict[int, str] = {
     Chain.MAINNET.chain_id: "0xfeb4acf3df3cdea7399794d0869ef76a6efaff52",  # yChad
     Chain.OPTIMISM.chain_id: "0xf5d9d6133b698ce29567a90ab35cfb874204b3a7",
