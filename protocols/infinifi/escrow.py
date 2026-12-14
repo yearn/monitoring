@@ -283,14 +283,20 @@ def _checksum(value: str) -> str:
 
 
 def check_router_balances(client: Web3Client, block_number: int, books: list[EscrowBook]) -> None:
-    """Track known position tokens and the accounting asset of each registered router."""
-    legacy_positions = {(_checksum(escrow), _checksum(token)): name for name, escrow, token in ROUTER_POSITIONS}
-    positions = legacy_positions.copy()
-    for book in books:
-        router = client.get_contract(book.escrow, _ESCROW_ABI).functions
-        if _checksum(router.receiver().call(block_identifier=block_number)) == book.escrow:
-            asset = _checksum(router.assetToken().call(block_identifier=block_number))
-            positions.setdefault((book.escrow, asset), "RWA")
+    """Track known position tokens on each registered router.
+
+    The accounting asset is left to the cash-event alerts. A USDC decrease is a
+    normal deposit or withdrawal, and the position-token text would describe it
+    as a Midas redemption.
+
+    Args:
+        client: Ethereum RPC client.
+        block_number: Block to read balances at.
+        books: Funded escrow farms. Unused: USDC on a router is not a position token.
+    """
+    del books
+    positions = {(_checksum(escrow), _checksum(token)): name for name, escrow, token in ROUTER_POSITIONS}
+    legacy_positions = set(positions)
 
     for (escrow, token), name in positions.items():
         token_contract = client.get_contract(token, _ERC20_ABI).functions
