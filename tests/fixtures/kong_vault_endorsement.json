@@ -1,0 +1,73 @@
+{
+  "x-last-refresh": "2026-12-14T09:30:21.237Z",
+  "list": [
+    {
+      "address": "0xc9f01b5c6048B064E6d925d1c2d7206d4fEeF8a3",
+      "chainId": 1,
+      "name": "Spark USDS Compounder",
+      "symbol": "ysUSDS",
+      "origin": "yearn",
+      "apiVersion": "3.0.4",
+      "inceptTime": 1752332687,
+      "type": "Yearn Vault",
+      "kind": "Single Strategy",
+      "category": "Stablecoin",
+      "inclusion": {
+        "isSet": true,
+        "isCove": false,
+        "isGimme": false,
+        "isYearn": true,
+        "isKatana": false,
+        "isMorpho": false,
+        "isYearnJuiced": false,
+        "isPoolTogether": false,
+        "isPublicERC4626": false
+      }
+    },
+    {
+      "address": "0x4B5c90DC6Bc08A10a24487726e614e9d148362E1",
+      "chainId": 8453,
+      "name": "Peapods Interest Bearing USDC - 42",
+      "symbol": "pfUSDC-42",
+      "origin": null,
+      "apiVersion": null,
+      "inceptTime": 1739544685,
+      "type": null,
+      "kind": null,
+      "category": null,
+      "inclusion": {}
+    },
+    {
+      "address": "0x1Fc80CfCF5B345b904A0fB36d4222196Ed9eB8a5",
+      "chainId": 1,
+      "name": "Curve DOLA-sUSDe Factory yVault",
+      "symbol": "yvCurve-DOLA-sUSDe-f",
+      "origin": "yearn",
+      "apiVersion": "0.4.6",
+      "inceptTime": 1732230551,
+      "type": "Automated Yearn Vault",
+      "kind": "Legacy",
+      "category": "Curve",
+      "inclusion": {
+        "isSet": true,
+        "isCove": false,
+        "isGimme": false,
+        "isYearn": true,
+        "isKatana": false,
+        "isMorpho": false,
+        "isYearnJuiced": false,
+        "isPoolTogether": false,
+        "isPublicERC4626": false
+      }
+    }
+  ],
+  "snapshot": {
+    "address": "0x1Fc80CfCF5B345b904A0fB36d4222196Ed9eB8a5",
+    "chainId": 1,
+    "apiVersion": "0.4.6",
+    "origin": "yearn",
+    "governance": "0xFEB4acf3df3cDEA7399794D0869ef76A6EfAff52",
+    "registry": "0xaF1f5e1c19cB68B30aAD73846eFfDf78a5863319",
+    "inceptTime": "1732230551"
+  }
+}

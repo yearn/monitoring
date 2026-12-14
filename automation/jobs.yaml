@@ -68,7 +68,8 @@ profiles:
       - { name: "spark",                  script: protocols/spark/main.py }
       - { name: "lido-steth",             script: protocols/lido/steth/main.py }
       - { name: "lrt-pegs-curve",         script: protocols/lrt-pegs/curve/main.py }
-      - { name: "lrt-pegs-fluid",         script: protocols/lrt-pegs/fluid/main.py }
+      # Paused until the pegs Telegram destination is configured.
+      - { name: "lrt-pegs-fluid",         script: protocols/lrt-pegs/fluid/main.py, enabled: false }
       - { name: "rtoken",                 script: protocols/rtoken/monitor_rtoken.py }
       - { name: "lrt-pegs-origin",        script: protocols/lrt-pegs/origin_protocol.py }
       - { name: "infinifi",               script: protocols/infinifi/main.py }
@@ -87,6 +88,7 @@ profiles:
       - { name: "yearn-check-strategy-keepers", script: protocols/yearn/check_strategy_keepers.py }
       # Cache: tks-trigger-cache.json under $CACHE_DIR (check_stuck_triggers.DEFAULT_CACHE_FILE).
       - { name: "yearn-check-stuck-triggers", script: protocols/yearn/check_stuck_triggers.py, enabled: false }
+      # Syrup pool monitoring stopped 2026-12-11. Peg checks are out of stables/main.py too.
       - { name: "maple",                  script: protocols/maple/main.py, enabled: false }
       - { name: "ustb",                   script: protocols/ustb/main.py }
       # Paused 2026-09-23 pending Bedrock response on the supply feeder omitting BOB (alert spam).
@@ -139,7 +141,7 @@ profiles:
   twenty_minute:
     # Every 20 min, offset 2 min so it never starts mid-sync of the ten_minute profile.
     cron: "2-59/20 * * * *"
-    description: "Safe multisig queue polling every 20 minutes."
+    description: "Safe multisig queue polling and yearn.fi vault endorsement checks every 20 minutes."
     # Safe API budget: 50,000 requests per 30-day window per developer account.
     # Keys on the same account share that allowance; extra keys do not add quota.
     # One batched /queue request per run covers every Safe: 72 runs per day use
@@ -149,3 +151,6 @@ profiles:
     # No env override: nonces land in the default nonces.txt under $CACHE_DIR.
     tasks:
       - { name: "safe",    script: protocols/safe/main.py }
+      # Kong only, so this does not use the Safe API budget above. The timeout keeps
+      # a slow Kong from holding the profile past its next run.
+      - { name: "yearn-vault-endorsement", script: protocols/yearn/check_vault_endorsement.py, timeout: 300 }

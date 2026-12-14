@@ -4,12 +4,14 @@ import time
 from typing import Any, Callable, Dict, List, TypeVar, cast
 from urllib.parse import urlparse
 
+import requests
 from dotenv import load_dotenv
 from eth_typing import ChecksumAddress
 from web3 import Web3
 from web3.contract import Contract
 from web3.exceptions import ProviderConnectionError
 from web3.providers.rpc import HTTPProvider
+from web3.providers.rpc.utils import ExceptionRetryConfiguration
 from web3.types import RPCEndpoint, RPCResponse
 
 from utils.chains import PUBLIC_RPC_URLS, Chain
@@ -27,6 +29,12 @@ DEFAULT_PROVIDER_URLS: Dict[int, str] = PUBLIC_RPC_URLS
 # Per-request HTTP timeout in seconds. Bounds a stalled connection (e.g. a
 # rate-limited public RPC that accepts but never answers) so retries can rotate.
 REQUEST_TIMEOUT_SECONDS = 60
+
+# HTTPProvider's quick same-URL retry, kept for blips (429/5xx, dropped
+# connections) so a chain with a single RPC URL rides them out. Timeouts are
+# left out: each one already waited REQUEST_TIMEOUT_SECONDS, and web3's default
+# would wait 5 more times on the same stalled URL before rotation gets a turn.
+TRANSIENT_HTTP_RETRY = ExceptionRetryConfiguration(errors=(ConnectionError, requests.HTTPError))
 
 T = TypeVar("T")  # Generic type for return values
 
@@ -58,7 +66,8 @@ def retry_with_provider_rotation(func):
     @functools.wraps(func)
     def wrapper(self, *args, **kwargs):
         errors = {}
-        for attempt in range(self.max_retries * len(self.provider_urls)):
+        total_attempts = self.max_retries * len(self.provider_urls)
+        for attempt in range(total_attempts):
             try:
                 return func(self, *args, **kwargs)
             except Exception as e:
@@ -71,6 +80,8 @@ def retry_with_provider_rotation(func):
                 current_url = self.endpoint_uri
                 errors[current_url] = redact_secrets(redact_urls(str(e)))
                 logger.warning("Failed on %s: %s", redact_urls(current_url), errors[current_url])
+                if attempt == total_attempts - 1:
+                    break
                 time.sleep(min(self.backoff_factor * (2**attempt), MAX_BACKOFF_SECONDS))
                 self._rotate_provider()
 
@@ -108,9 +119,14 @@ class MultiHTTPProvider(HTTPProvider, RetryProviders):
     ):
         providers = self._validate_urls(providers)
         RetryProviders.__init__(self, providers, max_retries, backoff_factor)
-        self.request_kwargs = request_kwargs or {}
+        # Copied so the caller's dict does not gain our timeout.
+        self.request_kwargs = dict(request_kwargs or {})
         self.request_kwargs.setdefault("timeout", REQUEST_TIMEOUT_SECONDS)
-        super().__init__(endpoint_uri=self.endpoint_uri, request_kwargs=self.request_kwargs)
+        super().__init__(
+            endpoint_uri=self.endpoint_uri,
+            request_kwargs=self.request_kwargs,
+            exception_retry_configuration=TRANSIENT_HTTP_RETRY,
+        )
 
     def _validate_urls(self, urls: List[str]) -> List[str]:
         """Validate and filter provider URLs"""
@@ -124,7 +140,9 @@ class MultiHTTPProvider(HTTPProvider, RetryProviders):
                     # Not logged: without a scheme, redact_urls can't recognise it and the key would leak.
                     logger.warning("Ignoring a provider URL with an invalid format")
                     continue
-                valid_urls.append(url)
+                if url not in valid_urls:
+                    # A repeated URL would make rotation return to itself and skip the rest.
+                    valid_urls.append(url)
             except Exception as e:
                 logger.warning("Ignoring a provider URL that failed validation: %s", type(e).__name__)
         return valid_urls
@@ -132,10 +150,6 @@ class MultiHTTPProvider(HTTPProvider, RetryProviders):
     @retry_with_provider_rotation
     def make_request(self, method: str, params: List[Any]) -> RPCResponse:
         return super().make_request(method, params)
-
-    @retry_with_provider_rotation
-    def make_batch_request(self, methods: List[Any]) -> List[RPCResponse] | RPCResponse:
-        return super().make_batch_request(methods)
 
 
 class Web3Client(RetryProviders):
@@ -149,7 +163,12 @@ class Web3Client(RetryProviders):
         """Initialize Web3 with multi-provider setup"""
         provider_urls = self._get_provider_urls()
         provider = MultiHTTPProvider(providers=provider_urls, max_retries=3, backoff_factor=2)
-        return Web3(provider)
+        w3 = Web3(provider)
+        # ValidationMiddleware sends eth_chainId around every eth_call, outnumbering
+        # the real calls, only to check the chainId of outgoing transactions. These
+        # scripts are read-only and never send one, so the check never applies.
+        w3.middleware_onion.remove("validation")
+        return w3
 
     def _rotate_provider(self) -> None:
         """Rotate the provider used by the underlying Web3 instance."""
@@ -198,7 +217,8 @@ class Web3Client(RetryProviders):
 
         if not urls:
             raise ValueError(f"No providers found for chain {self.chain.name}")
-        return urls
+        # Same URL under two env vars would count twice towards the retry budget.
+        return list(dict.fromkeys(urls))
 
     def execute(self, operation: Callable[..., T], *args, **kwargs) -> T:
         """Execute any Web3 operation with retry logic"""
@@ -229,6 +249,8 @@ class Web3Client(RetryProviders):
     def batch_requests(self):
         return self.w3.batch_requests()
 
+    # The only retry layer for batches: MultiHTTPProvider does not wrap
+    # make_batch_request, so a failing batch is not retried at two levels.
     @retry_with_provider_rotation
     def execute_batch(self, batch):
         return batch.execute()
