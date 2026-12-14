@@ -44,7 +44,8 @@
 | Nominal floor breach | Floor > sUSD3 backing valued in USDC (alert-once) | MEDIUM |
 | Protocol paused | `IS_PAUSED` transitions to true (alert-once) | CRITICAL |
 | Borrower delinquent/default watch | New milestone: delinquent, ≤14d, ≤7d, ≤3d, ≤1d, default | MEDIUM |
-| DefiLlama Verified source issue | Record marked out of date, stale verification or source data, or required source missing | MEDIUM |
+| DefiLlama Verified source issue | DefiLlama reports `state.upToDate: false` (with its `state.error`), or a required source is missing | MEDIUM |
+| DefiLlama Verified stale data | Verification run, bank balance, or originator document older than its age limit | LOW |
 | DefiLlama Verified unavailable | 2 consecutive runs without a usable JSON report | LOW |
 | DefiLlama Verified outage continues | 6 consecutive runs without a usable JSON report | MEDIUM |
 | Monitoring run failure | Uncaught exception in `main()` | LOW |
@@ -102,8 +103,9 @@ complete reserves and liabilities, borrower addresses or individual loan IDs, or
 attestation. The 99% and 95% Accountable coverage bands cannot be applied to these figures, and
 MorphoCredit total borrow and Envio borrower rows cannot be reconciled to this disclosure.
 
-The monitor uses the following age limits. Cadences are operational estimates based on the
-source methodology and observed timestamps. Document ages count UTC calendar days.
+The monitor uses the following age limits. The cadences are the ones the record's methodology
+states; the grace is our own, since the record publishes no lateness limit. Document ages count
+UTC calendar days.
 DefiLlama publishes only the latest record, so the monitor keeps the last 12 distinct
 `reportDate` values per originator in monitor state (`3JANE_DEFILLAMA_VERIFIED_REPORT_DATES`,
 a JSON object keyed by originator) and logs each new date with the gap since the previous one.
@@ -112,16 +114,28 @@ Use that history to replace these estimates with the observed cadence.
 | Source | Cadence + grace | Maximum age |
 |--------|-----------------|-------------|
 | Verification run (`timestampOnRun`) and Erebor Bank balance | Hourly + 2 hours | 3 hours |
-| LendSwift, GigFi, and Slope documents | Weekly + 3 days | 10 days |
-| Settle documents | Monthly (up to 31 days) + 7 days | 38 days |
+| LendSwift and GigFi documents ("weekly surveillance report") | Weekly + 3 days | 10 days |
+| Slope documents (remittance reports, stated "twice a week") | Weekly + 3 days | 10 days |
+| Settle documents (sale tapes, payment schedules, "monthly servicer reports") | Monthly (up to 31 days) + 7 days | 38 days |
 
-A missing required source, stale timestamp, or provider `state.upToDate: false` sends a MEDIUM
-alert when the set of issues changes. A usable report clears the availability failure streak
-even if its data is stale. Redirects, non-JSON responses, HTTP failures, invalid JSON or
+The Slope limit is looser than its stated cadence: in December 2026 its latest remittance report
+was 25 days old, so the twice-weekly cadence is not observed in practice.
+
+`state.upToDate` does not measure document age. It is `false` when DefiLlama's last run failed to
+read a source, usually with a reason in `state.error`; the record otherwise counts each originator
+"from its latest document until a newer one replaces it, however old it is". So the two kinds of
+issue alert separately, each when its own set of issues changes:
+
+- **MEDIUM:** `state.upToDate: false` (the alert includes `state.error`), or a required source
+  missing from the record.
+- **LOW:** a stale verification run, bank balance, or originator document. This is disclosure
+  lag: DefiLlama keeps counting the old figure.
+
+A usable report clears the availability failure streak even if its data is stale. Redirects, non-JSON responses, HTTP failures, invalid JSON or
 schema, and unexpected errors while fetching or evaluating the report count as unavailable. Each
 run counts once, and an availability alert is marked sent only after Telegram accepts it, so a
-failed send retries on the next failed run. A failed source-issue alert retries on the next run
-and does not count as a feed outage. Availability alerts stay at LOW and MEDIUM because they
+failed send retries on the next failed run. A failed source-issue or stale-data alert retries on
+the next run and does not count as a feed outage. Availability alerts stay at LOW and MEDIUM because they
 reflect feed health. The feed check runs first, in its own failure
 boundary, so it still runs when RPC access fails, and its failures cannot skip the onchain and
 Envio checks. Document dates may be up to one calendar day ahead of the UTC verification run,

@@ -46,7 +46,7 @@ protocols:
       - name: "Borrower Default Watch"
         description: "Envio-backed MorphoCredit borrower watch using live ProtocolConfig timing; MEDIUM alerts when unpaid obligations become delinquent after grace or reach default"
       - name: "DefiLlama Verified"
-        description: "Offchain loan verification report and bank cash source freshness, missing originators or sources, and consecutive JSON feed failures"
+        description: "Offchain loan verification report: MEDIUM when DefiLlama marks it not up to date or a required originator or source is missing, LOW for stale documents, bank balance or verification run, and consecutive JSON feed failures"
       - name: "Timelock"
         description: "CallScheduled events from 24h and 7-day TimelockControllers via Envio"
 

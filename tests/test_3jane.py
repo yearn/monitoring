@@ -1003,8 +1003,39 @@ def test_verified_issues_dedupe_and_rearm(monkeypatch: pytest.MonkeyPatch) -> No
         ("MEDIUM", "3jane"),
     ]
     assert "Erebor Bank" in alerts[0].message
-    assert "out of date" in alerts[0].message
+    assert "not up to date" in alerts[0].message
     assert cache[module.CACHE_KEY_VERIFIED_FAILURE_STREAK] == "0"
+
+
+def test_verified_stale_data_is_low_and_deduped_apart_from_provider_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stale documents alert at LOW; a later provider-state failure alerts at MEDIUM without re-sending them."""
+    module = load_3jane_module()
+    cache = stub_cache(monkeypatch, module)
+    alerts: list[Alert] = []
+    monkeypatch.setattr(module, "send_alert", alerts.append)
+    path = Path(__file__).with_name("fixtures") / "defillama_verified_3jane.json"
+    now = datetime(2026, 11, 23, 14, 30, tzinfo=timezone.utc)
+    report = parse_report(json.loads(path.read_text()), module.VERIFIED_FEED, now)
+    gigfi = ("Warehouse Loans", "GigFi")
+    loans = dict(report.loans)
+    loans[gigfi] = replace(loans[gigfi], report_date=now.date() - timedelta(days=30))
+    stale = replace(report, loans=loans)
+    failing = replace(stale, up_to_date=False, state_error="Can't fetch the bank balance")
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = now
+    monkeypatch.setattr(module, "datetime", clock)
+    monkeypatch.setattr(module, "fetch_report", Mock(side_effect=[stale, stale, failing, failing, stale]))
+
+    for _ in range(5):
+        module.check_defillama_verified()
+
+    assert [alert.severity.value for alert in alerts] == ["LOW", "MEDIUM"]
+    assert "stale data" in alerts[0].message
+    assert "GigFi (Warehouse Loans)" in alerts[0].message
+    assert "Can't fetch the bank balance" in alerts[1].message
+    assert "GigFi" not in alerts[1].message
+    assert cache[module.CACHE_KEY_VERIFIED_ISSUES] == ""
+    assert "GigFi" in cache[module.CACHE_KEY_VERIFIED_STALE_ISSUES]
 
 
 def test_main_checks_verified_even_when_onchain_reads_fail(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1093,7 +1124,7 @@ def test_verified_issue_alert_send_failure_is_not_an_outage(monkeypatch: pytest.
 
     module.check_defillama_verified()
     assert send.call_count == 2
-    assert "out of date" in send.call_args.args[0].message
+    assert "not up to date" in send.call_args.args[0].message
     assert cache[module.CACHE_KEY_VERIFIED_ISSUES]
 
 

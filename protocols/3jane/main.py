@@ -57,6 +57,7 @@ from utils.defillama_verified import (
     VerifiedFeedConfig,
     VerifiedLoanReport,
     fetch_report,
+    is_stale_issue,
     report_issues,
 )
 from utils.drawdown import peak_drawdown_dispatch_eligible
@@ -142,7 +143,10 @@ CACHE_KEY_IDLE_LIQUIDITY_ALERTED = "3JANE_IDLE_LIQUIDITY_ALERTED"
 CACHE_KEY_VERIFIED_FAILURE_STREAK = "3JANE_DEFILLAMA_VERIFIED_FAILURE_STREAK"
 # Highest VERIFIED_AVAILABILITY_ALERTS level delivered during the current outage.
 CACHE_KEY_VERIFIED_ALERTED_STREAK = "3JANE_DEFILLAMA_VERIFIED_ALERTED_STREAK"
+# Provider-state and missing-source issues (MEDIUM), deduplicated apart from
+# stale-data issues (LOW) so a change in one group does not re-send the other.
 CACHE_KEY_VERIFIED_ISSUES = "3JANE_DEFILLAMA_VERIFIED_ISSUES"
+CACHE_KEY_VERIFIED_STALE_ISSUES = "3JANE_DEFILLAMA_VERIFIED_STALE_ISSUES"
 CACHE_KEY_VERIFIED_REPORT_DATES = "3JANE_DEFILLAMA_VERIFIED_REPORT_DATES"
 
 # --- ProtocolConfig keys (keccak256 of the string label) ---
@@ -1314,32 +1318,67 @@ def _evaluate_verified_report() -> dict[str, str] | None:
     return None
 
 
+def _alert_verified_issues(issues: dict[str, str], cache_key: str, severity: AlertSeverity, title: str) -> None:
+    """Send one alert when a group of Verified issues changes, then remember the group.
+
+    Clearing a group sends nothing. The group is stored only after the alert is
+    accepted, so a failed send retries on the next run.
+
+    Args:
+        issues: Issue key to description for this group.
+        cache_key: Monitor state key holding the last alerted group.
+        severity: Alert severity for this group.
+        title: Alert heading.
+    """
+    current = json.dumps(sorted(issues)) if issues else ""
+    previous = get_last_value_for_key_from_file(CACHE_FILENAME, cache_key) or ""
+    if current == previous:
+        return
+    if issues:
+        details = "\n".join(f"- {escape_markdown(detail)}" for detail in issues.values())
+        send_alert(
+            Alert(severity, f"*{title}*\n{details}\n[DefiLlama Verified]({VERIFIED_FEED.dashboard_url})", PROTOCOL)
+        )
+    set_cache_value(cache_key, current)
+
+
 def check_defillama_verified() -> None:
-    """Check the offchain loan record in isolation from the core 3Jane checks."""
+    """Check the offchain loan record in isolation from the core 3Jane checks.
+
+    DefiLlama reporting a record as not up to date, or a required source missing,
+    is a MEDIUM alert. Old documents and timestamps are LOW: DefiLlama keeps
+    counting them, so they are disclosure lag, not a failed verification.
+    """
     try:
         issues = _evaluate_verified_report()
-        if issues is None:
-            return
-        current = json.dumps(sorted(issues)) if issues else ""
-        previous = get_last_value_for_key_from_file(CACHE_FILENAME, CACHE_KEY_VERIFIED_ISSUES) or ""
-        if current == previous:
-            return
-        if issues:
-            details = "\n".join(f"- {escape_markdown(detail)}" for detail in issues.values())
-            send_alert(
-                Alert(
-                    AlertSeverity.MEDIUM,
-                    f"*3Jane DefiLlama Verified source issues*\n{details}\n"
-                    f"[DefiLlama Verified]({VERIFIED_FEED.dashboard_url})",
-                    PROTOCOL,
-                )
-            )
-        set_cache_value(CACHE_KEY_VERIFIED_ISSUES, current)
     except Exception:
-        # Failure boundary: the onchain checks in main() must still run. Feed and
-        # evaluation failures were already counted; this only catches alert
-        # delivery and cache errors, which retry on the next run.
-        logger.exception("DefiLlama Verified alerting failed")
+        logger.exception("DefiLlama Verified check failed")
+        return
+    if issues is None:
+        return
+    groups = (
+        (
+            {key: detail for key, detail in issues.items() if not is_stale_issue(key)},
+            CACHE_KEY_VERIFIED_ISSUES,
+            AlertSeverity.MEDIUM,
+            "3Jane DefiLlama Verified source issues",
+        ),
+        (
+            {key: detail for key, detail in issues.items() if is_stale_issue(key)},
+            CACHE_KEY_VERIFIED_STALE_ISSUES,
+            AlertSeverity.LOW,
+            "3Jane DefiLlama Verified stale data",
+        ),
+    )
+    for group, cache_key, severity, title in groups:
+        try:
+            _alert_verified_issues(group, cache_key, severity, title)
+        except Exception:
+            # Failure boundary: the other group and the onchain checks in main()
+            # must still run. Feed and evaluation failures were already counted;
+            # this only catches alert delivery and cache errors, which retry on
+            # the next run.
+            logger.exception("DefiLlama Verified %s alerting failed", severity.value)
 
 
 def main() -> None:

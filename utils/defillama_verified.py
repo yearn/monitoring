@@ -20,6 +20,11 @@ MAX_CLOCK_SKEW = timedelta(minutes=5)
 # east of UTC can be a calendar day ahead of DefiLlama's UTC run timestamp.
 MAX_SOURCE_DATE_LEAD = timedelta(days=1)
 PRINCIPAL_TOTAL_TOLERANCE = Decimal("0.01")
+# Longest provider error message kept from state.error.
+MAX_STATE_ERROR_LENGTH = 300
+# Issue keys that only say a source is old. DefiLlama keeps counting a document
+# however old it is, so these are disclosure lag rather than a failed run.
+STALE_ISSUE_PREFIXES = ("report_age", "loan_stale:", "balance_stale:")
 
 type SourceKey = tuple[str, str]
 
@@ -81,6 +86,7 @@ class VerifiedLoanReport:
     total_principal_usd: Decimal
     loans: Mapping[SourceKey, VerifiedLoan]
     balances: Mapping[SourceKey, VerifiedBalance]
+    state_error: str | None = None
 
 
 def _object(value: Any, path: str) -> dict[str, Any]:
@@ -147,6 +153,8 @@ def parse_report(payload: Any, config: VerifiedFeedConfig, now: datetime) -> Ver
     up_to_date = state.get("upToDate")
     if not isinstance(up_to_date, bool):
         raise DefiLlamaVerifiedError("state.upToDate must be a boolean")
+    raw_error = state.get("error")
+    state_error = (raw_error.strip()[:MAX_STATE_ERROR_LENGTH] or None) if isinstance(raw_error, str) else None
 
     data = _object(body.get("data"), "data")
     timestamp = _timestamp(data.get("timestampOnRun"), "data.timestampOnRun", now)
@@ -176,7 +184,7 @@ def parse_report(payload: Any, config: VerifiedFeedConfig, now: datetime) -> Ver
     if abs(total - reported_total) > PRINCIPAL_TOTAL_TOLERANCE:
         raise DefiLlamaVerifiedError("data.totalPrincipalUsd disagrees with the sum of originator principal")
 
-    return VerifiedLoanReport(config.slug, up_to_date, timestamp, total, loans, balances)
+    return VerifiedLoanReport(config.slug, up_to_date, timestamp, total, loans, balances, state_error)
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -234,10 +242,17 @@ def fetch_report(config: VerifiedFeedConfig) -> VerifiedLoanReport:
 
 
 def report_issues(report: VerifiedLoanReport, config: VerifiedFeedConfig, now: datetime) -> dict[str, str]:
-    """Return stable identifiers and descriptions for stale or missing sources."""
+    """Return stable identifiers and descriptions for stale or missing sources.
+
+    ``state.upToDate: false`` means DefiLlama's last run failed to read a source,
+    not that a document is old: DefiLlama counts each document until a newer
+    one replaces it, however old it is. Use is_stale_issue() to tell the age
+    findings apart from the provider-state and missing-source ones.
+    """
     issues = {}
     if not report.up_to_date:
-        issues["provider_state"] = "DefiLlama marks this record as out of date"
+        detail = f": {report.state_error}" if report.state_error else ""
+        issues["provider_state"] = f"DefiLlama marks this record as not up to date{detail}"
 
     age = now - report.timestamp
     if age > config.report_max_age:
@@ -268,3 +283,8 @@ def report_issues(report: VerifiedLoanReport, config: VerifiedFeedConfig, now: d
                 f"(limit {format_age(int(max_age.total_seconds()))})"
             )
     return issues
+
+
+def is_stale_issue(key: str) -> bool:
+    """Return whether a report_issues() key only flags an old timestamp or document."""
+    return key.startswith(STALE_ISSUE_PREFIXES)
