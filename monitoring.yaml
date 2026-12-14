@@ -364,7 +364,7 @@ protocols:
       - protocols/safe/main.py
     monitors:
       - name: "Queued Transactions"
-        description: "Pending transactions across monitored Safe multisigs, including lower-nonce and replacement proposals. Alerts are deduplicated by safeTxHash after Telegram accepts them."
+        description: "Pending transactions across monitored Safe multisigs, including lower-nonce and replacement proposals. Alerts are deduplicated by safeTxHash after Telegram accepts them. The full-details gist includes the queued nonce and a link to the Safe's queue."
       - name: "Proxy Upgrades"
         description: "Proxy upgrades in queued txs, including multisend, Safe v1.5 self-calls and timelock calls, with a Wavey Gist verified source diff backed by Sourcify and Etherscan"
       - name: "Unexpected Proposers"

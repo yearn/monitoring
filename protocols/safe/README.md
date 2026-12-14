@@ -73,6 +73,11 @@ quota.
 
 ## What an alert contains
 
+The linked full-details report includes the queued nonce, including 0, and a link
+to that Safe's queue on app.safe.global. A small undecoded batch that would not
+otherwise get a report still does not; the Telegram message already carries the
+nonce and the queue link.
+
 Queued-tx alerts surface proxy upgrades, including upgrades inside multisend
 and timelock calls. The Queue Service does not decode calldata, so the monitor decodes multisend
 batches itself, and only for a DELEGATECALL into a known Safe multisend utility. For the v1.5.0
