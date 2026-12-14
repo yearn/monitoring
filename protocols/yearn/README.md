@@ -16,8 +16,30 @@ Where each script in this folder sends its alerts. "Yearn" is the public channel
 | `check_stuck_triggers.py` | Stuck TKS triggers | Yearn | — | `yearn` |
 | `check_timelock_delay.py` | Timelock min delay below 7 days | Yearn timelock topic (`TELEGRAM_TOPIC_ID_YEARN_TIMELOCK`), mirrored to Yearn timelock internal (`TELEGRAM_CHAT_ID_YEARN_TIMELOCK_INTERNAL`) | — | `yearn` (mirror: `YEARN_TIMELOCK_INTERNAL`) |
 | `check_indexer_freshness.py` | Envio indexer lag / unknown lag / outage | Envio (`TELEGRAM_CHAT_ID_ENVIO`) | Errors, then Yearn | `yearn-internal` |
+| `check_vault_endorsement.py` | yearn.fi vault endorsement evidence, Kong freshness, list shape | Yearn web (`TELEGRAM_CHAT_ID_YEARN_WEB`) | Errors, never the public Yearn group | `yearn-internal` |
 
-Envio errors raised inside the flow monitors follow the same Envio → errors → Yearn chain; the small-flows monitor stores them as `yearn-internal`. Unhandled crashes from any script go through `run_with_alert` to the errors channel, falling back to Yearn.
+Envio errors raised inside the flow monitors follow the same Envio → errors → Yearn chain; the small-flows monitor stores them as `yearn-internal`. Unhandled crashes from any script go through `run_with_alert` to the errors channel, falling back to Yearn. Vault-endorsement alerts stop at the errors channel and are stored as `yearn-internal`.
+
+## Vault Endorsement
+
+`yearn/check_vault_endorsement.py` watches the Kong fields yearn.fi uses to decide whether a vault page shows the "not endorsed by Yearn" warning. It runs every 20 minutes on the `twenty_minute` profile, after the Safe task. It only reads public Kong endpoints.
+
+A v3 vault's evidence is complete when `origin` is `yearn`, `inclusion.isYearn` is exactly true, and `type`, `kind` and `category` are all strings. That is when yearn.fi stops warning. Legacy v2 `governance` and `registry` come from `GET /api/rest/snapshot/{chainId}/{address}`, at most once an hour per vault (200 vaults per run). The script reports changes to those two fields and does not copy yearn.fi's governance allowlist.
+
+- v3 evidence becomes complete, including a new vault that already is: HIGH. These do not trigger emergency withdrawal.
+- evidence stops being complete, a complete v3 vault stops being v3, or a known v2 governance/registry value changes: MEDIUM
+- a new vault with incomplete evidence, a vault leaving the list, or a chain id not seen before: one log digest, no Telegram alert. A vault that leaves is remembered, so coming back unchanged is not treated as a new endorsement
+- more than 20% of the v3 vaults that were complete last run, and at least two of them, lose that evidence: one HIGH alert, and those new values are not stored, so the recovery does not alert once per vault. One vault is always its own alert. The same mass-loss set is re-sent at most once every 24 hours
+- a monitored list field disappears or changes type: one MEDIUM per field. Completeness is not compared until those fields are readable again. A missing field is not treated as unchanged or as null
+- `x-last-refresh` on one snapshot per run is missing or older than 60 minutes, or the vault list fails twice in a row: MEDIUM. Unknown freshness is not treated as fresh
+
+The first well-shaped list stores the baseline and does not alert, even if the snapshot header is already stale. An unchanged freshness, list, shape, or mass-loss problem is re-sent at most once every 24 hours; a different problem alerts on the next run.
+
+Alerts go to `TELEGRAM_CHAT_ID_YEARN_WEB` (the default bot). If that chat is unset they go to the errors channel. If the errors channel is also unset they are not sent. They never fall back to the public Yearn group. History is stored as `yearn-internal`, and crashes use `run_with_alert` with that same key.
+
+```bash
+uv run protocols/yearn/check_vault_endorsement.py --dry-run
+```
 
 ## Lender-Borrower Risk
 

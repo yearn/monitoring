@@ -47,6 +47,13 @@ CURATION_CHANNEL = "curation"
 # matching ``CURATION_CHANNEL``'s "fail-open to the protocol group" semantics.
 YEARN_MAINTENANCE_CHANNEL = "yearn_maintenance"
 
+# Channel key for yearn.fi web-team alerts (which vaults the site will present as
+# Yearn-endorsed). A standalone chat, ``TELEGRAM_CHAT_ID_YEARN_WEB``, served by the
+# DEFAULT bot. Fail closed: ``yearn_web_delivery_channel`` uses the errors channel
+# when this chat is unset, and returns None when that is unset too. Unlike curation
+# and maintenance, this channel must never fall back to a public protocol group.
+YEARN_WEB_CHANNEL = "yearn_web"
+
 # Longest wait honored from a Telegram 429 `retry_after` before giving up. Alert
 # bursts during an incident hit the per-chat rate limit; one bounded retry keeps
 # the alert instead of dropping it.
@@ -446,6 +453,23 @@ def resolve_channel(channel: str, fallback: str) -> str:
         fallback: Channel to use when the preferred one has no chat id.
     """
     return channel if os.getenv(f"TELEGRAM_CHAT_ID_{channel.upper()}") else fallback
+
+
+def yearn_web_delivery_channel() -> str | None:
+    """Return where yearn.fi vault-endorsement alerts may be sent.
+
+    Prefers ``TELEGRAM_CHAT_ID_YEARN_WEB``. If that chat is unset, uses the errors
+    channel when one is configured. Returns None when neither exists so the caller
+    does not fall back to a public protocol group.
+
+    Returns:
+        ``yearn_web``, ``errors``, or None.
+    """
+    if os.getenv(f"TELEGRAM_CHAT_ID_{YEARN_WEB_CHANNEL.upper()}"):
+        return YEARN_WEB_CHANNEL
+    if error_channel_configured():
+        return ERROR_CHANNEL
+    return None
 
 
 def _send_labelled(
