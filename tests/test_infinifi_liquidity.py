@@ -247,8 +247,21 @@ def test_unpriced_farm_keeps_known_liquidity_and_does_not_dispatch(
             calls.functions.totalAssetsValue.return_value.call.return_value = 100_000_000 * 10**18
         return calls
 
+    class _Batch:
+        def __enter__(self) -> "_Batch":
+            self.items: list[object] = []
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+        def add(self, payload: object) -> None:
+            self.items.append(payload)
+
     client = MagicMock()
     client.get_contract.side_effect = contract
+    client.batch_requests.side_effect = lambda: _Batch()
+    client.execute_batch.side_effect = lambda batch: batch.items
     snapshot = liquidity.fetch_liquid_snapshot(client, 10)
 
     assert snapshot.liquidity_usd == Decimal(1_000_000)
@@ -257,7 +270,8 @@ def test_unpriced_farm_keeps_known_liquidity_and_does_not_dispatch(
 
     check_liquid_coverage(snapshot)
     assert reserve_state["alerts"] == []
-    assert liquidity._COVERAGE_KEY not in reserve_state["values"]
+    assert reserve_state["values"][liquidity._COVERAGE_KEY] == 0
+    assert reserve_state["values"][liquidity._CRITICAL_KEY] == 0
 
     run_main(
         monkeypatch,
@@ -299,8 +313,8 @@ def test_main_zero_liquidity_alerts_coverage_and_redemption_pressure(
 
     alerts = reserve_state["alerts"]
     assert reserve_state["errors"] == []
-    assert [alert.severity for alert in alerts] == [AlertSeverity.HIGH, AlertSeverity.HIGH]
-    assert "below 10%" in alerts[0].message
+    assert [alert.severity for alert in alerts] == [AlertSeverity.CRITICAL, AlertSeverity.HIGH]
+    assert "below 3% of TVL" in alerts[0].message
     assert "unbounded (no withdrawable liquidity)" in alerts[1].message
 
 
@@ -313,7 +327,7 @@ def test_main_zero_liquidity_without_pending_redemptions_clears_pressure(
         snapshot=_snapshot("0", "80000000", "100000000"),
     )
 
-    assert [alert.severity for alert in reserve_state["alerts"]] == [AlertSeverity.HIGH]
+    assert [alert.severity for alert in reserve_state["alerts"]] == [AlertSeverity.CRITICAL]
     assert reserve_state["values"][f"{infinifi.PROTOCOL}_redemption_pressure_breach"] == 0
 
 
