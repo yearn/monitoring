@@ -10,7 +10,7 @@ from typing import Any
 from eth_utils import keccak, to_checksum_address
 from web3.logs import DISCARD
 
-from protocols.infinifi import l2_vaults, losses
+from protocols.infinifi import junior, l2_vaults, losses
 from protocols.infinifi.common import (
     ACCOUNTING,
     IUSD,
@@ -56,10 +56,23 @@ CREATE TABLE IF NOT EXISTS infinifi_live_decisions (
 )
 """
 
-# Waterfall legs are one alert per transaction. An Outland tx may update multiple vaults.
-_EVENT_GROUP = "CASE WHEN e.event_name = 'PortalUpdate' THEN e.event_id ELSE 'waterfall' END"
+# Only loss waterfall legs share a transaction-level alert.
+_WATERFALL_EVENTS = frozenset({"LossesApplied", "CriticalLoss", "VaultLoss", "PriceSet"})
+_WATERFALL_SQL = ", ".join(f"'{name}'" for name in sorted(_WATERFALL_EVENTS))
+_EVENT_GROUP = f"CASE WHEN e.event_name IN ({_WATERFALL_SQL}) THEN 'waterfall' ELSE e.event_id END"
 _AlertSource = Callable[[dict[str, Any]], Alert | None]
 _Publisher = Callable[[Alert, str], bool]
+
+
+def indexed_log(client: Web3Client, receipt: Any, event: dict[str, Any], abi: list[dict]) -> dict:
+    """Decode the exact emitter and log index reported by Envio from a canonical receipt."""
+    address = to_checksum_address(event["contractAddress"])
+    contract = client.get_contract(address, abi)
+    logs = getattr(contract.events, event["eventName"])().process_receipt(receipt, errors=DISCARD)
+    for log in logs:
+        if int(log["logIndex"]) == int(event["logIndex"]) and log["address"].lower() == address.lower():
+            return dict(log)
+    raise ValueError(f"RPC receipt does not contain indexed {event['eventName']}")
 
 
 def _outland_message(client: Web3Client, receipt: Any, event: dict[str, Any]) -> str | None:
@@ -124,12 +137,26 @@ def _waterfall_messages(client: Web3Client, receipt: Any, event: dict[str, Any])
 
 
 def build_risk_alert(event: dict[str, Any]) -> Alert | None:
-    """Check receipt provenance and render an inclusion-time alert with dispatch disabled."""
+    """Check receipt provenance and render an inclusion-time alert with dispatch disabled.
+
+    Events outside the loss waterfall, an unwind start, and an Outland update
+    are recorded without a page. A pause or other log in the same transaction
+    must not rebuild the waterfall alert.
+    """
+    name = event["eventName"]
+    if name not in _WATERFALL_EVENTS | {"UnwindingStarted", "PortalUpdate"}:
+        return None
     client = ChainManager.get_client(Chain.MAINNET)
     receipt = client.eth.get_transaction_receipt(event["transactionHash"])
     if bytes(receipt["blockHash"]).hex() != event["blockHash"].lower().removeprefix("0x"):
         raise ValueError("RPC and Envio disagree on the transaction block hash")
-    if event["eventName"] == "PortalUpdate":
+    if name == "UnwindingStarted":
+        if event["contractAddress"].lower() != UNWINDING_MODULE.lower():
+            return None
+        log = indexed_log(client, receipt, event, junior._UNWIND_ABI)
+        message = junior.live_unwind_message(client, event, log)
+        severity = AlertSeverity.HIGH
+    elif name == "PortalUpdate":
         message = _outland_message(client, receipt, event)
         severity = AlertSeverity.MEDIUM
     else:

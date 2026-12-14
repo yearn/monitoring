@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from protocols.infinifi.common import SIUSD, WAD
-from protocols.infinifi.live_risk import LiveRiskConsumer, _waterfall_messages
+from protocols.infinifi.live_risk import LiveRiskConsumer, _waterfall_messages, build_risk_alert
 from protocols.infinifi.risk_stream import INFINIFI_RISK_STREAM, infinifi_risk_scope
 from protocols.timelock.event_subscriber import parse_streams
 from utils.alert import Alert, AlertSeverity
@@ -36,6 +36,7 @@ def test_worker_uses_registered_envio_stream_scope() -> None:
 def test_retry_restart_grouping_and_reorg(tmp_path: Path, monkeypatch) -> None:
     """Skipped delivery survives restart and each included transaction alerts once."""
     monkeypatch.setenv("INFINIFI_LIVE_DELIVERY", "production")
+    monkeypatch.setenv("INFINIFI_EVENT_START_BLOCK", "100")
     monkeypatch.setenv("INFINIFI_LIVE_FROM_BLOCK", "100")
     monkeypatch.setenv("INFINIFI_EVENT_START_BLOCK", "100")
     inbox = EventInbox(INFINIFI_RISK_STREAM, str(tmp_path / "inbox.db"))
@@ -63,6 +64,13 @@ def test_retry_restart_grouping_and_reorg(tmp_path: Path, monkeypatch) -> None:
     assert sender.call_args.args[0].dispatch is False
     assert make().process_once() == 0
     assert sender.call_count == 3
+
+
+def test_paused_beside_a_loss_is_not_another_waterfall_alert() -> None:
+    """A non-waterfall log in the loss transaction must not page the waterfall again."""
+    assert build_risk_alert(_event(100, 4, "Paused")) is None
+    assert build_risk_alert(_event(100, 5, "Unpaused")) is None
+    assert build_risk_alert(_event(100, 6, "UnwindingCanceled")) is None
 
 
 def test_waterfall_ignores_zero_vault_loss_and_checks_emitter() -> None:
