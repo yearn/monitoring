@@ -1,6 +1,16 @@
-"""Envio scope for the InfiniFi loss, oracle and Outland event stream."""
+"""Envio scope for the InfiniFi loss, junior, custody and access event stream."""
 
-from protocols.infinifi.common import ACCOUNTING, LOCKING_CONTROLLER, PORTAL_HUB, SIUSD, UNWINDING_MODULE
+from protocols.infinifi.common import (
+    ACCOUNTING,
+    CORE,
+    EMERGENCY_WITHDRAWAL,
+    FARM_REGISTRY,
+    GATEWAY,
+    LOCKING_CONTROLLER,
+    PORTAL_HUB,
+    SIUSD,
+    UNWINDING_MODULE,
+)
 from utils.subscriber.stream import EventStream, StreamLabel, StreamScope
 
 INFINIFI_RISK_STREAM = EventStream(
@@ -24,8 +34,12 @@ def infinifi_risk_scope() -> StreamScope:
         LOCKING_CONTROLLER: "InfiniFi LockingController",
         UNWINDING_MODULE: "InfiniFi UnwindingModule",
         SIUSD: "InfiniFi siUSD",
+        GATEWAY: "InfiniFi siUSD Unstake Gateway",
         ACCOUNTING: "InfiniFi iUSD oracle",
         PORTAL_HUB: "InfiniFi OutlandVaults",
+        CORE: "InfiniFi Core",
+        EMERGENCY_WITHDRAWAL: "InfiniFi EmergencyWithdrawal",
+        FARM_REGISTRY: "InfiniFi FarmRegistry",
     }
     return StreamScope(
         addresses={1: {address.lower() for address in contracts}},

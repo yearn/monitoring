@@ -10,17 +10,34 @@ This folder contains monitoring scripts for the Infinifi protocol.
 
 [Risk Score Report](https://github.com/yearn/risk-score/blob/master/reports/report/infinifi.md)
 
-## Alerts
+## Coverage at a glance
 
-- **Liquid Coverage**: HIGH alert if withdrawable liquidity is below **10% of free iUSD**. Liquidity is the sum of `liquidity()` on `FarmRegistry` type-1 farms whose asset symbol is USDC, USDT, DAI, or USDS, normalized by the asset's decimals. A farm with another asset and a nonzero balance is left out of the sum and named on the errors channel; the sum is then only a lower bound, so coverage and redemption pressure do not emergency-dispatch. A zero balance on an unknown asset is ignored. Free iUSD is `totalSupply` minus the LockingController and UnwindingModule balances, all at the same block as the backing read. The API `totalLiquidAssetNormalized` figure is logged only: it books farms whose `liquidity()` is zero. The alert fires once per breach and re-arms after recovery or a monitoring gap over 3 hours. A failed read skips the check and is reported to the errors channel.
-- **Sustained thin liquidity**: HIGH alert, without emergency dispatch, if that same liquidity stays below **5% of on-chain TVL** (`Accounting.totalAssetsValue()`) for **seven days** of readings at most 3 hours apart. A longer gap restarts the streak. Recovery clears it.
-- **Reserve Ratio Breach**: Alert if liquid ratio falls below protocol `reserveRatio` target.
-- **Illiquid Ratio Breach**: Alert if illiquid ratio rises above protocol `illiquidTargetRatio`.
-- **Backing Per iUSD**: CRITICAL alert if `Accounting.totalAssetsValue() / iUSD totalSupply()` drops below `0.999`. Both values are read on-chain at the same Ethereum block, which is reported in the alert. `totalAssetsValue()` includes L2 (Base, Monad) deposits through their mainnet OutlandVaults. The API TVL is not used here because it can lag a mint by several blocks and produce a false alert. If the Accounting read fails, the check is skipped and an error is reported.
-- **Redemption Pressure**: Alert if `pending redemptions / withdrawable liquidity` exceeds `80%`, including any pending redemptions while withdrawable liquidity is zero. Pending redemptions come from the API. If that figure is missing, the check is skipped and an open breach stays open.
-- **Farm Allocation Shift**: Alert if any farm allocation ratio (`farm assets / total TVL`) changes by more than `FARM_RATIO_CHANGE_ALERT_THRESHOLD` versus cached ratio. Farms below 1% of total TVL are excluded.
-- **Farm Activation**: Alert if a farm previously at `0` cached ratio moves above `FARM_RATIO_ACTIVATION_ALERT_THRESHOLD` of total TVL.
-- **Junior floor**: see [Junior floor](#junior-floor). `junior.py` runs hourly.
+### Events
+
+Live delivery begins at the Envio cutover. Scheduled state checks continue.
+
+| Events | What they cover |
+| --- | --- |
+| `LossesApplied`, `CriticalLoss`, `VaultLoss` | Booked junior, unwinding, and siUSD losses. |
+| `PriceSet` | Active iUSD oracle written below $1. |
+| `PortalUpdate` | Outland vault write-downs or unusually large asset increases. |
+| `UnwindingStarted` | A single unwind of at least $500k or a seven-day unwind wave over 10% of junior. |
+| `TokensSent`, `TokensWithdrawn`, `CallSuccess`, `WhitelistUpdated` | Escrow cash movements, router outflows or approvals decoded from receipt `Transfer` and `Approval` logs, and whitelist changes. |
+| `EmergencyWithdraw`, `RoleGranted`, `RoleRevoked`, `Paused`, `Unpaused` | Emergency farm withdrawals, direct fund-related role changes, and siUSD vault withdrawal or Gateway unstaking pauses and resumptions. |
+| `UnwindingCanceled`, `Withdrawal`, `TotalAssetsUpdated`, `AssetsUpdated` | Inputs to junior position tracking, escrow report freshness, and PT-reUSD withdrawal accounting. |
+| `FarmsAdded`, `OracleSet`, `VaultSet` | Discover new maturity escrows, iUSD oracles, and Outland vaults. |
+| `CallScheduled` | Proposed short- and long-timelock changes. The team Safe queue is also monitored. |
+
+### Scheduled checks
+
+| Area | What triggers an alert |
+| --- | --- |
+| Backing and price | iUSD backing below 0.999, iUSD oracle below $1, or any siUSD share-price drop. |
+| Liquidity and redemptions | Withdrawable liquidity falls below 10% of free iUSD (supply outside locks and unwinds), or below 5% of TVL for seven days. Unfunded redemptions exceed 80% of liquidity (any demand at zero liquidity), or the on-chain queue or funded claims are nonempty. A liquid farm whose asset is not USDC, USDT, DAI, or USDS and that still holds liquidity is excluded and named on the errors channel. Coverage and redemption pressure do not emergency-dispatch while that sum is only a lower bound. |
+| Junior cover | Four-week slashable junior falls below 30% of the RWA book or 50% of the largest issuer's book. |
+| Supply and allocation | iUSD supply grows over 5%, an eligible farm's allocation moves over 30%, or a farm with zero previous allocation rises above 3% of TVL. |
+| Escrow and Outland | Router accounting or tracked position-token balances fall, a funded escrow goes over 48 hours without a book report, an Outland report is stale over 50 hours, or a watched escrow's book diverges from its issuer price. |
+| PT-reUSD unwind | After maturity, unexplained farm book loss exceeds 1% and is at least $10k, or at least 1,000 PT remains a week later. |
 
 ## RWA Monitoring Scope
 
@@ -141,9 +158,9 @@ It compares cached `totalSupply` deltas and alerts when the increase is above:
 
 ## Cache Freshness
 
-Skipped share-price, 10% coverage, and below-par oracle alerts retry with one emergency event ID, so a missed Telegram send does not open a second withdrawal after the destination cooldown. A skipped seven-day liquidity alert keeps its streak and retries on the next qualifying reading. It does not dispatch.
+Skipped share-price, 10% coverage, below-par oracle, backing, and redemption-pressure alerts retry with one emergency event ID, so a missed Telegram send does not open a second withdrawal after the destination cooldown. A skipped seven-day liquidity alert keeps its streak and retries on the next qualifying reading. It does not dispatch.
 
-Hourly delta baselines expire after 3 hours and initialize from the next valid observation. The 10% coverage breach and the iUSD oracle breach re-arm after that same gap. The seven-day liquidity streak restarts when the latest reading is more than 3 hours old, so downtime does not count as time below 5% of TVL. The siUSD share-price baseline does not expire. A redemption-pressure breach is cleared only when the API reports a pending amount.
+Hourly delta baselines expire after 3 hours and initialize from the next valid observation. The 10% coverage breach and the iUSD oracle breach re-arm after that same gap. The seven-day liquidity streak restarts when the latest reading is more than 3 hours old, so downtime does not count as time below 5% of TVL. The siUSD share-price baseline does not expire. A redemption-pressure breach clears after a successful on-chain reading within the limit.
 
 ### Emergency dispatch
 
@@ -168,9 +185,49 @@ sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
 - **Reserve Ratio Breach**: Alert if liquid ratio falls below protocol `reserveRatio` target.
 - **Illiquid Ratio Breach**: Alert if illiquid ratio rises above protocol `illiquidTargetRatio`.
 
+## Escrow, Roles, and the Redemption Queue
+
+`escrow.py` runs hourly.
+
+- **Router balances**: HIGH alert when a router loses its accounting asset or
+  one of the watched position tokens (mGLO, mF-ONE, NS2DRP, jsUSDC). The registry
+  supplies router discovery, including the Credi USDC escrow. Scheduled balances
+  also catch persistent withdrawals through existing token allowances.
+- **Stale book**: MEDIUM alert when an escrow funded for at least 48 hours has
+  no `TotalAssetsUpdated` report in that period. Deposits, withdrawals, and
+  router calls do not refresh report age. Reports come from Envio. Until the
+  index spans 48 hours, an escrow with no indexed report is not judged stale.
+- **Custody events**: `TokensSent` and `TokensWithdrawn` alert at MEDIUM.
+  Whitelist changes and router calls with outgoing ERC-20 transfers or positive
+  approvals alert at HIGH. These alerts leave emergency dispatch disabled.
+
+`issuer_prices.py` runs daily. It values each escrow's position-token balance at the issuer feed and compares it with `totalAssets()`. GDADF alerts when the book is more than 5% above that value. mF-ONE and New Silver 2 alert when the two differ by more than 2% in either direction. HIGH, without emergency dispatch.
+
+Before the live cutover, the hourly custody and access jobs read finalized events from Envio and decode them from their receipts.
+After cutover, the Envio subscriber delivers custody and access events at
+inclusion. The hourly balance, report-freshness, and redemption checks continue.
+
+- **Roles**: Core `RoleGranted` and `RoleRevoked` alert for direct changes,
+  including team Safe changes to roles administered by `MINOR_ROLES_MANAGER`.
+  iUSD receipt-token minters and burners, the governor, and other roles that
+  control protocol funds retain their alerts. The INFI governance-token admin,
+  minter, and burner are excluded. The seven-day governance and 90-day INFI
+  timelock senders are also filtered.
+- **siUSD exit pause**: HIGH alert on `Paused` or `Unpaused` from the siUSD
+  vault or the active Gateway. The vault pause blocks withdrawals and redemptions,
+  and the Gateway pause blocks user unstaking.
+- **Emergency withdraw**: CRITICAL alert on `EmergencyWithdraw`, without emergency dispatch.
+  The amount is scaled by the farm asset's decimals.
+
+Gateway controller and Core role-admin changes use the existing governance
+timelock monitor. INFI mints use their own 90-day timelock and are outside the
+access event stream.
+
+`main.py` also alerts MEDIUM, once per breach, when `RedeemController.queueLength()` or `totalPendingClaims()` is non-zero. The 80% pressure ratio compares unfunded queued iUSD, converted with `receiptToAsset`, to withdrawable liquidity at the same block. Funded but unclaimed collateral is shown separately.
+
 ## Governance Monitoring
 
-Governance monitoring will be monitored via Tenderly alerts on the following addresses:
+The team Safe is watched by the Safe queue monitor (`protocols/safe`). Timelocked calls are watched separately.
 
 **Team Multisig**:
 

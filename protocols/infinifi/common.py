@@ -11,6 +11,8 @@ from decimal import Decimal
 
 from eth_utils import to_checksum_address
 
+from utils.alert import Alert, send_alert
+
 EXPLORER = "https://etherscan.io"
 WAD = 10**18
 
@@ -41,7 +43,6 @@ INDEXED_OUTLAND_VAULTS = frozenset(
         to_checksum_address("0x77776F422B7EB0A95ccD35fBd088A5957D4408eA"),
     }
 )
-GOVERNANCE_TOKEN = to_checksum_address("0xf40C07D7cd45F291B93cA674Db66a15C8a98957E")
 
 # FarmRegistry farm types. 1 is instant-withdrawal farms.
 LIQUID_FARM_TYPE = 1
@@ -144,3 +145,9 @@ def live_event_cutover_block() -> int | None:
     if value < indexed_event_start_block():
         raise ValueError("INFINIFI_LIVE_FROM_BLOCK must not precede the first indexed InfiniFi block")
     return value
+
+
+def require_delivery(alert: Alert) -> None:
+    """Leave the notification pending when Telegram skips delivery."""
+    if not send_alert(alert):
+        raise RuntimeError("Telegram skipped the InfiniFi alert")

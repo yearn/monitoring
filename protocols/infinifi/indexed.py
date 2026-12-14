@@ -60,7 +60,9 @@ def indexed_range(first: int, last: int, emitter: str) -> tuple[int, int] | None
     return (first, last) if first <= last else None
 
 
-def fetch_indexed_rows(addresses: set[str], first: int, last: int, stream: Any = _EMITTER_STREAM) -> list[dict]:
+def fetch_indexed_rows(
+    addresses: set[str], first: int, last: int, stream: Any = _EMITTER_STREAM, since: int | None = None
+) -> list[dict]:
     """Return Envio rows for ``addresses`` in ``[first, last]``, in execution order.
 
     Args:
@@ -68,6 +70,7 @@ def fetch_indexed_rows(addresses: set[str], first: int, last: int, stream: Any =
         first: First block, inclusive.
         last: Last block, inclusive.
         stream: The InfiniFi stream variant to query.
+        since: Only rows with ``blockTimestamp`` at or after this Unix time.
 
     Raises:
         EnvioQueryError: Envio has not processed ``last`` yet, or a page failed.
@@ -77,7 +80,7 @@ def fetch_indexed_rows(addresses: set[str], first: int, last: int, stream: Any =
     head = fetch_chain_heads(post).get(1)
     if head is None or head.latest_processed_block < last:
         raise EnvioQueryError(f"InfiniFi events have not been indexed through block {last}")
-    rows, _ = fetch_range(post, stream, 1, addresses, first - 1, last, _PAGE_SIZE, _MAX_PAGES)
+    rows, _ = fetch_range(post, stream, 1, addresses, first - 1, last, _PAGE_SIZE, _MAX_PAGES, since)
     return rows
 
 
