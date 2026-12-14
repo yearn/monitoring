@@ -48,28 +48,29 @@ _ERC20_ABI = [
 ]
 
 
-def hold_message(pt_balance: Decimal, pt_symbol: str, maturity: int, now: int) -> str | None:
-    """Describe a principal-token balance still held a week after maturity.
+def hold_message(assets: Decimal, pt_balance: Decimal, pt_symbol: str, maturity: int, now: int) -> str | None:
+    """Describe a position still held a week after maturity.
 
     Args:
+        assets: Farm ``assets()`` in the asset token. This stays up after PT is redeemed to reUSD.
         pt_balance: Farm's PT balance, in whole tokens.
         pt_symbol: PT symbol.
         maturity: Farm maturity as a Unix timestamp.
         now: Unix time of this check.
 
     Returns:
-        Alert text when the balance is still material a week after maturity.
+        Alert text when the booked assets or the PT balance are still material a week after maturity.
     """
-    if now < maturity + HOLD_AFTER_SECONDS or pt_balance < HOLD_MIN_USD:
+    if now < maturity + HOLD_AFTER_SECONDS or (assets < HOLD_MIN_USD and pt_balance < HOLD_MIN_USD):
         return None
     when = datetime.fromtimestamp(maturity, UTC).strftime("%d/%m/%Y")
     age_days = (now - maturity) / 86_400
     return (
         "⚠️ *Infinifi PT-reUSD Still Held*\n\n"
-        f"The farm still holds {pt_balance:,.2f} {pt_symbol}, {age_days:.0f} days after maturity {when}.\n"
+        f"The farm's assets() are still {usd(assets)} and it holds {pt_balance:,.2f} {pt_symbol}, "
+        f"{age_days:.0f} days after maturity {when}.\n"
         f"Farm: {address_link(FARM)}\n\n"
-        "reUSD redemption is KYC-gated and instant redemptions pay only from the vault, "
-        "so USDC within a week was not expected. The position has not unwound."
+        "Redeeming PT into reUSD is not a return to USDC. reUSD redemption is KYC-gated."
     )
 
 
@@ -94,11 +95,11 @@ def _read(client: Web3Client, block_number: int) -> tuple[int, Decimal, int, Dec
     )
 
 
-def check_pendle(maturity: int, pt_balance: Decimal, pt_symbol: str, now: int) -> None:
+def check_pendle(maturity: int, assets: Decimal, pt_balance: Decimal, pt_symbol: str, now: int) -> None:
     """Alert once while the position is still held a week after maturity."""
     if now < maturity:
         return
-    held = hold_message(pt_balance, pt_symbol, maturity, now)
+    held = hold_message(assets, pt_balance, pt_symbol, maturity, now)
     last = int(get_last_value_for_key_from_file(cache_filename, _HOLD_KEY) or 0)
     if held is not None and last == 0:
         if not send_alert(Alert(AlertSeverity.MEDIUM, held, PROTOCOL)):
@@ -114,7 +115,7 @@ def main() -> None:
     try:
         maturity, assets, _decimals, pt_balance, pt_symbol = _read(client, block_number)
         logger.info("PT-reUSD maturity %s assets %s PT %s %s", maturity, usd(assets), f"{pt_balance:,.2f}", pt_symbol)
-        check_pendle(maturity, pt_balance, pt_symbol, int(block["timestamp"]))
+        check_pendle(maturity, assets, pt_balance, pt_symbol, int(block["timestamp"]))
     except Exception as error:
         logger.error("PT-reUSD check failed: %s", error)
         send_error_message(f"Infinifi PT-reUSD check failed at block {block_number}: {error}", PROTOCOL)

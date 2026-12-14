@@ -14,6 +14,8 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import uuid4
 
+from web3.exceptions import BadFunctionCallOutput, ContractLogicError
+
 from protocols.infinifi.common import (
     ACCOUNTING,
     FARM_REGISTRY,
@@ -43,11 +45,15 @@ PROTOCOL = "infinifi"
 logger = get_logger(f"{PROTOCOL}.liquidity")
 
 COVERAGE_MIN = Decimal("0.10")
+TVL_CRITICAL_MIN = Decimal("0.03")
 TVL_RATIO_MIN = Decimal("0.05")
 TVL_RATIO_DURATION_SECONDS = 7 * 24 * 60 * 60
 
 _COVERAGE_KEY = f"{PROTOCOL}_liquid_coverage_breach"
 _COVERAGE_DISPATCH_KEY = f"{PROTOCOL}_liquid_coverage_dispatch_id"
+_CRITICAL_KEY = f"{PROTOCOL}_liquid_coverage_critical_breach"
+_CRITICAL_DISPATCH_KEY = f"{PROTOCOL}_liquid_coverage_critical_dispatch_id"
+_CALL_REVERT = (ContractLogicError, BadFunctionCallOutput)
 _TVL_SINCE_KEY = f"{PROTOCOL}_liquid_tvl_below_since"
 _TVL_SEEN_KEY = f"{PROTOCOL}_liquid_tvl_below_seen"
 _TVL_BREACH_KEY = f"{PROTOCOL}_liquid_tvl_breach"
@@ -74,6 +80,8 @@ class LiquidSnapshot:
     # Farms with nonzero liquidity whose asset is not a known USD stable.
     # Their tokens are not counted, so liquidity_usd is a lower bound.
     unpriced: tuple[str, ...] = ()
+    # Farms whose liquidity() reverted. Counted as zero and named in the alert.
+    unreadable: tuple[str, ...] = ()
 
     @property
     def coverage(self) -> Decimal | None:
@@ -81,6 +89,40 @@ class LiquidSnapshot:
         if self.free_supply_usd <= 0:
             return None
         return self.liquidity_usd / self.free_supply_usd
+
+
+def _batch_call(client: Web3Client, functions: list, block_number: int) -> list:
+    """Read contract calls at one block in a single JSON-RPC batch."""
+    if not functions:
+        return []
+    with client.batch_requests() as batch:
+        for fn in functions:
+            batch.add(fn.call(block_identifier=block_number))
+        return list(client.execute_batch(batch))
+
+
+def _liquidity_by_farm(
+    client: Web3Client, farms: list[str], contracts: list, block_number: int
+) -> dict[str, int | None]:
+    """Return each farm's raw liquidity. A reverting farm is ``None`` and counts as zero.
+
+    A transport failure still propagates, so an RPC hiccup cannot look like empty liquidity.
+    """
+    calls = [contract.functions.liquidity() for contract in contracts]
+    try:
+        raw = _batch_call(client, calls, block_number)
+        return {farm: int(value) for farm, value in zip(farms, raw, strict=True)}
+    except _CALL_REVERT:
+        pass
+    except Exception as error:
+        logger.warning("Liquid farm batch failed (%s); reading farms one by one", error)
+    found: dict[str, int | None] = {}
+    for farm, contract in zip(farms, contracts, strict=True):
+        try:
+            found[farm] = int(contract.functions.liquidity().call(block_identifier=block_number))
+        except _CALL_REVERT:
+            found[farm] = None
+    return found
 
 
 def fetch_liquid_snapshot(client: Web3Client, block_number: int) -> LiquidSnapshot:
@@ -97,34 +139,59 @@ def fetch_liquid_snapshot(client: Web3Client, block_number: int) -> LiquidSnapsh
         so one unknown asset cannot hide the other farms' withdrawable liquidity.
     """
     registry = client.get_contract(FARM_REGISTRY, _REGISTRY_ABI)
-    farms = registry.functions.getTypeFarms(LIQUID_FARM_TYPE).call(block_identifier=block_number)
+    farms = list(registry.functions.getTypeFarms(LIQUID_FARM_TYPE).call(block_identifier=block_number))
+    contracts = [client.get_contract(farm, _FARM_ABI) for farm in farms]
+    raw_liquidity = _liquidity_by_farm(client, farms, contracts, block_number)
     liquidity = Decimal(0)
     unpriced: list[str] = []
-    for farm in farms:
-        farm_contract = client.get_contract(farm, _FARM_ABI)
-        raw_liquidity = int(farm_contract.functions.liquidity().call(block_identifier=block_number))
-        asset = farm_contract.functions.assetToken().call(block_identifier=block_number)
-        token = client.get_contract(asset, _ERC20_ABI)
-        symbol = str(token.functions.symbol().call(block_identifier=block_number))
-        if symbol not in USD_STABLE_SYMBOLS:
-            if raw_liquidity > 0:
+    unreadable = [farm for farm, raw in raw_liquidity.items() if raw is None]
+    readable = [
+        (farm, contract, raw)
+        for farm, contract, raw in (
+            (farm, contract, raw_liquidity[farm]) for farm, contract in zip(farms, contracts, strict=True)
+        )
+        if raw is not None and raw > 0
+    ]
+    if readable:
+        assets = _batch_call(
+            client, [contract.functions.assetToken() for _farm, contract, _raw in readable], block_number
+        )
+        tokens = [client.get_contract(asset, _ERC20_ABI) for asset in assets]
+        symbols = _batch_call(client, [token.functions.symbol() for token in tokens], block_number)
+        priced = [
+            (farm, raw, asset, token)
+            for (farm, _contract, raw), asset, token, symbol in zip(readable, assets, tokens, symbols, strict=True)
+            if str(symbol) in USD_STABLE_SYMBOLS
+        ]
+        for (farm, _contract, raw), asset, symbol in zip(readable, assets, symbols, strict=True):
+            if str(symbol) not in USD_STABLE_SYMBOLS:
                 unpriced.append(f"{symbol} farm {farm} asset {asset}")
-            continue
-        decimals = int(token.functions.decimals().call(block_identifier=block_number))
-        liquidity += token_amount(raw_liquidity, decimals)
+        if priced:
+            decimals = _batch_call(
+                client, [token.functions.decimals() for _farm, _raw, _asset, token in priced], block_number
+            )
+            for (_farm, raw, _asset, _token), places in zip(priced, decimals, strict=True):
+                liquidity += token_amount(int(raw), int(places))
 
-    iusd = client.get_contract(IUSD, _ERC20_ABI).functions
-    supply = int(iusd.totalSupply().call(block_identifier=block_number))
-    locked = int(iusd.balanceOf(LOCKING_CONTROLLER).call(block_identifier=block_number))
-    unwinding = int(iusd.balanceOf(UNWINDING_MODULE).call(block_identifier=block_number))
+    iusd = client.get_contract(IUSD, _ERC20_ABI)
     accounting = client.get_contract(ACCOUNTING, _ACCOUNTING_ABI)
-    tvl = int(accounting.functions.totalAssetsValue().call(block_identifier=block_number))
+    supply, locked, unwinding, tvl = _batch_call(
+        client,
+        [
+            iusd.functions.totalSupply(),
+            iusd.functions.balanceOf(LOCKING_CONTROLLER),
+            iusd.functions.balanceOf(UNWINDING_MODULE),
+            accounting.functions.totalAssetsValue(),
+        ],
+        block_number,
+    )
     return LiquidSnapshot(
         liquidity_usd=liquidity,
-        free_supply_usd=token_amount(supply - locked - unwinding, 18),
-        tvl_usd=token_amount(tvl, 18),
+        free_supply_usd=token_amount(int(supply) - int(locked) - int(unwinding), 18),
+        tvl_usd=token_amount(int(tvl), 18),
         block_number=block_number,
         unpriced=tuple(unpriced),
+        unreadable=tuple(unreadable),
     )
 
 
@@ -154,8 +221,31 @@ def _coverage_message(snapshot: LiquidSnapshot, coverage: Decimal) -> str:
         f"Free iUSD: {usd(snapshot.free_supply_usd)}\n"
         f"TVL: {usd(snapshot.tvl_usd)}\n"
         f"Block: {snapshot.block_number}\n"
-        f"Farms: {address_link(FARM_REGISTRY)}"
+        f"Farms: {address_link(FARM_REGISTRY)}" + _unreadable_line(snapshot)
     )
+
+
+def _critical_message(snapshot: LiquidSnapshot) -> str:
+    ratio = snapshot.liquidity_usd / snapshot.tvl_usd if snapshot.tvl_usd > 0 else Decimal(0)
+    return (
+        "🚨 *Infinifi Liquid Coverage Critical*\n\n"
+        f"Withdrawable liquidity is {usd(snapshot.liquidity_usd)} ({ratio:.2%} of TVL), "
+        f"below {TVL_CRITICAL_MIN:.0%} of TVL.\n"
+        f"Free iUSD: {usd(snapshot.free_supply_usd)}\n"
+        f"TVL: {usd(snapshot.tvl_usd)}\n"
+        f"Block: {snapshot.block_number}\n"
+        f"Farms: {address_link(FARM_REGISTRY)}"
+        + _unreadable_line(snapshot)
+        + "\n\nThe 10% coverage alert has already fired or is firing with this one. "
+        "This is the collapse line."
+    )
+
+
+def _unreadable_line(snapshot: LiquidSnapshot) -> str:
+    if not snapshot.unreadable:
+        return ""
+    names = ", ".join(address_link(farm) for farm in snapshot.unreadable)
+    return f"\nFarms counted as zero because liquidity() reverted: {names}"
 
 
 def _tvl_message(snapshot: LiquidSnapshot, since: int) -> str:
@@ -172,13 +262,46 @@ def _tvl_message(snapshot: LiquidSnapshot, since: int) -> str:
     )
 
 
+def _refresh_stored(key: str) -> None:
+    """Rewrite a latch so a gap does not look like a recovery."""
+    stored = get_last_value_for_key_from_file(cache_filename, key)
+    write_last_value_with_timestamp_to_file(cache_filename, key, 0 if stored == 0 else stored)
+
+
+def _raise_latched(key: str, dispatch_key: str, breached: bool, alert: Alert | None = None) -> bool:
+    """Alert once per breach. A skipped send keeps the same emergency id."""
+    last = int(get_fresh_last_value_for_key_from_file(cache_filename, key, HOURLY_CACHE_STALE_AFTER_SECONDS))
+    latched = breached
+    if breached and last == 0:
+        if alert is None:
+            raise ValueError(f"missing alert for {key}")
+        dispatch_id = _reuse_dispatch_id(dispatch_key)
+        latched = send_alert(
+            Alert(
+                alert.severity,
+                alert.message,
+                alert.protocol,
+                dispatch=alert.dispatch,
+                dispatch_id=dispatch_id,
+            )
+        )
+        if latched:
+            _clear_dispatch_id(dispatch_key)
+    elif not breached:
+        _clear_dispatch_id(dispatch_key)
+    write_last_value_with_timestamp_to_file(cache_filename, key, 1 if latched else 0)
+    return latched
+
+
 def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> None:
     """Alert when withdrawable liquidity fails either coverage line.
 
     The 10% free-iUSD line alerts once per breach and re-arms after recovery or
-    a monitoring gap. A skipped Telegram send leaves that latch open and retries
-    with the same emergency id, so a failed delivery does not open a second
-    withdrawal after the destination cooldown. The 5%-of-TVL line alerts once the
+    a monitoring gap. Liquidity below 3% of TVL sends a second CRITICAL alert,
+    including after the 10% alert has already latched. A skipped Telegram send
+    leaves that latch open and retries with the same emergency id, so a failed
+    delivery does not open a second withdrawal after the destination cooldown.
+    The 5%-of-TVL line alerts once the
     breach has been observed for seven days of readings at most three hours apart,
     and stays quiet until liquidity recovers. A longer gap restarts that clock.
     It does not emergency-dispatch: a week of thin liquidity is a reassessment,
@@ -205,6 +328,8 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
         _clear_dispatch_id(_COVERAGE_DISPATCH_KEY)
     elif snapshot.unpriced:
         logger.warning("Liquid coverage left unchanged; unpriced farms: %s", "; ".join(snapshot.unpriced))
+        _refresh_stored(_COVERAGE_KEY)
+        _refresh_stored(_CRITICAL_KEY)
     else:
         logger.info(
             "Liquid coverage %.2f%% ($%s / $%s free iUSD)",
@@ -213,26 +338,27 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
             f"{snapshot.free_supply_usd:,.2f}",
         )
         breached = coverage < COVERAGE_MIN
-        last = int(
-            get_fresh_last_value_for_key_from_file(cache_filename, _COVERAGE_KEY, HOURLY_CACHE_STALE_AFTER_SECONDS)
-        )
-        latched = breached
-        if breached and last == 0:
-            # A skipped alert leaves the latch open and reuses this emergency id.
-            dispatch_id = _reuse_dispatch_id(_COVERAGE_DISPATCH_KEY)
-            latched = send_alert(
-                Alert(
-                    AlertSeverity.HIGH,
-                    _coverage_message(snapshot, coverage),
-                    PROTOCOL,
-                    dispatch_id=dispatch_id,
+        critical = snapshot.tvl_usd > 0 and snapshot.liquidity_usd < snapshot.tvl_usd * TVL_CRITICAL_MIN
+        if critical:
+            if (
+                _raise_latched(
+                    _CRITICAL_KEY,
+                    _CRITICAL_DISPATCH_KEY,
+                    True,
+                    Alert(AlertSeverity.CRITICAL, _critical_message(snapshot), PROTOCOL),
                 )
-            )
-            if latched:
+                and breached
+            ):
+                write_last_value_with_timestamp_to_file(cache_filename, _COVERAGE_KEY, 1)
                 _clear_dispatch_id(_COVERAGE_DISPATCH_KEY)
-        elif not breached:
-            _clear_dispatch_id(_COVERAGE_DISPATCH_KEY)
-        write_last_value_with_timestamp_to_file(cache_filename, _COVERAGE_KEY, 1 if latched else 0)
+        else:
+            _raise_latched(
+                _COVERAGE_KEY,
+                _COVERAGE_DISPATCH_KEY,
+                breached,
+                Alert(AlertSeverity.HIGH, _coverage_message(snapshot, coverage), PROTOCOL),
+            )
+            _raise_latched(_CRITICAL_KEY, _CRITICAL_DISPATCH_KEY, False)
 
     if snapshot.unpriced:
         return

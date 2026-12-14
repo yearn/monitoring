@@ -343,15 +343,26 @@ class LiveRiskConsumer:
                 (self.now() - _CORRECTION_WINDOW,),
             ).fetchall()
         for row in rows:
+            key = (row["block_hash"], row["transaction_hash"], row["event_group"])
+            failures, retry_at = self._retry.get(key, (0, 0.0))
+            if self.now() < retry_at:
+                continue
             text = (
                 "⚠️ *InfiniFi live alert correction*\n\n"
                 "A chain reorg removed the event behind the original alert.\n"
                 f"Transaction: {tx_link(row['transaction_hash'])}"
             )
-            if self.publish(Alert(AlertSeverity.LOW, text, "infinifi", dispatch=False), self.mode):
+            try:
+                if not self.publish(Alert(AlertSeverity.LOW, text, "infinifi", dispatch=False), self.mode):
+                    raise RuntimeError("Telegram skipped the InfiniFi reorg correction")
                 with self.inbox._connect(write=True) as conn:
                     conn.execute(
                         "UPDATE infinifi_live_decisions SET corrected = 1 "
                         "WHERE block_hash = ? AND transaction_hash = ? AND event_group = ? AND mode = ?",
                         (row["block_hash"], row["transaction_hash"], row["event_group"], self.mode),
                     )
+                self._retry.pop(key, None)
+            except Exception as error:
+                delay = backoff_delay(failures + 1, _POLL_INTERVAL, 300.0)
+                self._retry[key] = (failures + 1, self.now() + delay)
+                logger.warning("InfiniFi reorg correction retry in %.0fs: %s", delay, error)

@@ -120,6 +120,12 @@ def clear_breach_state(cache_key):
     _clear_dispatch_id(cache_key)
 
 
+def _refresh_breach(cache_key: str) -> None:
+    """Keep an open latch from expiring while the liquidity sum is only a lower bound."""
+    stored = get_last_value_for_key_from_file(cache_filename, cache_key)
+    write_last_value_with_timestamp_to_file(cache_filename, cache_key, 0 if stored == 0 else stored)
+
+
 def _format_iusd_units(raw_value: int) -> Decimal:
     return Decimal(raw_value) / (Decimal(10) ** IUSD_DECIMALS)
 
@@ -265,8 +271,15 @@ def main():
                 # Redemption pressure uses this sum as the denominator. An undercount
                 # can only raise the ratio, so leave an open breach unchanged.
                 onchain_liquidity = None
+                _refresh_breach(f"{PROTOCOL}_redemption_pressure_breach")
             else:
                 onchain_liquidity = snapshot.liquidity_usd
+            if snapshot.unreadable:
+                send_error_message(
+                    "Infinifi liquid snapshot counted farms as zero because liquidity() reverted: "
+                    + "; ".join(snapshot.unreadable),
+                    PROTOCOL,
+                )
             logger.info(
                 "Withdrawable liquidity: $%s (%.2f%% of free iUSD)",
                 f"{snapshot.liquidity_usd:,.2f}",

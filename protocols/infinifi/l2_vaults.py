@@ -300,18 +300,26 @@ def check_report(report: VaultReport, now: int, client: Web3Client, block_number
             f"Vault {report.vault}: cached block {previous_block} exceeds finalized block "
             f"{block_number}; check whether the Ethereum RPC is behind."
         )
+    # Staleness uses the RPC report. An Envio or Telegram failure must not skip it,
+    # or stop the next vault's check.
+    _alert_once(f"{PROTOCOL}_l2_vault_stale_{report.vault.lower()}", stale_message(report, now))
     cutover = live_event_cutover_block()
     scan_end = min(block_number, cutover - 1) if cutover else block_number
-    # Assets updates come from Envio. A vault outside the indexer config is reported by
-    # check_indexed_vaults; its cursor waits until the indexer lists it.
-    if report.vault in INDEXED_OUTLAND_VAULTS and previous_block < scan_end:
+    if report.vault not in INDEXED_OUTLAND_VAULTS or previous_block >= scan_end:
+        return
+    try:
         if previous_block:
             for update in fetch_updates(client, report.vault, previous_block + 1, scan_end):
                 message = drop_message(report, update) or inflate_message(report, update)
                 if message is not None and not send_alert(Alert(AlertSeverity.MEDIUM, message, PROTOCOL)):
                     raise RuntimeError(f"Telegram skipped Outland update {update.transaction_hash}")
         write_last_value_with_timestamp_to_file(cache_filename, cursor_key, scan_end)
-    _alert_once(f"{PROTOCOL}_l2_vault_stale_{report.vault.lower()}", stale_message(report, now))
+    except Exception as error:
+        logger.error("Outland update scan failed for %s: %s", report.vault, error)
+        send_error_message(
+            f"Infinifi Outland update scan failed for {report.vault} at block {block_number}: {error}",
+            PROTOCOL,
+        )
 
 
 def main() -> None:
