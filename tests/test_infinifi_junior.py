@@ -19,6 +19,7 @@ from protocols.infinifi.junior import (
     epoch_start,
     live_unwind_message,
     locked_floor,
+    main,
     position_key,
     reduce_logs,
     single_unwind_message,
@@ -159,14 +160,19 @@ def test_floor_ignores_a_concentrated_book_above_20_percent(monkeypatch: pytest.
 
 
 def test_floor_latch_rearms_after_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
-    _state, alerts = _capture_floor(monkeypatch)
+    state, alerts = _capture_floor(monkeypatch)
     books = [EscrowBook("0x" + "11" * 20, "0x" + "55" * 20, Decimal(100))]
     check_floor(Decimal(19), books, Decimal(0), SUNDAY)
     assert len(alerts) == 1
     alerts.clear()
     check_floor(Decimal(10), books, Decimal(0), SUNDAY)
+    # 20.5% is above the line and short of the 21% clear, so the latch stays shut.
+    check_floor(Decimal("20.5"), books, Decimal(0), SUNDAY)
+    check_floor(Decimal("19.5"), books, Decimal(0), SUNDAY)
     assert alerts == []
-    check_floor(Decimal(25), books, Decimal(0), SUNDAY)
+    assert state["infinifi_junior_floor_rwa_breach"] == 1
+    check_floor(Decimal(21), books, Decimal(0), SUNDAY)
+    assert state["infinifi_junior_floor_rwa_breach"] == 0
     check_floor(Decimal(19), books, Decimal(0), SUNDAY)
     assert len(alerts) == 1
 
@@ -196,6 +202,38 @@ def test_malformed_cache_is_refused() -> None:
     with pytest.raises(ValueError, match="unreadable"):
         decode_state('{"positions":[],"starts":[]}')
     assert decode_state(0).cursor == 0
+
+
+def test_skipped_floor_alert_does_not_block_exit_alerts(monkeypatch: pytest.MonkeyPatch) -> None:
+    order: list[str] = []
+    client = MagicMock()
+    client.eth.get_block.return_value = {"number": 100, "timestamp": SUNDAY}
+    client.get_contract.return_value.functions.totalReceiptTokens.return_value.call.return_value = 0
+    monkeypatch.setenv("INFINIFI_LIVE_DELIVERY", "shadow")
+    monkeypatch.setattr("protocols.infinifi.junior.ChainManager.get_client", lambda _chain: client)
+    monkeypatch.setattr(
+        "protocols.infinifi.junior.get_last_value_for_key_from_file",
+        lambda *_args: encode_state(JuniorState(50, {}, [])),
+    )
+    monkeypatch.setattr("protocols.infinifi.junior.sync_positions", lambda _client, _state, _block: [])
+    monkeypatch.setattr("protocols.infinifi.junior.read_buckets", lambda *_args: {})
+    monkeypatch.setattr("protocols.infinifi.junior.read_balances", lambda *_args: {})
+    monkeypatch.setattr("protocols.infinifi.junior.read_junior_total", lambda *_args: 0)
+    monkeypatch.setattr("protocols.infinifi.junior.read_books", lambda *_args: ([], Decimal(0)))
+    monkeypatch.setattr("protocols.infinifi.junior.check_flights", lambda *_args: order.append("flights"))
+
+    def fail_floor(*_args: object) -> None:
+        order.append("floor")
+        raise RuntimeError("Telegram skipped the InfiniFi alert")
+
+    monkeypatch.setattr("protocols.infinifi.junior.check_floor", fail_floor)
+    monkeypatch.setattr(
+        "protocols.infinifi.junior.write_last_value_with_timestamp_to_file", lambda *_args: order.append("cursor")
+    )
+    monkeypatch.setattr("protocols.infinifi.junior.send_error_message", lambda *_args: order.append("error"))
+
+    main()
+    assert order == ["flights", "floor", "error"]
 
 
 def test_floor_amount_is_whole_dollars() -> None:

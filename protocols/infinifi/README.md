@@ -71,10 +71,10 @@ The RWA book is every maturity farm that exposes `escrow()` and has a non-zero
 are reported beside the book and are not part of the ratio.
 
 - **Floor**: LOW alert, silent, without emergency dispatch, when junior still
-  slashable in 4 weeks is below 20% of the RWA book. It re-arms after the floor
-  recovers or a monitoring gap over 3 hours. This is looser than the risk-report
-  trigger of 30% of RWA exposure or 50% of Fasanara
-  ([yearn/risk-score#510](https://github.com/yearn/risk-score/pull/510)).
+  slashable in 4 weeks is below 20% of the RWA book. The latch stays shut until
+  the floor reaches 21%, and it also re-arms after a monitoring gap over 3 hours.
+  This is looser than the risk-report trigger of 30% of RWA exposure or 50% of
+  Fasanara ([yearn/risk-score#510](https://github.com/yearn/risk-score/pull/510)).
 - **Single unwind**: HIGH alert, without emergency dispatch, when one
   `UnwindingStarted` in the last 7 days is at least $500,000 of iUSD.
 - **Wave**: HIGH alert, without emergency dispatch, when starts over the last

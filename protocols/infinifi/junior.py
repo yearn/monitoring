@@ -58,6 +58,7 @@ EPOCH_SECONDS = 7 * 24 * 60 * 60
 EPOCH_OFFSET = 3 * 24 * 60 * 60
 FLOOR_HORIZON_WEEKS = 4
 RWA_COVERAGE_MIN = Decimal("0.20")
+RWA_COVERAGE_CLEAR = Decimal("0.21")
 SINGLE_UNWIND_WEI = 500_000 * 10**18
 WAVE_FRACTION = Decimal("0.10")
 WAVE_SECONDS = 7 * 24 * 60 * 60
@@ -578,20 +579,27 @@ def _floor_message(
     )
 
 
-def _latch_breach(cache_key: str, message: str | None) -> None:
-    """Send an info alert the first time ``message`` is set, and clear the latch when it is not.
+def _latch_breach(cache_key: str, message: str | None, *, recovered: bool) -> None:
+    """Send an info alert the first time ``message`` is set.
 
-    The floor is a slow structural reading. It does not emergency-dispatch, and it re-arms after
-    the floor recovers or the cached latch goes stale.
+    The latch stays shut through the band between 20% and 21%. ``recovered`` clears it.
+    A stale cache also re-arms the alert. The floor does not emergency-dispatch.
 
     Args:
         cache_key: Dedupe key for the floor.
         message: Alert text while the floor is under 20% of the RWA book, otherwise None.
+        recovered: True when the floor is at or above 21%, or the RWA book is empty.
     """
     last = int(get_fresh_last_value_for_key_from_file(cache_filename, cache_key, HOURLY_CACHE_STALE_AFTER_SECONDS))
     if message is not None and last == 0:
         require_delivery(Alert(AlertSeverity.LOW, message, PROTOCOL, dispatch=False))
-    write_last_value_with_timestamp_to_file(cache_filename, cache_key, 1 if message is not None else 0)
+    if message is not None:
+        value = 1
+    elif recovered:
+        value = 0
+    else:
+        value = 1 if last else 0
+    write_last_value_with_timestamp_to_file(cache_filename, cache_key, value)
 
 
 def check_floor(
@@ -603,6 +611,9 @@ def check_floor(
 ) -> None:
     """Alert once while the 4-week floor is under 20% of the RWA book.
 
+    A breach stays latched until the floor reaches 21%, so a reading that crosses
+    20% and comes back does not alert again.
+
     Args:
         floor_usd: Junior still slashable at the horizon.
         books: Funded RWA escrows.
@@ -611,7 +622,12 @@ def check_floor(
         untracked_usd: Unwinding iUSD in positions opened before the index.
     """
     rwa_book = sum((book.book_usd for book in books), start=Decimal(0))
-    _latch_breach(_FLOOR_RWA_KEY, _floor_message(floor_usd, rwa_book, secondary_usd, when, untracked_usd))
+    recovered = rwa_book <= 0 or floor_usd / rwa_book >= RWA_COVERAGE_CLEAR
+    _latch_breach(
+        _FLOOR_RWA_KEY,
+        _floor_message(floor_usd, rwa_book, secondary_usd, when, untracked_usd),
+        recovered=recovered,
+    )
 
 
 def check_flights(opened: list[tuple[str, Start]], starts: list[Start], junior_wei: int, now: int) -> None:
@@ -708,15 +724,9 @@ def main() -> None:
             usd(token_amount(untracked_wei, 18)),
             usd(sum((book.book_usd for book in books), start=Decimal(0))),
         )
-        # Alerts go out before the cursor moves. A crash during send leaves the
-        # cursor in place, so the next run scans the same events again.
-        check_floor(
-            token_amount(floor_wei, 18),
-            books,
-            secondary,
-            epoch_start(current + FLOOR_HORIZON_WEEKS),
-            token_amount(untracked_wei, 18),
-        )
+        # Exit alerts go out before the floor. A skipped info alert must not block
+        # a HIGH unwind. A failed send leaves the cursor in place, so the next run
+        # scans the same events again.
         cutover = live_event_cutover_block()
         if has_baseline and (not cutover or block_number < cutover):
             check_flights(opened, state.starts, junior_wei, now)
@@ -725,6 +735,13 @@ def main() -> None:
             check_flights(
                 opened, [start for start in state.starts if start.timestamp <= before_cutover], junior_wei, now
             )
+        check_floor(
+            token_amount(floor_wei, 18),
+            books,
+            secondary,
+            epoch_start(current + FLOOR_HORIZON_WEEKS),
+            token_amount(untracked_wei, 18),
+        )
         write_last_value_with_timestamp_to_file(cache_filename, _STATE_KEY, encode_state(state))
     except Exception as error:
         logger.error("Junior floor failed: %s", error)
