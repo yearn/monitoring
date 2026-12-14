@@ -43,6 +43,9 @@ V3_ADDRESS = FIXTURE["list"][0]["address"]
 V2_ADDRESS = FIXTURE["list"][2]["address"]
 RECORDED_GOVERNANCE = FIXTURE["snapshot"]["governance"]
 RECORDED_REGISTRY = FIXTURE["snapshot"]["registry"]
+# 14 Dec 2026: the vault factory handed Curve factory vaults to yChad.
+FACTORY = "0x21b1fc8a52f179757bf555346130bf27c0c2a17a"
+YEARN_MULTISIG = "0xfeb4acf3df3cdea7399794d0869ef76a6efaff52"
 
 
 def fresh_header(now: int) -> str:
@@ -78,6 +81,21 @@ def set_is_yearn(item: dict[str, Any], value: object) -> dict[str, Any]:
     inclusion["isYearn"] = value
     item["inclusion"] = inclusion
     return item
+
+
+def stage_governance(
+    kong: Kong,
+    vaults: list[dict[str, Any]],
+    governance: str,
+    registry: str | None = None,
+) -> None:
+    """Point each vault's snapshot at one governance address and optional registry."""
+    for vault in vaults:
+        body = copy.deepcopy(FIXTURE["snapshot"])
+        body["governance"] = governance
+        if registry is not None:
+            body["registry"] = registry
+        kong.bodies[vault["address"].lower()] = body
 
 
 class Kong:
@@ -450,7 +468,7 @@ def test_v2_governance_change_alerts_after_the_first_observation(kong: Kong, sen
     endorsement.run(now=NOW + 3600)
     assert len(sent) == 1
     assert sent[0].severity == AlertSeverity.MEDIUM
-    assert "governance or registry" in sent[0].message
+    assert "v2 registry changed" in sent[0].message
     assert RECORDED_REGISTRY.lower() in sent[0].message
     sent.clear()
     kong.header = fresh_header(NOW + 7200)
@@ -461,6 +479,142 @@ def test_v2_governance_change_alerts_after_the_first_observation(kong: Kong, sen
     }
     endorsement.run(now=NOW + 7200)
     assert sent == []
+
+
+def test_factory_handoff_to_yearn_multisig_sends_no_alert(
+    kong: Kong, memory: dict[tuple[str, str], str], sent: list[Alert]
+) -> None:
+    """The 14 Dec factory-to-yChad handoff is stored and logged, with no Telegram alert."""
+    assert endorsement.YEARN_GOVERNANCE_MULTISIGS[1] == YEARN_MULTISIG
+    vaults = [clone(listed(2), n) for n in range(1, 11)]
+    kong.items = vaults
+    stage_governance(kong, vaults, FACTORY)
+    endorsement.run(now=NOW)
+    assert sent == []
+    stage_governance(kong, vaults, "0xFEB4acf3df3cDEA7399794D0869ef76A6EfAff52")
+    kong.header = fresh_header(NOW + 3600)
+    result = endorsement.run(now=NOW + 3600)
+    assert sent == []
+    text = "\n".join(result.digest)
+    assert "Yearn multisig" in text
+    assert "10 vaults" in text
+    assert FACTORY in text
+    assert YEARN_MULTISIG in text
+    assert all(vault["address"] in text for vault in vaults)
+    for vault in vaults:
+        key = f"1:{vault['address'].lower()}"
+        assert saved(memory)["vaults"][key]["evidence"]["governance"] == YEARN_MULTISIG
+    kong.header = fresh_header(NOW + 7200)
+    quiet = endorsement.run(now=NOW + 7200)
+    assert sent == []
+    assert quiet.digest == []
+
+
+def test_governance_change_to_other_address_is_one_high_alert(
+    kong: Kong, memory: dict[tuple[str, str], str], sent: list[Alert]
+) -> None:
+    """Vaults moving between the same non-multisig addresses are one HIGH alert."""
+    vaults = [clone(listed(2), n) for n in range(1, 4)]
+    stranger = "0x" + "cd" * 20
+    kong.items = vaults
+    stage_governance(kong, vaults, FACTORY)
+    endorsement.run(now=NOW)
+    stage_governance(kong, vaults, stranger)
+    kong.header = fresh_header(NOW + 3600)
+    endorsement.run(now=NOW + 3600)
+    assert len(sent) == 1
+    alert = sent[0]
+    assert alert.severity == AlertSeverity.HIGH
+    assert alert.dispatch is False
+    assert "3 vaults" in alert.message
+    assert FACTORY in alert.message
+    assert stranger in alert.message
+    assert f"https://etherscan.io/address/{stranger}" in alert.message
+    assert all(vault["address"] in alert.message for vault in vaults)
+    assert all(f"https://yearn.fi/vaults/1/{vault['address']}" in alert.message for vault in vaults)
+    sent.clear()
+    kong.header = fresh_header(NOW + 7200)
+    endorsement.run(now=NOW + 7200)
+    assert sent == []
+    key = f"1:{vaults[0]['address'].lower()}"
+    assert saved(memory)["vaults"][key]["evidence"]["governance"] == stranger
+
+
+def test_different_governance_destinations_stay_separate(kong: Kong, sent: list[Alert]) -> None:
+    """Two new governance addresses are two HIGH alerts, each covering its own vaults."""
+    vaults = [clone(listed(2), n) for n in range(1, 4)]
+    first = "0x" + "11" * 20
+    second = "0x" + "22" * 20
+    kong.items = vaults
+    stage_governance(kong, vaults, FACTORY)
+    endorsement.run(now=NOW)
+    stage_governance(kong, vaults[:2], first)
+    stage_governance(kong, vaults[2:], second)
+    kong.header = fresh_header(NOW + 3600)
+    endorsement.run(now=NOW + 3600)
+    assert len(sent) == 2
+    assert all(alert.severity == AlertSeverity.HIGH for alert in sent)
+    by_destination = {alert.message: alert for alert in sent}
+    assert any("2 vaults" in message and first in message for message in by_destination)
+    assert any(
+        "1 vault." in message and second in message and vaults[2]["address"] in message for message in by_destination
+    )
+
+
+def test_multisig_handoff_still_alerts_a_registry_change(kong: Kong, sent: list[Alert]) -> None:
+    """Governance accepted by yChad is not an alert. A registry change in the same run still is."""
+    vaults = [clone(listed(2), n) for n in range(1, 4)]
+    new_registry = "0x" + "ab" * 20
+    kong.items = vaults
+    stage_governance(kong, vaults, FACTORY)
+    endorsement.run(now=NOW)
+    stage_governance(kong, vaults, YEARN_MULTISIG, registry=new_registry)
+    kong.header = fresh_header(NOW + 3600)
+    result = endorsement.run(now=NOW + 3600)
+    assert len(sent) == 1
+    assert sent[0].severity == AlertSeverity.MEDIUM
+    assert "v2 registry changed" in sent[0].message
+    assert "3 vaults" in sent[0].message
+    assert new_registry in sent[0].message
+    assert "governance changed" not in sent[0].message
+    assert any("Yearn multisig" in line and "3 vaults" in line for line in result.digest)
+
+
+def test_chain_chad_handoff_sends_no_alert(kong: Kong, memory: dict[tuple[str, str], str], sent: list[Alert]) -> None:
+    """Governance handed to that chain's chad is a digest. Base's chad is not yChad."""
+    assert set(endorsement.YEARN_GOVERNANCE_MULTISIGS) == {1, 10, 137, 8453, 42161, 747474}
+    vault = clone(listed(2), 1, chain_id=8453)
+    base_chad = endorsement.YEARN_GOVERNANCE_MULTISIGS[8453]
+    assert base_chad != YEARN_MULTISIG
+    kong.items = [vault]
+    stage_governance(kong, [vault], FACTORY)
+    endorsement.run(now=NOW)
+    stage_governance(kong, [vault], base_chad.upper())
+    kong.header = fresh_header(NOW + 3600)
+    result = endorsement.run(now=NOW + 3600)
+    assert sent == []
+    text = "\n".join(result.digest)
+    assert "Yearn multisig" in text
+    assert base_chad in text
+    key = f"8453:{vault['address'].lower()}"
+    assert saved(memory)["vaults"][key]["evidence"]["governance"] == base_chad
+
+
+def test_mainnet_multisig_on_another_chain_is_high(kong: Kong, sent: list[Alert]) -> None:
+    """The mainnet multisig on Base is still an alert. Base skips only its own chad."""
+    vault = clone(listed(2), 1, chain_id=8453)
+    kong.items = [vault]
+    stage_governance(kong, [vault], FACTORY)
+    endorsement.run(now=NOW)
+    stage_governance(kong, [vault], YEARN_MULTISIG)
+    kong.header = fresh_header(NOW + 3600)
+    endorsement.run(now=NOW + 3600)
+    assert len(sent) == 1
+    assert sent[0].severity == AlertSeverity.HIGH
+    assert "1 vault." in sent[0].message
+    assert YEARN_MULTISIG in sent[0].message
+    assert f"https://basescan.org/address/{YEARN_MULTISIG}" in sent[0].message
+    assert f"https://yearn.fi/vaults/8453/{vault['address']}" in sent[0].message
 
 
 def test_v3_dropping_below_v3_is_medium(kong: Kong, sent: list[Alert]) -> None:

@@ -8,13 +8,19 @@ snapshots. It does not open yearn.fi and it does not send transactions.
 A v3 vault's evidence is complete when ``origin`` is ``"yearn"``, ``inclusion.isYearn``
 is exactly true, and ``type``, ``kind`` and ``category`` are all strings. That is when
 yearn.fi stops warning. v2 ``governance`` and ``registry`` are reported when they
-change; yearn.fi's governance allowlist is not copied.
+change. Governance handed to the Yearn multisig for that chain is a routine
+acceptance and is only logged. Governance moving to any other address is high
+priority. yearn.fi's governance allowlist is not copied.
 
 The first well-shaped list seeds state and does not alert. After that:
 
 - v3 evidence becomes complete (including a new vault that already is): HIGH
-- evidence stops being complete, a complete v3 vault stops being v3, or a known
-  v2 governance/registry value changes: MEDIUM
+- evidence stops being complete, or a complete v3 vault stops being v3: MEDIUM
+- a known v2 governance value changes to anything other than that chain's Yearn
+  multisig: HIGH. Acceptance by the multisig is a log digest
+- a known v2 registry value changes: MEDIUM
+- governance or registry changes that share the same old and new address are one
+  message, with the vault count and links
 - a new incomplete vault, a vault leaving the list, or a new chain id: log digest
 - more than 20% of previously complete vaults (v2 included), or of previously
   complete v3 vaults alone, and at least two of them, lose that evidence: one HIGH,
@@ -104,6 +110,15 @@ COMPARISON_BLOCKERS = frozenset({"origin", "inclusion", "isYearn", "type", "kind
 LIST_FIELDS = ("origin", "inclusion", "type", "kind", "category", "apiVersion", "inceptTime")
 COMPLETENESS_DIFF_FIELDS = ("origin", "isYearn", "type", "kind", "category", "apiVersion")
 GOVERNANCE_FIELDS = ("governance", "registry")
+# Routine v2 governance destinations, one Yearn multisig (chad) per chain.
+YEARN_GOVERNANCE_MULTISIGS: dict[int, str] = {
+    Chain.MAINNET.chain_id: "0xfeb4acf3df3cdea7399794d0869ef76a6efaff52",  # yChad
+    Chain.OPTIMISM.chain_id: "0xf5d9d6133b698ce29567a90ab35cfb874204b3a7",
+    Chain.POLYGON.chain_id: "0xc4ad0000e223e398dc329235e6c497db5470b626",
+    Chain.BASE.chain_id: "0xbfaaba9f56a39b814281d68d2ad949e88d06b02e",
+    Chain.ARBITRUM.chain_id: "0xb6bc033d34733329971b938fef32fad7e98e56ad",
+    Chain.KATANA.chain_id: "0xe6ad5a88f5da0f276c903d9ac2647a937c917162",
+}
 STRING_FIELDS = ("origin", "type", "kind", "category", "apiVersion")
 
 _ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}$")
@@ -111,12 +126,17 @@ _ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}$")
 _HIGH_BECAME_COMPLETE = "v3 endorsement evidence became complete. yearn.fi will stop warning on this vault."
 _MEDIUM_NO_LONGER_COMPLETE = "Endorsement evidence is no longer complete. Confirm yearn.fi now shows the warning."
 _MEDIUM_NOT_V3 = "Vault is no longer v3. yearn.fi will apply its v2 governance check and may show the warning."
-_MEDIUM_GOVERNANCE = "v2 governance or registry changed. Confirm the yearn.fi warning is still correct."
+_HIGH_GOVERNANCE = (
+    "v2 governance changed to an address outside the Yearn multisig list. "
+    "Confirm the yearn.fi warning is still correct."
+)
+_MEDIUM_REGISTRY = "v2 registry changed. Confirm the yearn.fi warning is still correct."
 _SHORT_HEADINGS = {
     _HIGH_BECAME_COMPLETE: "became complete",
     _MEDIUM_NO_LONGER_COMPLETE: "no longer complete",
     _MEDIUM_NOT_V3: "no longer v3",
-    _MEDIUM_GOVERNANCE: "governance changed",
+    _HIGH_GOVERNANCE: "governance changed",
+    _MEDIUM_REGISTRY: "registry changed",
 }
 
 
@@ -589,16 +609,160 @@ def list_failure_alert(count: int, error: str) -> PendingAlert:
     )
 
 
-def _governance_changed(row: dict[str, Any], obs: Observation) -> bool:
+@dataclass(frozen=True)
+class AddressChange:
+    """One v2 governance or registry value that differs from the stored baseline."""
+
+    field: str
+    before: Any
+    after: Any
+    obs: Observation
+
+
+def _governance_diffs(row: dict[str, Any], obs: Observation) -> list[AddressChange]:
+    """Return governance and registry diffs for a v2 vault both sides have already read.
+
+    The first successful snapshot is a baseline, not a change. A vault that is not
+    legacy v2 on both sides is ignored.
+
+    Args:
+        row: Stored vault row.
+        obs: Current observation.
+    """
     previous_api = row_evidence(row).get("apiVersion")
     previous_legacy = is_legacy_v2(previous_api if isinstance(previous_api, str) else None)
     if not is_legacy_v2(obs.api_version) or not previous_legacy:
-        return False
+        return []
     if not row.get("governance_known") or not obs.governance_known:
-        return False
+        return []
     old = row_evidence(row)
-    return old.get("governance") != obs.evidence.get("governance") or old.get("registry") != obs.evidence.get(
-        "registry"
+    changes: list[AddressChange] = []
+    for field_name in GOVERNANCE_FIELDS:
+        before = old.get(field_name)
+        after = obs.evidence.get(field_name)
+        if before != after:
+            changes.append(AddressChange(field=field_name, before=before, after=after, obs=obs))
+    return changes
+
+
+def _routine_governance(change: AddressChange) -> bool:
+    """Return True when governance moved to the Yearn multisig configured for that chain.
+
+    Args:
+        change: One governance or registry diff.
+    """
+    if change.field != "governance" or not isinstance(change.after, str):
+        return False
+    expected = YEARN_GOVERNANCE_MULTISIGS.get(change.obs.chain_id)
+    return expected is not None and change.after.lower() == expected.lower()
+
+
+def _group_address_changes(changes: list[AddressChange]) -> list[list[AddressChange]]:
+    """Group changes that share a field and the same old and new address.
+
+    Args:
+        changes: Governance and registry diffs from this run.
+
+    Returns:
+        Groups in field and address order. Vaults inside a group follow the state key.
+    """
+    groups: dict[tuple[str, str, str], list[AddressChange]] = {}
+    for change in changes:
+        groups.setdefault((change.field, _fmt(change.before), _fmt(change.after)), []).append(change)
+    ordered: list[list[AddressChange]] = []
+    for key in sorted(groups):
+        ordered.append(sorted(groups[key], key=lambda item: item.obs.key))
+    return ordered
+
+
+def _shared_chain(changes: list[AddressChange]) -> int | None:
+    """Return the chain id when every change is on that chain."""
+    chain_ids = {change.obs.chain_id for change in changes}
+    if len(chain_ids) == 1:
+        return next(iter(chain_ids))
+    return None
+
+
+def _linked_address(chain_id: int | None, value: object) -> str:
+    """Return a full address, with an explorer link when the chain is known.
+
+    Args:
+        chain_id: Chain shared by the group, or None when the group spans chains.
+        value: Stored governance or registry value.
+    """
+    text = _fmt(value)
+    if chain_id is None or not isinstance(value, str) or _ADDRESS.fullmatch(value) is None:
+        return text
+    try:
+        explorer = Chain.from_chain_id(chain_id).explorer_url
+    except ValueError:
+        return text
+    if not explorer:
+        return text
+    return f"{text} {explorer}/address/{value}"
+
+
+def _address_move(change: AddressChange, chain_id: int | None) -> str:
+    """Return ``field: old → new`` with explorer links when the chain is shared."""
+    return f"{change.field}: {_linked_address(chain_id, change.before)} → {_linked_address(chain_id, change.after)}"
+
+
+def _vault_sample(changes: list[AddressChange]) -> list[str]:
+    """Return yearn.fi links for the first vaults in a group, plus a remainder line."""
+    lines = [
+        f"- {chain_label(change.obs.chain_id)} {change.obs.name} "
+        f"{vault_url(change.obs.chain_id, change.obs.display_address)}"
+        for change in changes[:MASS_SAMPLE_LIMIT]
+    ]
+    remaining = len(changes) - MASS_SAMPLE_LIMIT
+    if remaining > 0:
+        lines.append(f"... and {remaining} more")
+    return lines
+
+
+def _governance_handoff_digest(changes: list[AddressChange]) -> str:
+    """Return one digest block for a routine Yearn multisig governance acceptance.
+
+    Args:
+        changes: Vaults whose governance moved between the same two addresses. Non-empty.
+    """
+    first = changes[0]
+    count = len(changes)
+    noun = "vault" if count == 1 else "vaults"
+    move = _address_move(first, _shared_chain(changes))
+    lines = [
+        f"v2 governance accepted by the Yearn multisig (no alert): {count} {noun}. {move}",
+        *_vault_sample(changes),
+    ]
+    return "\n".join(lines)
+
+
+def address_change_alert(changes: list[AddressChange]) -> PendingAlert:
+    """Build one alert for vaults whose governance or registry moved between the same addresses.
+
+    Governance moving outside ``YEARN_GOVERNANCE_MULTISIGS`` is HIGH. Registry changes
+    stay MEDIUM. Routine multisig acceptances are not passed here.
+
+    Args:
+        changes: One group sharing field, old address, and new address. Non-empty.
+    """
+    first = changes[0]
+    governance = first.field == "governance"
+    severity = AlertSeverity.HIGH if governance else AlertSeverity.MEDIUM
+    heading = _HIGH_GOVERNANCE if governance else _MEDIUM_REGISTRY
+    chain_id = _shared_chain(changes)
+    move = _address_move(first, chain_id)
+    count = len(changes)
+    noun = "vault" if count == 1 else "vaults"
+    keys = tuple(change.obs.key for change in changes)
+    summary = f"[{severity.value.upper()}] {_SHORT_HEADINGS[heading]}: {count} {noun} {move}"
+    return PendingAlert(
+        issue_id=f"{first.field}:{_fmt(first.before)}:{_fmt(first.after)}",
+        fingerprint=f"{severity.value}|{move}|{','.join(keys)}",
+        severity=severity,
+        message="\n".join([heading, f"{count} {noun}. {move}", *_vault_sample(changes)]),
+        revert_keys=keys,
+        summary=summary,
     )
 
 
@@ -607,36 +771,23 @@ def _transition_alert(row: dict[str, Any] | None, obs: Observation) -> PendingAl
     was_v3_complete = row is not None and row_v3(row) and row_fields_complete(row)
     now_v3_complete = obs.v3 and obs.fields_complete
     was_fields = row is not None and row_fields_complete(row)
-    gov = row is not None and _governance_changed(row, obs)
 
     heading: str | None = None
-    fields: tuple[str, ...] = ()
     severity = AlertSeverity.MEDIUM
     if row is None and now_v3_complete:
         heading = _HIGH_BECAME_COMPLETE
-        fields = COMPLETENESS_DIFF_FIELDS
         severity = AlertSeverity.HIGH
     elif row is not None and now_v3_complete and not was_v3_complete:
         heading = _HIGH_BECAME_COMPLETE
-        fields = COMPLETENESS_DIFF_FIELDS
         severity = AlertSeverity.HIGH
     elif row is not None and was_fields and not obs.fields_complete:
         heading = _MEDIUM_NO_LONGER_COMPLETE
-        fields = COMPLETENESS_DIFF_FIELDS
     elif row is not None and was_v3_complete and not now_v3_complete:
         heading = _MEDIUM_NOT_V3
-        fields = COMPLETENESS_DIFF_FIELDS
-    elif gov:
-        heading = _MEDIUM_GOVERNANCE
-        fields = GOVERNANCE_FIELDS
 
     if heading is None:
         return None
-    lines = diff_lines(old, obs.evidence, fields)
-    if gov and fields != GOVERNANCE_FIELDS:
-        lines.extend(diff_lines(old, obs.evidence, GOVERNANCE_FIELDS))
-    if not lines and gov:
-        lines = diff_lines(old, obs.evidence, GOVERNANCE_FIELDS)
+    lines = diff_lines(old, obs.evidence, COMPLETENESS_DIFF_FIELDS)
     summary = (
         f"[{severity.value.upper()}] {_SHORT_HEADINGS[heading]}: {chain_label(obs.chain_id)} {obs.name} "
         f"{vault_url(obs.chain_id, obs.display_address)} {'; '.join(lines)}"
@@ -905,6 +1056,7 @@ def compare(
         digest.append(f"new chain {chain_id}")
 
     vault_alerts: list[PendingAlert] = []
+    address_changes: list[AddressChange] = []
     for obs in sorted(current.values(), key=lambda item: item.key):
         row = previous.get(obs.key)
         if obs.key in lost_set:
@@ -922,6 +1074,16 @@ def compare(
         alert = _transition_alert(row, obs)
         if alert is not None:
             vault_alerts.append(alert)
+        address_changes.extend(_governance_diffs(row, obs))
+    routine: list[AddressChange] = []
+    actionable: list[AddressChange] = []
+    for change in address_changes:
+        if _routine_governance(change):
+            routine.append(change)
+        else:
+            actionable.append(change)
+    for group in _group_address_changes(actionable):
+        vault_alerts.append(address_change_alert(group))
     if len(vault_alerts) > VAULT_ALERT_BURST_LIMIT:
         logger.error("%d per-vault endorsement alerts in one run; sending one summary", len(vault_alerts))
         alerts.append(burst_alert(vault_alerts))
@@ -931,6 +1093,8 @@ def compare(
     for key, row in sorted(previous.items()):
         if row.get("present") and key not in current:
             digest.append(_digest_left(row))
+    for group in _group_address_changes(routine):
+        digest.append(_governance_handoff_digest(group))
 
     _with_freshness(alerts, refresh)
 
@@ -1226,7 +1390,7 @@ def deliver(alert: PendingAlert) -> bool:
     if channel is None:
         logger.error("TELEGRAM_CHAT_ID_YEARN_WEB and the errors channel are unset; not sending an endorsement alert")
         return False
-    # dispatch=False: a vault becoming endorsed is not an emergency withdrawal.
+    # dispatch=False: endorsement changes, including a governance HIGH, are not an emergency withdrawal.
     return send_alert(
         Alert(alert.severity, alert.message, ALERT_PROTOCOL, channel=channel, dispatch=False),
         plain_text=True,
