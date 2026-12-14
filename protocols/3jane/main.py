@@ -12,9 +12,9 @@ Monitors:
 - Insurance fund — alerts on waUSDC outflows of at least $50k
 - Idle liquidity — alerts when USD3's unlent cash (Morpho market idle + local waUSDC/USDC)
   falls below 5% of USD3 TVL
-- Withdrawable liquidity — alerts when USD3 availableWithdrawLimit falls below $1M. The limit
-  is idle cash minus ring-fenced liquidity (LCC conduit deposits): fenced cash cannot be
-  withdrawn by USD3 holders until management releases it, but borrowers can still draw it
+- Withdrawable liquidity — alerts when USD3 availableWithdrawLimit falls below $1M.
+  The vault deducts ring-fenced liquidity during normal operation and bypasses the fence
+  during shutdown
 - Vault shutdown status — alerts once if either vault enters emergency shutdown
 - Debt cap changes — alerts when ProtocolConfig debt cap is modified
 - Nominal sUSD3 backing floor — alerts on change and when floor > sUSD3 backing
@@ -24,11 +24,12 @@ Monitors:
 
 Threshold alerts (USD3 protection, idle and withdrawable liquidity) are deduped via cache:
 the alerted value is stored and no new alert is sent until the value worsens by
-at least a minimum step (or USD3 OC escalates to CRITICAL); recovering above the
+at least a minimum step or crosses an escalation level. Recovering to the
 threshold re-arms the alert.
 """
 
 import json
+import math
 import os
 import urllib.error
 import urllib.request
@@ -37,6 +38,8 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from web3 import Web3
+from web3.contract import Contract
+from web3.exceptions import Web3Exception
 
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity, send_alert
@@ -59,8 +62,8 @@ from utils.defillama_verified import (
 from utils.drawdown import peak_drawdown_dispatch_eligible
 from utils.formatting import format_duration, format_usd, format_with_suffix
 from utils.logger import get_logger
-from utils.telegram import escape_markdown
-from utils.web3_wrapper import ChainManager
+from utils.telegram import TelegramError, escape_markdown
+from utils.web3_wrapper import ChainManager, Web3Client
 
 PROTOCOL = "3jane"
 logger = get_logger(PROTOCOL)
@@ -282,6 +285,11 @@ def _get_alerted_value(cache_key: str) -> float:
         return -1.0
 
 
+def _meets_alert_step(change: float, min_step: float) -> bool:
+    """Include exact step boundaries despite rounding in the calculated change."""
+    return change >= min_step or math.isclose(change, min_step, rel_tol=1e-12)
+
+
 def should_alert_value_drop(
     cache_key: str,
     value: float,
@@ -322,7 +330,8 @@ def should_alert_value_drop(
         return False
 
     cached = _get_alerted_value(cache_key)
-    if cached < 0:
+    # A cached alert from an older threshold only counts if it would still be a breach.
+    if cached < 0 or cached >= threshold:
         return True
     if escalate_below is None:
         levels: tuple[float, ...] = ()
@@ -331,17 +340,13 @@ def should_alert_value_drop(
     else:
         levels = (escalate_below,)
     escalated = any(value < level <= cached for level in levels)
-    if min_step > 0:
-        # Inclusive so a drop of exactly ``min_step`` (e.g. $1M -> $0) still alerts.
-        worsened = value <= cached - min_step
-    else:
-        worsened = value < cached
+    worsened = _meets_alert_step(cached - value, min_step) if min_step > 0 else value < cached
     should_alert = escalated or worsened
     if not should_alert:
         # Recovered clear of an escalation band (by at least one step): re-arm it
         # by resetting the baseline to the highest such level. Smaller rebounds
         # keep the old baseline.
-        rearmed = [level for level in levels if cached < level and value >= level + min_step]
+        rearmed = [level for level in levels if cached < level and _meets_alert_step(value - level, min_step)]
         if rearmed:
             cached = max(rearmed)
         set_fresh_cache_value(cache_key, cached)
@@ -900,34 +905,36 @@ def format_liquidity_breakdown(liquidity: Usd3Liquidity, show_withdrawable: bool
         f"{format_usd(liquidity.tvl)} TVL)\n"
         f"🔒 Ring-fenced (LCC): {format_usd(liquidity.ring_fenced)}\n"
         f"{withdrawable_line}"
-        f"ℹ️ Ring-fenced cash needs a management release (24h timelock) before USD3 holders can withdraw it; "
-        f"borrowers can still draw it\n"
+        "ℹ️ The fence limits holder withdrawals during normal operation. Management can release it via the "
+        "24h timelock. Shutdown bypasses the fence. Borrowers can still draw fenced cash when lending is open.\n"
         f"🔗 [USD3](https://etherscan.io/address/{USD3_ADDRESS})"
     )
 
 
-def check_withdraw_limit(liquidity: Usd3Liquidity) -> None:
+def check_withdraw_limit(withdraw_limit: float, liquidity: Usd3Liquidity | None = None) -> None:
     """Alert when USD3 withdrawable liquidity drops below the safety threshold.
 
     availableWithdrawLimit is the USDC the USD3 vault can immediately honor for
-    withdrawals: idle cash minus ring-fenced liquidity, capped by Aave's
-    redeemable USDC. When it falls below the threshold, withdrawals may queue
-    or stall, signalling a liquidity squeeze on the senior tranche.
+    withdrawals. When it falls below the threshold, withdrawals may queue or
+    stall, signalling a liquidity squeeze on the senior tranche.
     Deduped via cache: re-alerts only when the limit drops at least
     WITHDRAW_LIMIT_REALERT_STEP further, or when it first falls below
     WITHDRAW_LIMIT_DRAINED_THRESHOLD (effectively drained).
 
     Args:
-        liquidity: USD3 cash position.
+        withdraw_limit: USD3 availableWithdrawLimit in USDC.
+        liquidity: Optional cash breakdown from the same block.
     """
-    withdraw_limit = liquidity.withdrawable
-    logger.info(
-        "USD3 liquidity — idle: %s (%.2f%% of TVL), ring-fenced: %s, withdrawable: %s",
-        format_usd(liquidity.idle),
-        liquidity.idle_ratio * 100,
-        format_usd(liquidity.ring_fenced),
-        format_usd(withdraw_limit),
-    )
+    if liquidity is None:
+        logger.info("USD3 available withdraw limit: %s", format_usd(withdraw_limit))
+    else:
+        logger.info(
+            "USD3 liquidity — idle: %s (%.2f%% of TVL), ring-fenced: %s, withdrawable: %s",
+            format_usd(liquidity.idle),
+            liquidity.idle_ratio * 100,
+            format_usd(liquidity.ring_fenced),
+            format_usd(withdraw_limit),
+        )
 
     if should_alert_value_drop(
         CACHE_KEY_WITHDRAW_LIMIT_ALERTED,
@@ -936,12 +943,17 @@ def check_withdraw_limit(liquidity: Usd3Liquidity) -> None:
         min_step=WITHDRAW_LIMIT_REALERT_STEP,
         escalate_below=WITHDRAW_LIMIT_DRAINED_THRESHOLD,
     ):
+        breakdown = (
+            format_liquidity_breakdown(liquidity, show_withdrawable=False)
+            if liquidity is not None
+            else f"ℹ️ Idle and ring-fenced liquidity unavailable\n🔗 [USD3](https://etherscan.io/address/{USD3_ADDRESS})"
+        )
         message = (
             f"🚨 *3Jane USD3 Withdrawable Liquidity Low*\n"
             f"📉 Available withdraw limit: {format_usd(withdraw_limit)} "
             f"(threshold {format_usd(WITHDRAW_LIMIT_THRESHOLD)})\n"
             f"⚠️ Senior-tranche withdrawals may queue or stall\n"
-            f"{format_liquidity_breakdown(liquidity, show_withdrawable=False)}"
+            f"{breakdown}"
         )
         send_alert(Alert(AlertSeverity.MEDIUM, message, PROTOCOL))
         mark_alerted_value(CACHE_KEY_WITHDRAW_LIMIT_ALERTED, withdraw_limit)
@@ -975,8 +987,26 @@ def check_idle_liquidity(liquidity: Usd3Liquidity) -> None:
             f"⚠️ Borrowers have drawn most of the market's cash\n"
             f"{format_liquidity_breakdown(liquidity)}"
         )
-        send_alert(Alert(AlertSeverity.LOW, message, PROTOCOL))
+        try:
+            send_alert(Alert(AlertSeverity.LOW, message, PROTOCOL))
+        except TelegramError as exc:
+            logger.warning("USD3 idle liquidity alert delivery failed: %s", exc)
+            return
         mark_alerted_value(CACHE_KEY_IDLE_LIQUIDITY_ALERTED, liquidity.idle_ratio)
+
+
+def read_usd3_local_liquidity(client: Web3Client, usd3_vault: Contract, block_number: int) -> tuple[int, int, int]:
+    """Read the ring fence, local waUSDC and local USDC in raw units at the pinned block."""
+    usdc = client.eth.contract(address=USDC_ADDRESS, abi=ABI_ERC20)
+    with client.batch_requests() as batch:
+        batch.add(usd3_vault.functions.ringFencedLiquidity().call(block_identifier=block_number))
+        batch.add(usd3_vault.functions.balanceOfWaUSDC().call(block_identifier=block_number))
+        batch.add(usdc.functions.balanceOf(USD3_ADDRESS).call(block_identifier=block_number))
+        responses = client.execute_batch(batch)
+        if len(responses) != 3:
+            raise ValueError(f"Expected 3 local liquidity responses, got {len(responses)}")
+    ring_fenced, local_wausdc, local_usdc = responses
+    return int(ring_fenced), int(local_wausdc), int(local_usdc)
 
 
 def read_vault_shutdown(client: Any, usd3_vault: Any, susd3_vault: Any, block_number: int) -> tuple[bool, bool]:
@@ -1325,7 +1355,6 @@ def main() -> None:
     susd3_vault = client.eth.contract(address=SUSD3_ADDRESS, abi=ABI_VAULT)
     wausdc_vault = client.eth.contract(address=WAUSDC_ADDRESS, abi=ABI_VAULT)
     protocol_config = client.eth.contract(address=PROTOCOL_CONFIG_ADDRESS, abi=ABI_PROTOCOL_CONFIG)
-    usdc = client.eth.contract(address=USDC_ADDRESS, abi=ABI_ERC20)
 
     try:
         block_number = int(client.eth.block_number)
@@ -1350,12 +1379,9 @@ def main() -> None:
             batch.add(protocol_config.functions.config(CFG_KEY_GRACE_PERIOD).call(block_identifier=block_number))
             batch.add(protocol_config.functions.config(CFG_KEY_DELINQUENCY_PERIOD).call(block_identifier=block_number))
             batch.add(protocol_config.functions.getDebtCap().call(block_identifier=block_number))
-            batch.add(usd3_vault.functions.ringFencedLiquidity().call(block_identifier=block_number))
-            batch.add(usd3_vault.functions.balanceOfWaUSDC().call(block_identifier=block_number))
-            batch.add(usdc.functions.balanceOf(USD3_ADDRESS).call(block_identifier=block_number))
             responses = client.execute_batch(batch)
-            if len(responses) != 18:
-                raise ValueError(f"Expected 18 responses, got {len(responses)}")
+            if len(responses) != 15:
+                raise ValueError(f"Expected 15 responses, got {len(responses)}")
 
         usd3_total_assets = responses[0]
         usd3_total_supply = responses[1]
@@ -1372,9 +1398,6 @@ def main() -> None:
         grace_period_seconds = int(responses[12])
         delinquency_period_seconds = int(responses[13])
         debt_cap_raw = int(responses[14])
-        ring_fenced_raw = int(responses[15])
-        local_wausdc = int(responses[16])
-        idle_usdc_raw = int(responses[17])
 
         if len(market_liquidity) != 4:
             raise ValueError(f"Expected 4 market liquidity values, got {len(market_liquidity)}")
@@ -1397,7 +1420,6 @@ def main() -> None:
         deployed_credit_raw = total_borrow_wausdc * wausdc_assets_per_scale // RATE_SCALE
         insurance_fund_assets_raw = insurance_fund_shares * wausdc_assets_per_scale // RATE_SCALE
         insurance_outflow_assets_raw = insurance_outflow_shares * wausdc_assets_per_scale // RATE_SCALE
-        idle_raw = idle_usdc_raw + (market_idle_wausdc + local_wausdc) * wausdc_assets_per_scale // RATE_SCALE
 
         # Convert to human-readable floats
         usd3_tvl = usd3_total_assets / ONE_SHARE
@@ -1412,12 +1434,6 @@ def main() -> None:
         insurance_outflow_assets = insurance_outflow_assets_raw / ONE_SHARE
         withdraw_limit = withdraw_limit_raw / ONE_SHARE
         nominal_floor = nominal_floor_raw / ONE_SHARE
-        liquidity = Usd3Liquidity(
-            tvl=usd3_tvl,
-            idle=idle_raw / ONE_SHARE,
-            ring_fenced=ring_fenced_raw / ONE_SHARE,
-            withdrawable=withdraw_limit,
-        )
 
         logger.info(
             "USD3 — TVL: %s, Supply: %s, PPS: %.8f",
@@ -1452,8 +1468,20 @@ def main() -> None:
             insurance_fund_assets,
             insurance_outflow_assets,
         )
-        check_withdraw_limit(liquidity)
-        check_idle_liquidity(liquidity)
+        liquidity = None
+        try:
+            ring_fenced_raw, local_wausdc, local_usdc_raw = read_usd3_local_liquidity(client, usd3_vault, block_number)
+        except (Web3Exception, TypeError, ValueError) as exc:
+            logger.warning("USD3 liquidity breakdown unavailable: %s", exc)
+        else:
+            idle_raw = local_usdc_raw + (market_idle_wausdc + local_wausdc) * wausdc_assets_per_scale // RATE_SCALE
+            liquidity = Usd3Liquidity(
+                tvl=usd3_tvl,
+                idle=idle_raw / ONE_SHARE,
+                ring_fenced=ring_fenced_raw / ONE_SHARE,
+                withdrawable=withdraw_limit,
+            )
+        check_withdraw_limit(withdraw_limit, liquidity)
         # Separate batch (same pinned block) so a failing shutdown read cannot
         # take down the core reads above and skip PPS/OC/liquidity checks.
         check_vault_shutdown(*read_vault_shutdown(client, usd3_vault, susd3_vault, block_number))
@@ -1461,6 +1489,8 @@ def main() -> None:
         check_nominal_backing_floor(nominal_floor, susd3_backing)
         check_protocol_paused(is_paused)
         check_borrower_default_watch(grace_period_seconds, delinquency_period_seconds)
+        if liquidity is not None:
+            check_idle_liquidity(liquidity)
 
         logger.info(
             "Monitoring complete — USD3 PPS: %.8f, TVL: %s | sUSD3 PPS: %.8f, TVL: %s USD3",
