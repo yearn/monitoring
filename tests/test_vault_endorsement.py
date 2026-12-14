@@ -580,8 +580,28 @@ def test_multisig_handoff_still_alerts_a_registry_change(kong: Kong, sent: list[
     assert any("Yearn multisig" in line and "3 vaults" in line for line in result.digest)
 
 
+def test_chain_chad_handoff_sends_no_alert(kong: Kong, memory: dict[tuple[str, str], str], sent: list[Alert]) -> None:
+    """Governance handed to that chain's chad is a digest. Base's chad is not yChad."""
+    assert set(endorsement.YEARN_GOVERNANCE_MULTISIGS) == {1, 10, 137, 8453, 42161, 747474}
+    vault = clone(listed(2), 1, chain_id=8453)
+    base_chad = endorsement.YEARN_GOVERNANCE_MULTISIGS[8453]
+    assert base_chad != YEARN_MULTISIG
+    kong.items = [vault]
+    stage_governance(kong, [vault], FACTORY)
+    endorsement.run(now=NOW)
+    stage_governance(kong, [vault], base_chad.upper())
+    kong.header = fresh_header(NOW + 3600)
+    result = endorsement.run(now=NOW + 3600)
+    assert sent == []
+    text = "\n".join(result.digest)
+    assert "Yearn multisig" in text
+    assert base_chad in text
+    key = f"8453:{vault['address'].lower()}"
+    assert saved(memory)["vaults"][key]["evidence"]["governance"] == base_chad
+
+
 def test_mainnet_multisig_on_another_chain_is_high(kong: Kong, sent: list[Alert]) -> None:
-    """Only the chain listed in YEARN_GOVERNANCE_MULTISIGS skips the governance alert."""
+    """The mainnet multisig on Base is still an alert. Base skips only its own chad."""
     vault = clone(listed(2), 1, chain_id=8453)
     kong.items = [vault]
     stage_governance(kong, [vault], FACTORY)

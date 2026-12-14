@@ -110,11 +110,16 @@ COMPARISON_BLOCKERS = frozenset({"origin", "inclusion", "isYearn", "type", "kind
 LIST_FIELDS = ("origin", "inclusion", "type", "kind", "category", "apiVersion", "inceptTime")
 COMPLETENESS_DIFF_FIELDS = ("origin", "isYearn", "type", "kind", "category", "apiVersion")
 GOVERNANCE_FIELDS = ("governance", "registry")
-# Routine v2 governance destinations, one address per chain. A change to one of
-# these is logged and stored, not alerted. Add a chain when its Yearn multisig
-# should be treated the same way.
+# Routine v2 governance destinations, one Yearn multisig (chad) per chain.
+# https://github.com/yearn/chief-multisig-officer/blob/master/yearn/v3_constants.py
+# A change to the chad for that chain is logged and stored, not alerted.
 YEARN_GOVERNANCE_MULTISIGS: dict[int, str] = {
     Chain.MAINNET.chain_id: "0xfeb4acf3df3cdea7399794d0869ef76a6efaff52",  # yChad
+    Chain.OPTIMISM.chain_id: "0xf5d9d6133b698ce29567a90ab35cfb874204b3a7",
+    Chain.POLYGON.chain_id: "0xc4ad0000e223e398dc329235e6c497db5470b626",
+    Chain.BASE.chain_id: "0xbfaaba9f56a39b814281d68d2ad949e88d06b02e",
+    Chain.ARBITRUM.chain_id: "0xb6bc033d34733329971b938fef32fad7e98e56ad",
+    Chain.KATANA.chain_id: "0xe6ad5a88f5da0f276c903d9ac2647a937c917162",
 }
 STRING_FIELDS = ("origin", "type", "kind", "category", "apiVersion")
 
