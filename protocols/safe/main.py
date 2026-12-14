@@ -501,6 +501,9 @@ def _explain_safe_tx(
     protocol: str,
     safe_address: str,
     additional_info: str | None,
+    *,
+    nonce: int,
+    safe_url: str,
 ) -> Explanation | None:
     """Pick the right AI explainer path for a Safe transaction.
 
@@ -510,6 +513,9 @@ def _explain_safe_tx(
     batch is simulated as one ordered bundle from the Safe — exactly what the
     multisend executes. An inner DELEGATECALL can't be modeled, so those
     batches skip simulation.
+
+    ``nonce`` and ``safe_url`` are gist-header facts. They are not added to the
+    execution context, which is also sent to the model.
     """
     safe_tx_hash = _safe_tx_hash(tx)
     operation = int(tx.get("operation", 0) or 0)
@@ -533,6 +539,8 @@ def _explain_safe_tx(
             # report's Contract link must point at the target in that case.
             label_address=target if utility_label else safe_address,
             safe_tx_hash=safe_tx_hash,
+            nonce=nonce,
+            safe_url=safe_url,
         )
 
     # Non-multisend DELEGATECALLs (rare): skip sim but still try to explain.
@@ -551,6 +559,8 @@ def _explain_safe_tx(
         context_note=context_note,
         refine=True,
         safe_tx_hash=safe_tx_hash,
+        nonce=nonce,
+        safe_url=safe_url,
     )
 
 
@@ -722,6 +732,8 @@ def check_for_pending_transactions(
                     protocol=protocol,
                     safe_address=safe_address,
                     additional_info=additional_info,
+                    nonce=nonce,
+                    safe_url=get_safe_url(safe_address, network_name),
                 )
             except Exception:
                 logger.debug("AI explanation failed for Safe tx nonce=%s", nonce, exc_info=True)

@@ -2274,6 +2274,8 @@ def explain_transaction(
     label_address: str = "",
     *,
     safe_tx_hash: str = "",
+    nonce: int | None = None,
+    safe_url: str = "",
 ) -> Explanation | None:
     """Generate an AI explanation for a governance transaction.
 
@@ -2307,6 +2309,10 @@ def explain_transaction(
             when the label describes something else (e.g. a Safe multisend
             utility rather than the Safe itself).
         safe_tx_hash: Public Safe transaction hash for simulation warnings.
+        nonce: Queued Safe nonce for the gist header. ``None`` omits it. Kept
+            out of the prompt; ``0`` is a real nonce and is shown.
+        safe_url: Safe queue URL, linked from the gist header. Kept out of the
+            prompt. Empty omits the line.
 
     Returns:
         Explanation with summary and detail, or None on failure.
@@ -2343,6 +2349,8 @@ def explain_transaction(
             context_note=context_note,
             description=description,
             safety_notes=safety_notes,
+            nonce=nonce,
+            safe_url=safe_url,
         )
 
     decoded_calls = [decoded]
@@ -2444,6 +2452,8 @@ def explain_transaction(
         description=description,
         safety_notes=safety_notes,
         role_names_by_target=roles_by_target,
+        nonce=nonce,
+        safe_url=safe_url,
     )
 
     try:
@@ -2640,6 +2650,8 @@ def _deterministic_undecoded_explanation(
     context_note: str = "",
     description: str = "",
     safety_notes: list[str] | None = None,
+    nonce: int | None = None,
+    safe_url: str = "",
 ) -> Explanation:
     """Build summary + report for an all-unknown batch without any LLM calls."""
     report_ctx = ReportContext(
@@ -2661,6 +2673,8 @@ def _deterministic_undecoded_explanation(
         context_note=context_note,
         description=description,
         safety_notes=safety_notes or [],
+        nonce=nonce,
+        safe_url=safe_url,
     )
     summary = _undecoded_batch_summary(items)
     # A small batch states every target and value in the summary itself, so a gist
@@ -2687,6 +2701,8 @@ def explain_batch_transaction(
     label_address: str = "",
     *,
     safe_tx_hash: str = "",
+    nonce: int | None = None,
+    safe_url: str = "",
 ) -> Explanation | None:
     """Generate an AI explanation for a batch/multicall governance transaction.
 
@@ -2712,6 +2728,10 @@ def explain_batch_transaction(
             when the label describes something else (e.g. a Safe multisend
             utility rather than the Safe itself).
         safe_tx_hash: Public Safe transaction hash for simulation warnings.
+        nonce: Queued Safe nonce for the gist header. ``None`` omits it. Kept
+            out of the prompt; ``0`` is a real nonce and is shown.
+        safe_url: Safe queue URL, linked from the gist header. Kept out of the
+            prompt. Empty omits the line.
 
     Returns:
         Explanation with summary and detail, or None on failure.
@@ -2761,6 +2781,8 @@ def explain_batch_transaction(
             context_note=context_note,
             description=description,
             safety_notes=safety_notes,
+            nonce=nonce,
+            safe_url=safe_url,
         )
 
     source_contexts = _collect_source_contexts(decoded_with_target, chain_id)
@@ -2837,6 +2859,8 @@ def explain_batch_transaction(
         description=description,
         safety_notes=safety_notes,
         role_names_by_target=roles_by_target,
+        nonce=nonce,
+        safe_url=safe_url,
     )
 
     try:
