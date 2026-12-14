@@ -20,7 +20,7 @@ Live status for every monitor is on [curation.yearn.fi/monitoring](https://curat
 - [Infinifi](./protocols/infinifi/README.md)
 - [Lido](./protocols/lido/README.md)
 - [LRTs](./protocols/lrt-pegs/README.md)
-- [Maple](./protocols/maple/README.md)
+- [Maple](./protocols/maple/README.md) — _monitoring disabled_
 - [Maker DAO](./protocols/maker/README.md)
 - [Morpho](./protocols/morpho/README.md)
 - [Pendle](./protocols/pendle/README.md)

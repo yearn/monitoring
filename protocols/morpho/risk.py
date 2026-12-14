@@ -27,6 +27,7 @@ MARKETS_RISK_1 = {
         "0xab04bdfbeef6de62e3020d44710d6461eccfb901b9659f866844805fca115f2f",  # cbBTC/WBTC -> lltv 94.5%, oracle: MetaOracleDeviationTimelock — primary fixed 1:1 cbBTC/WBTC (price 1e36); backup MorphoChainlinkOracleV2 Chainlink cbBTC/USD and Chainlink BTC/USD.
         "0x34377fc4f617c51818e92c79df31ff270c6a91bc94ad32e367fdf59b9f4ac5dd",  # weETH/USDC -> lltv 77%, oracle: weETH/ETH exchange-rate adapter (weETH.getRate()) + Chainlink ETH/USD; Morpho dummy quote feed (USDC = $1).
         "0xf6a056627a51e511ec7f48332421432ea6971fc148d8f3c451e14ea108026549",  # LBTC/WBTC -> lltv 94.5%, oracle: readstone exchange rate LBTC/BTC and chainlink WBTC/BTC
+        "0xb7843fe78e7e7fd3106a1b939645367967d1f986c2e45edb8932ad1896450877",  # XAUT/USDT -> lltv 77%, oracle: Chainlink XAUT/USD and Chainlink USDT/USD. -> usdt and xaut have same issuer we trust them both
     ],
     Chain.BASE: [
         "0x7fc498ddcb7707d6f85f6dc81f61edb6dc8d7f1b47a83b55808904790564929a",  # cbETH/EURC -> lltv 86%, oracle: Chainlink cbETH/ETH and Chainlink ETH/USD and Chainlink EURC/USD.
@@ -94,7 +95,6 @@ MARKETS_RISK_2 = {
         "0xeb17955ea422baeddbfb0b8d8c9086c5be7a9cfdefb292119a102e981a30062e",  # stcUSD/USDC -> lltv 91.5%, oracle: Ojo Yield Risk Engine stcUSD/cUSD Exchange Rate, RedStone Price Feed for cUSD_FUNDAMENTAL and Chainlink USDC/USD.
         "0x729badf297ee9f2f6b3f717b96fd355fc6ec00422284ce1968e76647b258cf44",  # syrupUSDC/USDC -> lltv 91.5%, oracle: syrupUSDC MaplePool vault rate. Oracle is using convertToAssets() to get the price but maple pool returns different amount, it should use convertToExitAssets() instead.
         "0x61765602144e91e5ac9f9e98b8584eae308f9951596fd7f5e0f59f21cd2bf664",  # weETH/USDC -> lltv 91.5%, oracle: redstone weETH/usdc exchange rate
-        "0xb7843fe78e7e7fd3106a1b939645367967d1f986c2e45edb8932ad1896450877",  # XAUT/USDT -> lltv 77%, oracle: Chainlink XAUT/USD and Chainlink USDT/USD.
         "0xc3b37a18d5b15f8e5b78bcdc014ffb3f22933bde4e5f6a36dedf36db87e68585",  # WETH/RLUSD -> lltv 86%, oracle: Chainlink ETH/USD and Chainlink RLUSD/USD.
         "0x631e64ae8498821a5605bd3c14e253ffbf207f87411e2aeffc91a32a126cc13d",  # WETH/PYUSD -> lltv 86%, oracle: Chainlink ETH/USD and Chainlink PYUSD/USD.
         "0xc0ae375fd761ff19b3f04de5534c0f1ec110f80e1c2ede27c42c1c43c3040394",  # syrupUSDC/RLUSD -> lltv 91.5%, oracle: syrupUSDC MaplePool ERC4626 to USDC, chainlink USDC/USD and Chainlink RLUSD/USD.
@@ -180,6 +180,7 @@ MARKETS_RISK_3 = {
         "0xdc113d1b16fb070de093b7e7beac43c02022d52dd04181cf59312417338a280d",  # PT-siUSD-22OCT2026/USDC -> lltv 86%, oracle: MorphoChainlinkOracleV2 — wrapper over PendleSparkLinearDiscountOracle 15%/yr, no AMM TWAP. Answer = linear * min(SY.exchangeRate(), YT.pyIndexStored()) / YT.pyIndexStored(), so a siUSD loss below the saved index scales the price down and yield above the index is ignored. InfiniFi RT (baseFeedTwo) and dummy USDC (quote, $1).
         "0x0c93c623fd2a78a2ffa36b019f74c400c3f3d81fcb22851c88e0c96e510f9689",  # PT-siUSD-7JAN2027/USDC -> lltv 86%, oracle: same stack as PT-siUSD-22OCT2026. Different PT and YT, same SY, same 15%/yr linear discount, InfiniFi RT and dummy USDC.
         "0xe3df58f9d3011b7481ff36b939fa5f8da642f34ea5792d25d3958dbf1efa26d7",  # USD3/USDC -> lltv 91.5%, oracle: MorphoChainlinkOracleV2, USD3 ERC4626 vault rate (underlying USDC). No price feeds; USDC = $1.
+        "0xd10718e2454aab539f7b128f46fd4248347bf3da0b360f5e5496709b29d3a4b3",  # USD3/USDT -> lltv 91.5%, oracle: MorphoChainlinkOracleV2 — USD3 ERC4626 vault rate (underlying USDC) + Chainlink USDC/USD; quote Chainlink USDT/USD.
         "0xf8c5aa31ea6b2a068a9eddb46dd110cae57bf0f12be9583a3f9a818effecba89",  # PT-USD3-17DEC2026/USDC -> lltv 86%, oracle: MorphoChainlinkOracleV2, PendleLinearDiscountOracleWrapper over a linear discount PT feed for PT-USD3, no AMM TWAP. No quote feed (USDC = $1). Discount 30% per year.
     ],
     Chain.BASE: [
@@ -191,10 +192,12 @@ MARKETS_RISK_3 = {
         "0xdc69cf2caae7b7d1783fb5a9576dc875888afad17ab3d1a3fc102f741441c165",  # rETH/WETH -> lltv 94.5%, oracle: Chainlink rETH/ETH, high risk oracle
         "0x0103cbcd14c690f68a91ec7c84607153311e9954c94ac6eac06c9462db3fabb6",  # rETH/EURC -> lltv 94.5%, oracle: Chainlink rETH/ETH, high risk oracle
         "0x73527ddd796e6d4f48387adaae36f6f3d49d606d7f2a15eb0c931416a58875d8",  # cbDOGE/USDC -> lltv 62.5%, oracle: Chainlink DOGE/USD
+        "0x6b18063dad27c7493f47350f7c066f430e004feb78d00e9b1d46d6b5098fee92",  # VVV/USDC -> lltv 77%, oracle: MorphoChainlinkOracleV2 — Chainlink VVV/USD (OCR2); no quote feed (USDC = $1).
     ],
     Chain.KATANA: [
         "0xd8a93a4cd16f843c385391e208a9a9f2fd75aedfcca05e4810e5fbfcaa6baec6",  # wsrUSD/vbUSDC -> lltv 91.5%, oracle: API3 wsrUSD/rUSD Exchange Rate, rUSD = vbUSDC.
         "0xf7fc5cc82200ddf8f23188ddbd6727eda2c8bc41863e91fb767bbc6e4f71890e",  # siUSD/vbUSDC -> lltv 86%, oracle: MorphoChainlinkOracleV2, Chainlink SIUSD/USD; no quote feed (vbUSDC = USD).
+        "0xc715b319c48d69c9b176297a1ae175d61e4facb4e9a2c00ffd00026c5a54a5da",  # PT-siUSD-7JAN2027-(ETH)/vbUSDC -> lltv 86%, oracle: MorphoChainlinkOracleV2 — linear discount feed (15%/yr to 1 at 7 Jan 2027, no AMM TWAP, no InfiniFi exchange rate). No quote feed (vbUSDC = $1). Bridged Ethereum PT. A siUSD loss does not scale this price down, unlike the mainnet PT-siUSD oracle.
         "0xea8f588be62079a1ad874bf7c7217166b323e0fe8ea3e59b584430ed1b859ace",  # stcUSD/vbUSDC -> lltv 86%, oracle: MorphoChainlinkOracleV2, Chainlink STCAPUSD/CAPUSD exchange rate, Chainlink CAPUSD/USD and Chainlink USDC/USD.
     ],
     Chain.ARBITRUM: [
@@ -302,9 +305,9 @@ MIN_VAULT_ASSETS_USD = 10_000
 
 
 def get_market_allocation_threshold(market_risk_level: int, vault_risk_level: int) -> float:
-    """Return the maximum allocation for a market/vault risk-tier pair."""
+    """Return the maximum allocation for a market/vault risk-tier pair with small buffer."""
     adjusted_risk = max(1, market_risk_level - (vault_risk_level - 1))
-    return ALLOCATION_TIERS[adjusted_risk]
+    return ALLOCATION_TIERS[adjusted_risk] * 1.0001
 
 
 def _build_market_risk_levels() -> dict[tuple[Chain, str], int]:
