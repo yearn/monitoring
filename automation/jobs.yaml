@@ -74,6 +74,8 @@ profiles:
       - { name: "lrt-pegs-origin",        script: protocols/lrt-pegs/origin_protocol.py }
       - { name: "infinifi",               script: protocols/infinifi/main.py }
       - { name: "infinifi-l2-vaults", script: protocols/infinifi/l2_vaults.py }
+      - { name: "infinifi-losses",    script: protocols/infinifi/losses.py }
+      - { name: "infinifi-pendle",    script: protocols/infinifi/pendle.py }
       - { name: "usdai",                  script: protocols/usdai/main.py }
       - { name: "usdai-large-mints",      script: protocols/usdai/large_mints.py }
       - { name: "stables-oracles",         script: protocols/stables/oracles.py }

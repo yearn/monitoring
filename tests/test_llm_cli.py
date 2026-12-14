@@ -129,6 +129,22 @@ class TestRunCLI(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 10)
         self._assert_child_killed()
 
+    def test_timeout_kills_child_that_left_the_process_group(self) -> None:
+        # Job control moves the background command into its own process group
+        # while it stays in the session. killpg of the leader does not reach it.
+        ready = self.dir / "ready"
+        binary = self._script(
+            "python3 -c 'import os,time; os.setpgid(0, 0); "
+            f'open("{ready}", "w").close(); time.sleep(60)\' & echo $! > {self.pid_file}; '
+            f"while [ ! -f {ready} ]; do sleep 0.01; done; sleep 60"
+        )
+        start = time.monotonic()
+        with self.assertRaises(LLMUnavailableError) as ctx:
+            _run_cli("fake", [binary], "", self.dir, timeout=10)
+        self.assertIn("timed out after 10s", str(ctx.exception))
+        self.assertLess(time.monotonic() - start, 20)
+        self._assert_child_killed()
+
     def test_background_child_holding_stdout_does_not_block_or_survive(self) -> None:
         # The CLI exits right away but leaves a child that inherited stdout.
         binary = self._script(f"sleep 60 & echo $! > {self.pid_file}; echo done")

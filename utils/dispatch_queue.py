@@ -86,21 +86,31 @@ class DispatchQueue:
         destinations: Sequence[Destination],
         *,
         now: float | None = None,
+        event_id: str | None = None,
     ) -> str | None:
         """Persist eligible destinations atomically, preserving a distinct escalation ID.
 
         HIGH is suppressed by recent HIGH/CRITICAL success or pending work.
         CRITICAL is suppressed only by CRITICAL success/pending work, never HIGH.
         Failures at one destination cannot suppress another destination's event.
+        A supplied event ID deduplicates retries per destination beyond the cooldown.
         """
         if severity not in {"HIGH", "CRITICAL"}:
             raise ValueError("only HIGH/CRITICAL can be dispatched")
         timestamp = time.time() if now is None else now
-        event_id = uuid.uuid4().hex
+        dedupe = event_id is not None
+        event_id = event_id or uuid.uuid4().hex
         with self._connect() as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             selected = []
             for destination in destinations:
+                if (
+                    dedupe
+                    and conn.execute(
+                        "SELECT 1 FROM deliveries WHERE event_id=? AND destination=?", (event_id, destination.name)
+                    ).fetchone()
+                ):
+                    continue
                 relevant = ("HIGH", "CRITICAL") if severity == "HIGH" else ("CRITICAL",)
                 placeholders = ",".join("?" for _ in relevant)
                 success = conn.execute(

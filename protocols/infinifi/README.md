@@ -12,11 +12,12 @@ This folder contains monitoring scripts for the Infinifi protocol.
 
 ## Alerts
 
-- **Liquid Reserves**: HIGH alert if liquid reserves are below the greater of **10% of live TVL** (API `totalTVLAssetNormalized`) and a **$4M floor**; CRITICAL alert below **3% of TVL**. Thresholds recalculate every run, so TVL growth alone can trigger a breach. Valid zero reserves alert. If TVL is missing or invalid, only the $4M floor applies; if reserves are missing or invalid, the check is skipped. Both cases are reported to the errors channel.
+- **Liquid Coverage**: HIGH alert if withdrawable liquidity is below **10% of free iUSD**. Liquidity is the sum of `liquidity()` on `FarmRegistry` type-1 farms whose asset symbol is USDC, USDT, DAI, or USDS, normalized by the asset's decimals. A farm with another asset and a nonzero balance is left out of the sum and named on the errors channel; the sum is then only a lower bound, so coverage and redemption pressure do not emergency-dispatch. A zero balance on an unknown asset is ignored. Free iUSD is `totalSupply` minus the LockingController and UnwindingModule balances, all at the same block as the backing read. The API `totalLiquidAssetNormalized` figure is logged only: it books farms whose `liquidity()` is zero. The alert fires once per breach and re-arms after recovery or a monitoring gap over 3 hours. A failed read skips the check and is reported to the errors channel.
+- **Sustained thin liquidity**: HIGH alert, without emergency dispatch, if that same liquidity stays below **5% of on-chain TVL** (`Accounting.totalAssetsValue()`) for **seven days** of readings at most 3 hours apart. A longer gap restarts the streak. Recovery clears it.
 - **Reserve Ratio Breach**: Alert if liquid ratio falls below protocol `reserveRatio` target.
 - **Illiquid Ratio Breach**: Alert if illiquid ratio rises above protocol `illiquidTargetRatio`.
 - **Backing Per iUSD**: CRITICAL alert if `Accounting.totalAssetsValue() / iUSD totalSupply()` drops below `0.999`. Both values are read on-chain at the same Ethereum block, which is reported in the alert. `totalAssetsValue()` includes L2 (Base, Monad) deposits through their mainnet OutlandVaults. The API TVL is not used here because it can lag a mint by several blocks and produce a false alert. If the Accounting read fails, the check is skipped and an error is reported.
-- **Redemption Pressure**: Alert if `pending redemptions / liquid reserves` exceeds `80%`, including any pending redemptions while liquid reserves are zero.
+- **Redemption Pressure**: Alert if `pending redemptions / withdrawable liquidity` exceeds `80%`, including any pending redemptions while withdrawable liquidity is zero. Pending redemptions come from the API. If that figure is missing, the check is skipped and an open breach stays open.
 - **Farm Allocation Shift**: Alert if any farm allocation ratio (`farm assets / total TVL`) changes by more than `FARM_RATIO_CHANGE_ALERT_THRESHOLD` versus cached ratio. Farms below 1% of total TVL are excluded.
 - **Farm Activation**: Alert if a farm previously at `0` cached ratio moves above `FARM_RATIO_ACTIVATION_ALERT_THRESHOLD` of total TVL.
 - **Junior TVL Below Risky Exposure**: Alert if junior TVL (locked iUSD) covers less than 50% of risky farm TVL. Risky farms are all farms NOT in the `SAFE_FARM_IDENTIFIERS` whitelist.
@@ -42,16 +43,49 @@ it does not establish the recoverable value of any individual RWA position.
 
 Each `OutlandVault` on mainnet mirrors infiniFi's deposits on one L2 (`PortalHub.getVaultChainIds()` / `getVault(chainId)`). Its value, `portalAssetsReport().totalAssetsValue`, is the vault's farm shares minus its current local liquidity. Assets updates reconcile the farm shares and can book profit or loss; token transfers also change the reported value as local liquidity moves. Only assets updates refresh `lastPortalUpdate`. Messages normally arrive over the bridge, but governance can inject any message with `Connector.govReceive`. On 23/09/2026 an injected all-zero update wrote the old Base vault down to 0.
 
-`l2_vaults.py` sends MEDIUM alerts when:
+The hourly monitor or live event stream sends MEDIUM alerts for booked updates. The hourly monitor also checks staleness:
 
 - **Booked loss**: an executed `PortalUpdate` reduces the vault's farm-share value by more than `INFINIFI_L2_VAULT_DROP_THRESHOLD` (default `0.5`), including a fall to 0, and the loss is at least `INFINIFI_L2_VAULT_MIN_VALUE` (default `10000`) USD. Each event's `oldAssets` and `newAssets` values determine the loss. Transfers that only move liquidity do not trigger this alert, even if an assets update executes between readings.
+- **Asset jump**: an executed `PortalUpdate` raises farm-share value by more than `INFINIFI_L2_VAULT_INFLATE_THRESHOLD` (default `0.2`) and at least the same minimum. The jump is a signal to investigate the report. OutlandVault computes the iUSD it mints separately from this asset change, so the increase is not itself a mint. A first report, with `oldAssets` of 0, is not an increase of an existing book.
 - **Stale report**: a vault holding at least the minimum value has had no assets update for more than `INFINIFI_L2_VAULT_STALE_HOURS` (default `50` hours for all chains, including Base and Monad). Base had three intervals of roughly 48h 22m–48h 32m between November 1–15, 2026; the shared 50-hour threshold allows for those observed intervals plus delivery, processing and finality delays.
 
-The hourly monitor discovers every registered chain from PortalHub, including Base (8453) and Monad (143). For Monad, it monitors the mainnet OutlandVault's processed reports and booked losses. It does not track individual CCIP accounting messages or CCTP USDC transfers through to completion.
+The hourly monitor discovers every registered chain from PortalHub, including Base (8453) and Monad (143). It reads assets updates for the vaults in the yearn-envio config from Envio. A vault PortalHub lists but the config does not, such as a new chain, gets a one-time MEDIUM alert to add it to the indexer config and to `INDEXED_OUTLAND_VAULTS`. Until then only its report staleness is checked: the monitors do not scan logs over RPC. For Monad, it monitors the mainnet OutlandVault's processed reports and booked losses. It does not track individual CCIP accounting messages or CCTP USDC transfers through to completion.
 
 This monitor reads only mainnet contracts. The API mismatch check was removed because outbound bridge transfers raise the mirrored L2 value before the assets reach L2 farms. On October 12, 2026, an $800,000 transfer produced a mismatch while CCTP awaited Ethereum finality. The API matched live Monad accounting before settlement and lagged after the funds arrived. Replacing the API with L2 RPC reads would still produce a temporary gap during settlement. A reliable cross-chain comparison would need to reconcile transfers in flight and snapshot timing. The reserves and allocation monitor in `main.py` still uses the API.
 
-These checks detect booked losses and stale reporting. They do not independently validate L2 backing, detect inflated assets updates, or track whether an outbound bridge transfer completes.
+These checks detect booked losses, inflated assets updates, and stale reporting. They do not independently validate L2 backing or track whether an outbound bridge transfer completes.
+
+## siUSD Share Price and the Loss Waterfall
+
+`losses.py` runs hourly.
+
+- **Share price**: CRITICAL alert on any decrease of siUSD `convertToAssets(1e18)`. The baseline does not expire, so a drop during a monitoring gap is still reported. Emergency dispatch waits for a 1bp drawdown from the peak since the last dispatch, the same rule as the 3Jane PPS monitor. A smaller decrease still alerts.
+- **Loss events**: CRITICAL notification on nonzero `LossesApplied` (LockingController), `CriticalLoss` (UnwindingModule), and `VaultLoss` (siUSD). Emergency dispatch uses the finalized share-price and oracle checks. The hourly fallback records a cursor on its first run.
+- **iUSD oracle**: CRITICAL alert when the active iUSD oracle's `price()` is below 1e18. Yield sharing writes that price down only after the safety buffer, junior, and siUSD have absorbed the loss. The alert fires once per breach and re-arms after recovery or a monitoring gap over 3 hours. If `Accounting.oracle(iUSD)` is no longer the oracle the indexer watches, a one-time MEDIUM alert asks for the yearn-envio config edit. Live below-par alerts stay off until then.
+
+The loss-event scan reads Envio rows and decodes each event from its transaction receipt, not from `eth_getLogs`.
+
+## Live loss and Outland alerts
+
+The continuous subscriber uses Envio's `InfinifiRiskEvent` stream with WebSocket delivery,
+HTTP reconciliation and a durable SQLite inbox. It validates the receipt's block hash and
+groups loss-waterfall and below-par oracle events by transaction. Outland updates use the
+same drop and increase thresholds as the scheduled monitor. Reconciled reorgs can issue
+a correction for a previously delivered alert.
+
+[yearn-envio#79](https://github.com/yearn/yearn-envio/pull/79) indexes the events from mainnet block 26594127. Add `infinifi` to `EVENT_SUBSCRIBER_STREAMS`.
+The default delivery mode is `shadow`, which sends to the internal errors chat when
+configured. `observe` records decisions only. Compare the live and scheduled results
+before enabling production. See the [subscriber runbook](../../deploy/runbook.md#infinifi-live-risk-alerts)
+for the cutover boundary and rollback.
+
+## PT-reUSD Maturity
+
+`pendle.py` reads farm `0xe9E44C0A68C49aDe51CdA5e027909C5996B5c71a`, which holds PT-reUSD maturing 10 December 2026. After maturity:
+
+- **Still held**: MEDIUM alert if the farm's PT balance is still at least 1,000 tokens a week after maturity. reUSD redemption is KYC-gated, so USDC within that week is not expected. The alert fires once until the balance drops below that floor.
+
+TODO: a post-maturity unwind-loss check needs the farm's `AssetsUpdated` events to tell a loss from a booked withdrawal. yearn-envio does not index them, and the monitors do not scan logs over RPC, so that check does not run.
 
 All vault reads and event cursors use finalized Ethereum blocks. On the first run for a vault, the monitor initializes a cursor at the current finalized block without replaying historical losses. Later runs scan every `PortalUpdate` since that cursor in bounded block ranges. Cursors never expire, so monitoring gaps and a loss followed by recovery between runs do not hide a booked loss. The cursor advances only after event reads and loss alerts succeed. Alert dedupe for stale reports uses the 3h fresh window. Cursors are keyed by vault address, so a planned vault migration starts fresh.
 
@@ -65,19 +99,24 @@ It compares cached `totalSupply` deltas and alerts when the increase is above:
 
 ## Cache Freshness
 
-Hourly delta baselines expire after 3 hours and initialize from the next valid observation. Breach-dedupe state and
-liquid-reserve breach detection are re-armed after the same monitoring gap. Each reserve severity alerts once, then dedupes until reserves recover to a lower severity or a monitoring gap; a drop from HIGH to CRITICAL alerts again. PPS-style loss baselines are not affected.
+Skipped share-price, 10% coverage, and below-par oracle alerts retry with one emergency event ID, so a missed Telegram send does not open a second withdrawal after the destination cooldown. A skipped seven-day liquidity alert keeps its streak and retries on the next qualifying reading. It does not dispatch.
+
+Hourly delta baselines expire after 3 hours and initialize from the next valid observation. The 10% coverage breach and the iUSD oracle breach re-arm after that same gap. The seven-day liquidity streak restarts when the latest reading is more than 3 hours old, so downtime does not count as time below 5% of TVL. The siUSD share-price baseline does not expire. A redemption-pressure breach is cleared only when the API reports a pending amount.
 
 ### Emergency dispatch
 
-HIGH and CRITICAL alerts automatically trigger a signed webhook to
-[liquidity-monitoring](https://github.com/tapired/liquidity-monitoring) to
-zero Morpho market caps for siUSD collateral:
+HIGH and CRITICAL alerts trigger a signed webhook to
+[liquidity-monitoring](https://github.com/tapired/liquidity-monitoring)
+for siUSD collateral, except where a check sets `dispatch=False`:
 
-- **CRITICAL** — caps are zeroed and reallocation runs immediately
-- **HIGH** — a PR is opened with zeroed caps for team review; after merging, trigger reallocation manually
+- **10% liquid coverage** (HIGH) opens a PR with zeroed Morpho caps for review.
+- **Backing per iUSD below 0.999** and **finalized iUSD oracle price below 1** (CRITICAL) dispatch cap reductions and reallocation.
+- **Loss-waterfall logs** and **live event notifications** reach Telegram without emergency dispatch.
+- **siUSD share price** (CRITICAL) dispatches only after a 1bp drawdown from the peak. A smaller decrease still alerts.
+- **Seven-day liquidity under 5% of TVL** (HIGH) does not dispatch.
+- **L2 asset jump** (MEDIUM) does not dispatch. It asks for an investigation. The vault mints iUSD separately from the reported asset change.
 
-Dispatch is rate-limited to once per 60 minutes per protocol. The dispatcher
+The dispatcher uses a per-destination cooldown for HIGH alerts. CRITICAL alerts bypass that cooldown. The dispatcher
 sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
 `X-Hub-Signature-256: sha256=<hmac>` using `LIQUIDITY_WEBHOOK_SECRET`. See
 `utils/dispatch.py` for details.
