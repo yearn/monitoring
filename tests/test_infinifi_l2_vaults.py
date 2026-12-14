@@ -195,6 +195,16 @@ class TestCheckReport(unittest.TestCase):
         self.assertEqual(cache.values[self.CURSOR_KEY], BLOCK)
         self.assertEqual(cache.values[self.STALE_KEY], 0)
 
+    def test_envio_outage_still_checks_staleness_and_keeps_the_cursor(self) -> None:
+        cache = _Cache(NOW)
+        cache.set(self.CURSOR_KEY, BLOCK - 300, HOUR)
+        with patch.object(l2_vaults, "send_error_message") as error:
+            send, _ = self._run(cache, _report("70000", hours_ago=60), RuntimeError("envio down"))
+        send.assert_called_once()
+        self.assertIn("Report Stale", send.call_args.args[0].message)
+        error.assert_called_once()
+        self.assertEqual(cache.values[self.CURSOR_KEY], BLOCK - 300)
+
     def test_loss_during_monitoring_gap_still_alerts(self) -> None:
         cache = _Cache(NOW)
         cache.set(self.CURSOR_KEY, BLOCK - 1500, 5 * HOUR)
@@ -257,8 +267,9 @@ class TestCheckReport(unittest.TestCase):
     def test_rpc_failure_does_not_advance_cursor(self) -> None:
         cache = _Cache(NOW)
         cache.set(self.CURSOR_KEY, BLOCK - 300, HOUR)
-        with self.assertRaisesRegex(RuntimeError, "RPC unavailable"):
+        with patch.object(l2_vaults, "send_error_message") as error:
             self._run(cache, _report("0"), RuntimeError("RPC unavailable"))
+        error.assert_called_once()
         self.assertEqual(cache.values[self.CURSOR_KEY], BLOCK - 300)
 
     def test_rpc_behind_cursor_fails_without_rolling_it_back(self) -> None:
