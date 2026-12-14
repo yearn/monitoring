@@ -96,6 +96,44 @@ def test_report_and_required_source_freshness(payload: dict[str, Any]) -> None:
     }
 
 
+def test_provider_state_error_is_reported(payload: dict[str, Any]) -> None:
+    """Carry DefiLlama's state.error into the provider-state issue."""
+    payload["state"] = {"upToDate": False, "error": "  Can't fetch the bank balance  "}
+    report = verified.parse_report(payload, CONFIG, NOW)
+
+    assert report.state_error == "Can't fetch the bank balance"
+    findings = verified.report_issues(report, CONFIG, NOW)
+    assert findings == {"provider_state": "DefiLlama marks this record as not up to date: Can't fetch the bank balance"}
+
+
+@pytest.mark.parametrize("error", [None, "", "   ", 42])
+def test_provider_state_without_usable_error(payload: dict[str, Any], error: object) -> None:
+    """Ignore a missing, blank or non-string state.error."""
+    payload["state"] = {"upToDate": False, "error": error}
+    report = verified.parse_report(payload, CONFIG, NOW)
+
+    assert report.state_error is None
+    assert verified.report_issues(report, CONFIG, NOW)["provider_state"] == (
+        "DefiLlama marks this record as not up to date"
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "stale"),
+    [
+        ("report_age", True),
+        ("loan_stale:GigFi (Warehouse Loans)", True),
+        ("balance_stale:Erebor Bank (Bank Cash)", True),
+        ("provider_state", False),
+        ("loan_missing:GigFi (Warehouse Loans)", False),
+        ("balance_missing:Erebor Bank (Bank Cash)", False),
+    ],
+)
+def test_is_stale_issue(key: str, stale: bool) -> None:
+    """Separate age findings from provider-state and missing-source findings."""
+    assert verified.is_stale_issue(key) is stale
+
+
 def test_missing_required_sources(payload: dict[str, Any]) -> None:
     """Report disappearing origins and cash sources even if the total still reconciles."""
     data = payload["data"]
