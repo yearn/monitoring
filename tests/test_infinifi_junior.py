@@ -6,8 +6,6 @@ import pytest
 
 from protocols.infinifi.common import token_amount
 from protocols.infinifi.junior import (
-    FASANARA_ESCROWS,
-    NEW_SILVER_ESCROWS,
     EscrowBook,
     JuniorState,
     Position,
@@ -19,8 +17,6 @@ from protocols.infinifi.junior import (
     encode_state,
     epoch_of,
     epoch_start,
-    floor_message,
-    issuer_books,
     live_unwind_message,
     locked_floor,
     position_key,
@@ -31,6 +27,7 @@ from protocols.infinifi.junior import (
     unwinding_floor,
     wave_amount,
 )
+from utils.alert import AlertSeverity
 
 USER = "0x00000000000000000000000000000000000000a1"
 OTHER = "0x00000000000000000000000000000000000000b2"
@@ -115,57 +112,63 @@ def test_apply_logs_reports_only_the_new_starts() -> None:
     assert state.positions == {}
 
 
-def test_fasanara_is_one_issuer_and_the_largest() -> None:
-    escrows = list(FASANARA_ESCROWS)
-    books = [
-        EscrowBook("0x" + "11" * 20, escrows[0], Decimal(10)),
-        EscrowBook("0x" + "22" * 20, escrows[1], Decimal(5)),
-        EscrowBook("0x" + "33" * 20, escrows[2], Decimal(6)),
-        EscrowBook("0x" + "44" * 20, "0x" + "55" * 20, Decimal(12)),
-    ]
-    issuers = issuer_books(books)
-    assert issuers[0] == ("Fasanara", Decimal(21))
-    assert issuers[1][1] == Decimal(12)
-
-
-def test_both_new_silver_escrows_are_one_issuer() -> None:
-    silver = list(NEW_SILVER_ESCROWS)
-    books = [
-        EscrowBook("0x" + "11" * 20, silver[0], Decimal(5)),
-        EscrowBook("0x" + "22" * 20, silver[1], Decimal(10)),
-        EscrowBook("0x" + "33" * 20, next(iter(FASANARA_ESCROWS)), Decimal(21)),
-    ]
-    issuers = issuer_books(books)
-    assert ("New Silver", Decimal(15)) in issuers
-    assert issuers[0][0] == "Fasanara"
-
-
-def test_floor_alert_names_the_line_that_failed() -> None:
-    escrows = list(FASANARA_ESCROWS)
-    books = [
-        EscrowBook("0x" + "11" * 20, escrows[0], Decimal(20)),
-        EscrowBook("0x" + "22" * 20, escrows[1], Decimal(20)),
-        EscrowBook("0x" + "33" * 20, escrows[2], Decimal(10)),
-        EscrowBook("0x" + "44" * 20, "0x" + "55" * 20, Decimal(50)),
-    ]
-    issuers = issuer_books(books)
-    # 29 / 100 is under 30% of the book. 29 / 50 is over 50% of the largest issuer.
-    rwa_only = floor_message(Decimal(29), Decimal(100), issuers, Decimal(9), SUNDAY)
-    assert rwa_only is not None
-    assert "29.0% of the RWA book" in rwa_only
-    assert "below 50%" not in rwa_only
-    # Largest issuer is 80 of a 100 book. 35 holds the 30% book line and fails half of that issuer.
-    concentrated = issuer_books(
-        [
-            EscrowBook("0x" + "11" * 20, escrows[0], Decimal(80)),
-            EscrowBook("0x" + "44" * 20, "0x" + "55" * 20, Decimal(20)),
-        ]
+def _capture_floor(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, object], list]:
+    state: dict[str, object] = {}
+    alerts: list = []
+    monkeypatch.setattr(
+        "protocols.infinifi.junior.get_fresh_last_value_for_key_from_file",
+        lambda _file, key, _age: state.get(key, 0),
     )
-    issuer_only = floor_message(Decimal(35), Decimal(100), concentrated, Decimal(0), SUNDAY)
-    assert issuer_only is not None
-    assert "below 30%" not in issuer_only
-    assert "below 50%" in issuer_only
-    assert floor_message(Decimal(60), Decimal(100), issuers, Decimal(0), SUNDAY) is None
+    monkeypatch.setattr(
+        "protocols.infinifi.junior.write_last_value_with_timestamp_to_file",
+        lambda _file, key, value: state.__setitem__(key, value),
+    )
+    monkeypatch.setattr("protocols.infinifi.common.send_alert", lambda alert: alerts.append(alert) or True)
+    return state, alerts
+
+
+def test_floor_alerts_below_20_percent_of_the_rwa_book(monkeypatch: pytest.MonkeyPatch) -> None:
+    state, alerts = _capture_floor(monkeypatch)
+    books = [EscrowBook("0x" + "11" * 20, "0x" + "55" * 20, Decimal(100))]
+    check_floor(Decimal(19), books, Decimal(9), SUNDAY)
+    assert len(alerts) == 1
+    assert alerts[0].severity == AlertSeverity.LOW
+    assert alerts[0].dispatch is False
+    text = alerts[0].message
+    assert "19.0% of the RWA book, below 20%" in text
+    assert "🚨" not in text
+    assert "Issuer" not in text
+    assert "infinifi_junior_floor_issuer_breach" not in state
+    # 25% is under the old 30% line and over the new one. Exactly 20% holds.
+    alerts.clear()
+    check_floor(Decimal(25), books, Decimal(9), SUNDAY)
+    check_floor(Decimal(20), books, Decimal(0), SUNDAY)
+    assert alerts == []
+
+
+def test_floor_ignores_a_concentrated_book_above_20_percent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A floor that covers the book stays quiet when one escrow is most of that book."""
+    _state, alerts = _capture_floor(monkeypatch)
+    books = [
+        EscrowBook("0x" + "11" * 20, "0x" + "55" * 20, Decimal(80)),
+        EscrowBook("0x" + "22" * 20, "0x" + "66" * 20, Decimal(20)),
+    ]
+    # 35% of the book. The removed issuer line would have fired: 35 is under half of 80.
+    check_floor(Decimal(35), books, Decimal(0), SUNDAY)
+    assert alerts == []
+
+
+def test_floor_latch_rearms_after_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    _state, alerts = _capture_floor(monkeypatch)
+    books = [EscrowBook("0x" + "11" * 20, "0x" + "55" * 20, Decimal(100))]
+    check_floor(Decimal(19), books, Decimal(0), SUNDAY)
+    assert len(alerts) == 1
+    alerts.clear()
+    check_floor(Decimal(10), books, Decimal(0), SUNDAY)
+    assert alerts == []
+    check_floor(Decimal(25), books, Decimal(0), SUNDAY)
+    check_floor(Decimal(19), books, Decimal(0), SUNDAY)
+    assert len(alerts) == 1
 
 
 def test_single_unwind_threshold_and_wave_window() -> None:
@@ -193,33 +196,6 @@ def test_malformed_cache_is_refused() -> None:
     with pytest.raises(ValueError, match="unreadable"):
         decode_state('{"positions":[],"starts":[]}')
     assert decode_state(0).cursor == 0
-
-
-def test_issuer_breach_alerts_while_the_book_breach_is_already_open(monkeypatch) -> None:
-    state: dict[str, object] = {}
-    alerts: list = []
-    monkeypatch.setattr(
-        "protocols.infinifi.junior.get_fresh_last_value_for_key_from_file",
-        lambda _file, key, _age: state.get(key, 0),
-    )
-    monkeypatch.setattr(
-        "protocols.infinifi.junior.write_last_value_with_timestamp_to_file",
-        lambda _file, key, value: state.__setitem__(key, value),
-    )
-    monkeypatch.setattr("protocols.infinifi.common.send_alert", lambda alert: alerts.append(alert) or True)
-    books = [
-        EscrowBook("0x" + "11" * 20, next(iter(FASANARA_ESCROWS)), Decimal(50)),
-        EscrowBook("0x" + "22" * 20, "0x" + "55" * 20, Decimal(50)),
-    ]
-    # 29% of the book and 58% of the largest issuer: only the book line fails.
-    check_floor(Decimal(29), books, Decimal(0), SUNDAY)
-    assert len(alerts) == 1
-    assert "Issuer Floor" not in alerts[0].message
-    # The book line stays open. The issuer line crosses 50% on its own.
-    alerts.clear()
-    check_floor(Decimal(20), books, Decimal(0), SUNDAY)
-    assert len(alerts) == 1
-    assert "Issuer Floor" in alerts[0].message
 
 
 def test_floor_amount_is_whole_dollars() -> None:
@@ -323,4 +299,6 @@ def test_floor_alert_names_untracked_unwinding(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr("protocols.infinifi.junior.require_delivery", alerts.append)
     books = [EscrowBook("0x" + "11" * 20, "0x" + "55" * 20, Decimal(100))]
     check_floor(Decimal(10), books, Decimal(0), SUNDAY, Decimal(3_560_000))
+    assert alerts[0].severity == AlertSeverity.LOW
     assert "left out of the floor: $3,560,000.00" in alerts[0].message
+    assert "🚨" not in alerts[0].message

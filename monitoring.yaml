@@ -190,7 +190,7 @@ protocols:
       - name: "Farm Activation"
         description: "Farm previously at 0 ratio moves above 3% of TVL"
       - name: "Junior Floor"
-        description: "4-week slashable junior below 30% of RWA escrow book or 50% of the largest issuer (HIGH, no emergency dispatch). Floor re-arms after a monitoring gap >3 hours. Starts of at least $500k and a 7-day gross wave crossing 10% of junior can alert at inclusion through Envio"
+        description: "4-week slashable junior below 20% of the RWA escrow book (LOW, silent, no emergency dispatch). Floor re-arms after a monitoring gap >3 hours. Starts of at least $500k and a 7-day gross wave crossing 10% of junior stay HIGH and can alert at inclusion through Envio"
       - name: "L2 Vault Reports"
         description: >-
           Assets update books a farm-share value loss >50% and at least $10k,

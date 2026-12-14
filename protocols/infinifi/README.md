@@ -34,7 +34,7 @@ Live delivery begins at the Envio cutover. Scheduled state checks continue.
 | --- | --- |
 | Backing and price | iUSD backing below 0.999, iUSD oracle below $1, or any siUSD share-price drop. |
 | Liquidity and redemptions | Withdrawable liquidity falls below 10% of free iUSD (supply outside locks and unwinds), or below 5% of TVL for seven days. Unfunded redemptions exceed 80% of liquidity (any demand at zero liquidity), or the on-chain queue or funded claims are nonempty. A liquid farm whose asset is not USDC, USDT, DAI, or USDS and that still holds liquidity is excluded and named on the errors channel. Coverage and redemption pressure do not emergency-dispatch while that sum is only a lower bound. |
-| Junior cover | Four-week slashable junior falls below 30% of the RWA book or 50% of the largest issuer's book. |
+| Junior cover | Four-week slashable junior falls below 20% of the RWA book (LOW, silent, no emergency dispatch). |
 | Supply and allocation | iUSD supply grows over 5%, an eligible farm's allocation moves over 30%, or a farm with zero previous allocation rises above 3% of TVL. |
 | Escrow and Outland | Router accounting or tracked position-token balances fall, a funded escrow goes over 48 hours without a book report, an Outland report is stale over 50 hours, or a watched escrow's book diverges from its issuer price. |
 | PT-reUSD unwind | After maturity, unexplained farm book loss exceeds 1% and is at least $10k, or at least 1,000 PT remains a week later. |
@@ -67,17 +67,14 @@ stays slashable for about `n + 1` weeks. An open position counts while its
 `toEpoch` is still ahead of the horizon.
 
 The RWA book is every maturity farm that exposes `escrow()` and has a non-zero
-`assets()`, priced in its USD stable. Fasanara is the GDADF, mF-ONE, and Genesis
-escrows. Both New Silver escrows are one issuer. Every other escrow is its own
-issuer. Pendle, outland, and other maturity farms are reported beside the book
-and are not part of the ratio.
+`assets()`, priced in its USD stable. Pendle, outland, and other maturity farms
+are reported beside the book and are not part of the ratio.
 
-- **Floor**: HIGH alert, without emergency dispatch, when junior still slashable
-  in 4 weeks is below 30% of the RWA book or below 50% of the largest issuer.
-  The two lines keep separate latches, so an open book breach does not hide a
-  later issuer breach. Each re-arms after that line recovers or a monitoring
-  gap over 3 hours. At the December 2026 reassessment the book line was already
-  close to firing.
+- **Floor**: LOW alert, silent, without emergency dispatch, when junior still
+  slashable in 4 weeks is below 20% of the RWA book. It re-arms after the floor
+  recovers or a monitoring gap over 3 hours. This is looser than the risk-report
+  trigger of 30% of RWA exposure or 50% of Fasanara
+  ([yearn/risk-score#510](https://github.com/yearn/risk-score/pull/510)).
 - **Single unwind**: HIGH alert, without emergency dispatch, when one
   `UnwindingStarted` in the last 7 days is at least $500,000 of iUSD.
 - **Wave**: HIGH alert, without emergency dispatch, when starts over the last
