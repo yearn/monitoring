@@ -45,12 +45,15 @@ def state(health: str, *, debt: int = 1_000_000, address: str = AGENT_A) -> agen
 @pytest.mark.parametrize(
     ("health", "debt", "expected"),
     [
-        ("0.999", 1, 2),
-        ("1.0", 1, 1),
-        ("1.099", 1, 1),
-        ("1.10", 1, 0),
-        ("1.187", 1, 0),
+        ("0.999", 1_000_000, 3),
+        ("1.0", 1_000_000, 2),
+        ("1.099", 1_000_000, 2),
+        ("1.10", 1_000_000, 1),
+        ("1.249", 1_000_000, 1),
+        ("1.25", 1_000_000, 0),
         ("0.5", 0, 0),
+        ("0.087", 521, 1),
+        ("0.087", 10_000, 3),
     ],
 )
 def test_health_rank_boundaries(health: str, debt: int, expected: int) -> None:
@@ -60,17 +63,22 @@ def test_health_rank_boundaries(health: str, debt: int, expected: int) -> None:
 def test_health_alerts_once_per_level_without_dispatch(harness: tuple[dict[str, str], list[Alert]]) -> None:
     _, alerts = harness
 
-    for health in ["1.2", "1.05", "1.04", "0.98", "0.97", "1.3", "1.05"]:
+    for health in ["1.30", "1.20", "1.05", "0.98", "1.40", "1.05"]:
         agents.check_agent_health(state(health), PARAMS)
 
-    assert [a.severity for a in alerts] == [AlertSeverity.HIGH, AlertSeverity.CRITICAL, AlertSeverity.HIGH]
+    assert [a.severity for a in alerts] == [
+        AlertSeverity.LOW,
+        AlertSeverity.HIGH,
+        AlertSeverity.CRITICAL,
+        AlertSeverity.HIGH,
+    ]
     assert all(a.dispatch is False and a.protocol == "cap" for a in alerts)
     assert f"[{AGENT_A}](https://etherscan.io/address/{AGENT_A})" in alerts[0].message
-    assert "Health: 1.050" in alerts[0].message
+    assert "Health: 1.200" in alerts[0].message
     assert "Debt: $1,000,000" in alerts[0].message
     assert "open a liquidation" not in alerts[0].message
-    assert "*CAP AGENT LIQUIDATABLE*" in alerts[1].message
-    assert "Anyone can now open a liquidation. It becomes executable 12h after opening" in alerts[1].message
+    assert "*CAP AGENT LIQUIDATABLE*" in alerts[2].message
+    assert "Anyone can now open a liquidation. It becomes executable 12h after opening" in alerts[2].message
 
 
 def test_health_latches_per_agent(harness: tuple[dict[str, str], list[Alert]]) -> None:
@@ -93,6 +101,33 @@ def test_agent_set_baseline_is_silent_then_changes_alert(harness: tuple[dict[str
     assert len(alerts) == 1
     assert alerts[0].severity == AlertSeverity.LOW
     assert "lists 1 agents" in alerts[0].message
+    assert f"[{AGENT_B}](https://etherscan.io/address/{AGENT_B})" in alerts[0].message
+    assert "Removed:" in alerts[0].message
+
+
+def test_dust_debt_stays_low(harness: tuple[dict[str, str], list[Alert]]) -> None:
+    _, alerts = harness
+
+    agents.check_agent_health(state("0.087", debt=521), PARAMS)
+    agents.check_agent_health(state("0.087", debt=521), PARAMS)
+
+    assert [a.severity for a in alerts] == [AlertSeverity.LOW]
+    assert "dust" in alerts[0].message
+    assert alerts[0].dispatch is False
+
+
+def test_failed_agent_read_names_the_agent_until_it_recovers(harness: tuple[dict[str, str], list[Alert]]) -> None:
+    _, alerts = harness
+
+    agents.check_agent_reads([AGENT_A])
+    agents.check_agent_reads([AGENT_A])
+    agents.check_agent_reads([])
+    agents.check_agent_reads([AGENT_B])
+
+    assert [a.severity for a in alerts] == [AlertSeverity.HIGH, AlertSeverity.HIGH]
+    assert AGENT_A in alerts[0].message and AGENT_B not in alerts[0].message
+    assert AGENT_B in alerts[1].message
+    assert all(a.dispatch is False for a in alerts)
 
 
 def test_load_agents_reads_everything_in_one_multicall(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -117,9 +152,10 @@ def test_load_agents_reads_everything_in_one_multicall(monkeypatch: pytest.Monke
     client = SimpleNamespace(eth=SimpleNamespace(block_number=BLOCK, contract=lambda **_kwargs: contract))
     monkeypatch.setattr(agents, "aggregate3", fake_aggregate3)
 
-    params, states = agents.load_agents(client)
+    params, states, failed = agents.load_agents(client)
 
     assert params == PARAMS
+    assert failed == []
     assert [s.address for s in states] == [AGENT_A, AGENT_B]
     assert states[0].total_debt == 6 * USD and states[0].health == 12 * RAY // 10
     assert states[1].health == 2**256 - 1
@@ -133,3 +169,28 @@ def test_load_agents_reads_everything_in_one_multicall(monkeypatch: pytest.Monke
         ("agent", (AGENT_A,)),
         ("agent", (AGENT_B,)),
     ]
+    assert [c.allow_failure for c in calls] == [False, False, True, True]
+
+
+def test_load_agents_keeps_the_agents_whose_read_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    positions = {
+        AGENT_A: (9 * USD, 9 * USD, 6 * USD, RAY // 2, 8 * RAY // 10, 12 * RAY // 10),
+        AGENT_B: None,
+    }
+
+    def fake_aggregate3(_client: object, calls: list[Call], _block: int) -> list[Any]:
+        values = {"targetHealth": PARAMS.target_health, "grace": PARAMS.grace}
+        return [positions[str(c.args[0])] if c.function == "agent" else values[c.function] for c in calls]
+
+    class AgentsCall:
+        def call(self, *, block_identifier: int) -> list[str]:
+            return [AGENT_A, AGENT_B]
+
+    contract = SimpleNamespace(functions=SimpleNamespace(agents=AgentsCall))
+    client = SimpleNamespace(eth=SimpleNamespace(block_number=BLOCK, contract=lambda **_kwargs: contract))
+    monkeypatch.setattr(agents, "aggregate3", fake_aggregate3)
+
+    _params, states, failed = agents.load_agents(client)
+
+    assert failed == [AGENT_B]
+    assert [agent.address for agent in states] == [AGENT_A]

@@ -4,8 +4,14 @@ Each helper stores its state under one key in ``utils.cache.cache_filename``, so
 condition alerts once when it starts or worsens and re-arms after it clears.
 """
 
+from collections.abc import Callable
+
 from utils.alert import Alert, send_alert
 from utils.cache import cache_filename, get_last_value_for_key_from_file, write_last_value_to_file
+from utils.logger import get_logger
+from utils.telegram import TelegramError
+
+logger = get_logger("alert_latch")
 
 
 def _read(key: str) -> str:
@@ -54,3 +60,19 @@ def alert_on_change(key: str, fingerprint: str, alert: Alert | None, *, alert_on
         send_alert(alert)
     if fingerprint != previous:
         write_last_value_to_file(cache_filename, key, fingerprint or 0)
+
+
+def run_alert_check(check: Callable[[], None]) -> None:
+    """Run ``check`` and keep going when Telegram delivery fails.
+
+    The latch is written only after ``send_alert`` returns, so a failed delivery
+    is retried next run instead of being marked done. Later checks in the same
+    run still execute.
+
+    Args:
+        check: One monitor check. A ``TelegramError`` is logged and swallowed.
+    """
+    try:
+        check()
+    except TelegramError:
+        logger.exception("Alert delivery failed")

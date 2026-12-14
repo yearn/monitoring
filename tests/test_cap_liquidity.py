@@ -8,6 +8,7 @@ import protocols.cap.liquidity as liquidity
 import utils.alert_latch as latch
 from utils.alert import Alert, AlertSeverity
 from utils.multicall import Call, MulticallError
+from utils.telegram import TelegramError
 
 type RpcCall = tuple[str, tuple[object, ...], int]
 
@@ -28,7 +29,11 @@ class AssetSpec:
     cusd_paused: bool = False
     lender_paused: bool = False
     price_age: int = 60
+    backup_age: int | None = 60
     staleness: int = 86_400
+    has_vault: bool = True
+    primary_fails: bool = False
+    backup_fails: bool = False
 
 
 @dataclass
@@ -85,14 +90,16 @@ def run_monitor(
     """Run the monitor once against mocked direct calls and multicalls."""
     assets = [f"0x{i:040x}" for i in range(1, len(specs) + 1)]
     by_asset = dict(zip(assets, specs, strict=True))
-    by_vault = {f"vault-{i}": spec for i, spec in enumerate(specs)}
+    by_vault = {f"0x{(300 + i):040x}": spec for i, spec in enumerate(specs)}
     multicall3 = SimpleNamespace(address="multicall3")
 
     def answer(call: Call) -> object:
         address, name = call.contract.address, call.function
         arg = str(call.args[0]) if call.args else ""
         if name == "fractionalReserveVault":
-            return f"vault-{assets.index(arg)}"
+            spec = by_asset[arg]
+            index = assets.index(arg)
+            return "0x" + "0" * 40 if not spec.has_vault else f"0x{(300 + index):040x}"
         if name == "getCurrentBlockTimestamp":
             return harness.now
         if name == "paused()":
@@ -104,6 +111,14 @@ def run_monitor(
         if name in {"balanceOf", "decimals", "symbol"}:
             spec = by_asset[address]
             return {"balanceOf": spec.direct_balance, "decimals": spec.decimals, "symbol": spec.symbol}[name]
+        if name == "oracleAdapter":
+            asset, label = call.args
+            spec = by_asset[str(asset)]
+            fails = spec.primary_fails if label == "primary" else spec.backup_fails
+            age = spec.price_age if label == "primary" else spec.backup_age
+            if oracle_reverts or fails or age is None:
+                return None
+            return (10**8, harness.now - age)
         spec = by_asset[arg]
         if name == "totalSupplies":
             if spec.tvl is None:
@@ -113,9 +128,15 @@ def run_monitor(
             return spec.cusd_paused
         if name == "reservesData":
             return (0, "vault", "debt", "receiver", spec.decimals, spec.lender_paused, 0)
-        if oracle_reverts:
-            return None
-        return (10**8, harness.now - spec.price_age) if name == "getPrice" else spec.staleness
+        if name == "priceOracleData":
+            return (f"0x{(100 + assets.index(arg)):040x}", b"\x01")
+        if name == "priceBackupOracleData":
+            if spec.backup_age is None:
+                return ("0x" + "0" * 40, b"")
+            return (f"0x{(200 + assets.index(arg)):040x}", b"\x02")
+        if name == "staleness":
+            return spec.staleness
+        raise AssertionError(f"unexpected call {name}")
 
     def fake_aggregate3(_client: object, calls: list[Call], block: int) -> list[object]:
         harness.multicalls += 1
@@ -299,7 +320,7 @@ def test_pause_alerts(
 
 @pytest.mark.parametrize(
     ("price_age", "staleness", "expect_alert"),
-    [(86_400, 86_400, False), (86_401, 86_400, True), (10**9, 0, False)],
+    [(86_400, 86_400, False), (86_401, 86_400, True), (10**9, 0, True)],
 )
 def test_oracle_staleness(
     monkeypatch: pytest.MonkeyPatch, harness: Harness, price_age: int, staleness: int, expect_alert: bool
@@ -309,15 +330,41 @@ def test_oracle_staleness(
     run_monitor(monkeypatch, harness, [spec])
 
     assert severities(harness) == ([AlertSeverity.HIGH] if expect_alert else [])
-    if expect_alert:
-        assert "USDC: price 100000000, updated 86,401s ago (limit 86,400s)" in harness.alerts[0].message
+    if price_age == 86_401:
+        assert "USDC primary: price 100000000, updated 86,401s ago (limit 86,400s)" in harness.alerts[0].message
 
 
-def test_oracle_revert_alerts_without_blocking_other_checks(monkeypatch: pytest.MonkeyPatch, harness: Harness) -> None:
+def test_stale_primary_alerts_while_backup_is_fresh(monkeypatch: pytest.MonkeyPatch, harness: Harness) -> None:
+    spec = AssetSpec(50 * 10**18, 100 * 10**18, price_age=86_401, backup_age=60)
+    run_monitor(monkeypatch, harness, [spec])
+
+    assert severities(harness) == [AlertSeverity.HIGH]
+    assert "USDC primary:" in harness.alerts[0].message
+    assert "backup" not in harness.alerts[0].message
+
+
+def test_stale_backup_alerts_while_primary_is_fresh(monkeypatch: pytest.MonkeyPatch, harness: Harness) -> None:
+    spec = AssetSpec(50 * 10**18, 100 * 10**18, price_age=60, backup_age=86_401)
+    run_monitor(monkeypatch, harness, [spec])
+
+    assert severities(harness) == [AlertSeverity.HIGH]
+    assert "USDC backup:" in harness.alerts[0].message
+    assert "primary" not in harness.alerts[0].message
+
+
+def test_missing_backup_is_silent_while_primary_is_fresh(monkeypatch: pytest.MonkeyPatch, harness: Harness) -> None:
+    run_monitor(monkeypatch, harness, [AssetSpec(50 * 10**18, 100 * 10**18, backup_age=None)])
+
+    assert harness.alerts == []
+
+
+def test_oracle_revert_names_the_asset_without_blocking_other_checks(
+    monkeypatch: pytest.MonkeyPatch, harness: Harness
+) -> None:
     run_monitor(monkeypatch, harness, [AssetSpec(2 * 10**18, 100 * 10**18)], oracle_reverts=True)
 
     assert severities(harness) == [AlertSeverity.CRITICAL, AlertSeverity.HIGH]
-    assert "getPrice/staleness reverted" in harness.alerts[1].message
+    assert "USDC primary: read failed" in harness.alerts[1].message
     assert liquidity.CACHE_KEY_LAST_SUPPLY in harness.supply
 
 
@@ -362,3 +409,51 @@ def test_large_mint_monitoring_still_runs_with_zero_tvl(monkeypatch: pytest.Monk
     assert severities(harness) == [AlertSeverity.LOW]
     assert "Supply increase: 5.00 cUSD" in harness.alerts[0].message
     assert harness.supply[liquidity.CACHE_KEY_LAST_SUPPLY] == (105 * 10**18, NOW)
+
+
+def test_second_asset_breach_alerts_while_the_first_stays_high(
+    monkeypatch: pytest.MonkeyPatch, harness: Harness
+) -> None:
+    first = [AssetSpec(5 * 10**18, 100 * 10**18, symbol="USDC"), AssetSpec(50 * 10**18, 100 * 10**18, symbol="USDT")]
+    second = [AssetSpec(5 * 10**18, 100 * 10**18, symbol="USDC"), AssetSpec(5 * 10**18, 100 * 10**18, symbol="USDT")]
+
+    run_monitor(monkeypatch, harness, first)
+    run_monitor(monkeypatch, harness, second)
+
+    assert severities(harness) == [AlertSeverity.HIGH, AlertSeverity.HIGH]
+    assert "USDT: 5.000000 of 100.000000 (5.00%)" in harness.alerts[1].message
+
+
+def test_asset_without_a_vault_counts_only_the_direct_balance(
+    monkeypatch: pytest.MonkeyPatch, harness: Harness
+) -> None:
+    run_monitor(
+        monkeypatch,
+        harness,
+        [AssetSpec(0, 100 * 10**18, direct_balance=50 * 10**18, has_vault=False)],
+    )
+
+    assert harness.alerts == []
+    assert not any(call[0] == "maxWithdraw(address)" for call in harness.calls)
+
+
+def test_failed_asset_alert_does_not_block_the_liquidity_alert(
+    monkeypatch: pytest.MonkeyPatch, harness: Harness
+) -> None:
+    healthy = [AssetSpec(50 * 10**18, 100 * 10**18)]
+    run_monitor(monkeypatch, harness, healthy)
+
+    def send(alert: Alert) -> None:
+        harness.alerts.append(alert)
+        if alert.severity == AlertSeverity.MEDIUM:
+            raise TelegramError("telegram down")
+
+    monkeypatch.setattr(latch, "send_alert", send)
+    monkeypatch.setattr(liquidity, "send_alert", send)
+    run_monitor(
+        monkeypatch,
+        harness,
+        [AssetSpec(1 * 10**18, 100 * 10**18), AssetSpec(50 * 10**18, 100 * 10**18, symbol="USDT")],
+    )
+
+    assert severities(harness) == [AlertSeverity.MEDIUM, AlertSeverity.CRITICAL]

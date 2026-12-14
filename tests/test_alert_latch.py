@@ -2,6 +2,7 @@ import pytest
 
 import utils.alert_latch as latch
 from utils.alert import Alert, AlertSeverity
+from utils.telegram import TelegramError
 
 
 @pytest.fixture
@@ -55,3 +56,24 @@ def test_change_can_store_first_fingerprint_silently(harness: tuple[dict[str, st
 
     assert [a.message for a in alerts] == ["b"]
     assert cache["k"] == "b"
+
+
+def test_run_alert_check_continues_after_telegram_error() -> None:
+    seen: list[str] = []
+
+    def fail() -> None:
+        seen.append("failed")
+        raise TelegramError("down")
+
+    latch.run_alert_check(fail)
+    latch.run_alert_check(lambda: seen.append("next"))
+
+    assert seen == ["failed", "next"]
+
+
+def test_run_alert_check_reraises_other_errors() -> None:
+    def fail() -> None:
+        raise RuntimeError("rpc")
+
+    with pytest.raises(RuntimeError, match="rpc"):
+        latch.run_alert_check(fail)

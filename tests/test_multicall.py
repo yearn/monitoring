@@ -95,3 +95,19 @@ def test_result_count_mismatch_raises(ctoken: Any) -> None:
 
 def test_empty_call_list_makes_no_request() -> None:
     assert multicall.aggregate3(SimpleNamespace(), [], 1) == []
+
+
+def test_aggregate3_sends_raw_calldata_and_decodes_output_types(ctoken: Any) -> None:
+    sent: list[Encoded] = []
+    client = make_client([(True, encode(["uint256", "uint256"], [9, 8]))], sent)
+    raw = multicall.Call(
+        ctoken,
+        "oracleAdapter",
+        data=bytes.fromhex("01020304"),
+        output_types=("uint256", "uint256"),
+        allow_failure=True,
+    )
+
+    assert multicall.aggregate3(client, [raw], BLOCK) == [(9, 8)]
+    assert sent[0][0][1] is True
+    assert sent[0][0][2] == "0x01020304"

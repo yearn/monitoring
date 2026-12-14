@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from eth_abi import decode as decode_abi
 from eth_utils.abi import get_abi_output_types
 from web3 import Web3
 
@@ -61,12 +62,16 @@ class Call:
         function: Function name, or full signature such as ``"paused(address)"`` for overloads.
         args: Positional arguments.
         allow_failure: When True, a revert returns None instead of raising.
+        data: Raw calldata. When set, ``function`` is not encoded and is only a label.
+        output_types: ABI types used to decode ``data``. A single type is unwrapped.
     """
 
     contract: Any
     function: str
     args: tuple[Any, ...] = field(default_factory=tuple)
     allow_failure: bool = False
+    data: bytes | None = None
+    output_types: tuple[str, ...] | None = None
 
 
 def multicall3_contract(client: Any) -> Any:
@@ -88,16 +93,27 @@ def _checksum_addresses(output_type: str, value: Any) -> Any:
     return value
 
 
+def _calldata(call: Call) -> str:
+    """Return the hex calldata for ``call``, using raw ``data`` when it is set."""
+    if call.data is not None:
+        return Web3.to_hex(call.data)
+    return call.contract.encode_abi(call.function, args=call.args)
+
+
 def _decode(call: Call, data: bytes) -> Any:
     """Decode a subcall's return data; a single output is returned unwrapped."""
-    contract_function = (
-        call.contract.get_function_by_signature(call.function)
-        if "(" in call.function
-        else call.contract.get_function_by_name(call.function)
-    )
-    output_types = get_abi_output_types(contract_function.abi)
-    values = call.contract.w3.codec.decode(output_types, data)
-    values = tuple(_checksum_addresses(t, v) for t, v in zip(output_types, values))
+    if call.output_types is not None:
+        output_types = list(call.output_types)
+        values = decode_abi(output_types, bytes(data))
+    else:
+        contract_function = (
+            call.contract.get_function_by_signature(call.function)
+            if "(" in call.function
+            else call.contract.get_function_by_name(call.function)
+        )
+        output_types = get_abi_output_types(contract_function.abi)
+        values = call.contract.w3.codec.decode(output_types, data)
+    values = tuple(_checksum_addresses(t, v) for t, v in zip(output_types, values, strict=True))
     return values[0] if len(values) == 1 else values
 
 
@@ -118,10 +134,7 @@ def aggregate3(client: Any, calls: Sequence[Call], block_identifier: int | str) 
     """
     if not calls:
         return []
-    encoded = [
-        (call.contract.address, call.allow_failure, call.contract.encode_abi(call.function, args=call.args))
-        for call in calls
-    ]
+    encoded = [(call.contract.address, call.allow_failure, _calldata(call)) for call in calls]
     results = multicall3_contract(client).functions.aggregate3(encoded).call(block_identifier=block_identifier)
     if len(results) != len(calls):
         raise MulticallError(f"Expected {len(calls)} multicall results at block {block_identifier}, got {len(results)}")
