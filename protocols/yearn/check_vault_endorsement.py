@@ -16,13 +16,19 @@ The first well-shaped list seeds state and does not alert. After that:
 - evidence stops being complete, a complete v3 vault stops being v3, or a known
   v2 governance/registry value changes: MEDIUM
 - a new incomplete vault, a vault leaving the list, or a new chain id: log digest
-- more than 20% of previously complete v3 vaults, and at least two of them, lose
-  that evidence: one HIGH, and those new values are not stored. One vault is
-  always its own alert
-- a monitored list field disappears or changes type: one alert per field, and
-  completeness is not compared until those fields are readable again
+- more than 20% of previously complete vaults (v2 included), or of previously
+  complete v3 vaults alone, and at least two of them, lose that evidence: one HIGH,
+  and those new values are not stored. One vault is always its own alert
+- more than 10 other per-vault alerts in one run: one summary alert instead
+- a monitored list field disappears or changes type on more than half of the
+  vaults: one alert per field, and completeness is not compared until those fields
+  are readable again. A few malformed vaults are read as values instead
 - ``x-last-refresh`` missing or older than 60 minutes, or the list failing twice
   in a row: alert. Unknown freshness is not treated as fresh
+- stored state that cannot be read: alert, at most once a day for the same error
+
+No snapshot request starts after 150 seconds, so the run alerts and saves inside
+its 300-second task timeout even when Kong is slow.
 
 Alerts go to ``TELEGRAM_CHAT_ID_YEARN_WEB`` or, if that is unset, the errors
 channel. They are never sent to the public Yearn group. History is ``yearn-internal``.
@@ -66,6 +72,8 @@ KONG_SNAPSHOT_URL = "https://kong.yearn.fi/api/rest/snapshot"
 
 STATE_NAMESPACE = "yearn_vault_endorsement"
 STATE_KEY = "state"
+# Kept apart from STATE_KEY so a document that cannot be read can still dedupe its own alert.
+STATE_ERROR_KEY = "state_error"
 STATE_VERSION = 1
 
 # Starting values from the issue; tune after two weeks of running.
@@ -75,9 +83,19 @@ MASS_LOSS_PERCENT = 20
 SNAPSHOT_INTERVAL_SECONDS = 60 * 60
 MAX_SNAPSHOTS_PER_RUN = 200
 SNAPSHOT_CONCURRENCY = 4
-LIST_TIMEOUT_SECONDS = 60
+LIST_TIMEOUT_SECONDS = 45
+LIST_RETRIES = 1
 SNAPSHOT_TIMEOUT_SECONDS = 20
 SNAPSHOT_RETRIES = 1
+# The task is killed at 300s (automation/jobs.yaml). No snapshot request starts after
+# this many seconds from run start, so a slow Kong still leaves time to alert and save.
+# Worst case: list 2x45s + 1s backoff, snapshots until 150s plus one in-flight 2x20s + 1s.
+SNAPSHOT_DEADLINE_SECONDS = 150
+# More per-vault alerts than this in one run are sent as one summary alert.
+VAULT_ALERT_BURST_LIMIT = 10
+# A list field is a shape change only when more than this share of identifiable vaults
+# lack it or mistype it. Fewer bad items are read as values (missing means null).
+SHAPE_PROBLEM_PERCENT = 50
 DIGEST_LOG_LIMIT = 40
 MASS_SAMPLE_LIMIT = 15
 
@@ -94,6 +112,12 @@ _HIGH_BECAME_COMPLETE = "v3 endorsement evidence became complete. yearn.fi will 
 _MEDIUM_NO_LONGER_COMPLETE = "Endorsement evidence is no longer complete. Confirm yearn.fi now shows the warning."
 _MEDIUM_NOT_V3 = "Vault is no longer v3. yearn.fi will apply its v2 governance check and may show the warning."
 _MEDIUM_GOVERNANCE = "v2 governance or registry changed. Confirm the yearn.fi warning is still correct."
+_SHORT_HEADINGS = {
+    _HIGH_BECAME_COMPLETE: "became complete",
+    _MEDIUM_NO_LONGER_COMPLETE: "no longer complete",
+    _MEDIUM_NOT_V3: "no longer v3",
+    _MEDIUM_GOVERNANCE: "governance changed",
+}
 
 
 class KongListError(Exception):
@@ -189,6 +213,7 @@ class PendingAlert:
     message: str
     ongoing: bool = False
     revert_keys: tuple[str, ...] = ()
+    summary: str = ""
 
 
 @dataclass
@@ -303,12 +328,36 @@ def parse_last_refresh(header: str | None, now: int) -> Refresh:
     return Refresh("fresh", f"x-last-refresh {header} is {max(age, 0) // 60} minutes old", age_seconds=max(age, 0))
 
 
+def _item_shape_problems(item: dict[str, Any]) -> dict[str, str]:
+    """Return the list fields one Kong item is missing or has with the wrong type."""
+    problems: dict[str, str] = {}
+    for key in LIST_FIELDS:
+        if key not in item:
+            problems[key] = "missing"
+    inclusion = item.get("inclusion")
+    if "inclusion" in item and not isinstance(inclusion, dict):
+        problems["inclusion"] = f"type {type(inclusion).__name__}"
+    if isinstance(inclusion, dict) and "isYearn" in inclusion and not isinstance(inclusion["isYearn"], bool):
+        problems["isYearn"] = f"type {type(inclusion['isYearn']).__name__}"
+    for key in STRING_FIELDS:
+        if key in item and item[key] is not None and not isinstance(item[key], str):
+            problems[key] = f"type {type(item[key]).__name__}"
+    if "inceptTime" in item and item["inceptTime"] is not None and type(item["inceptTime"]) is not int:
+        problems["inceptTime"] = f"type {type(item['inceptTime']).__name__}"
+    return problems
+
+
 def inspect_list_shape(items: list[Any]) -> dict[str, str]:
-    """Return list fields whose key is missing or whose value has the wrong type.
+    """Return list fields whose key is missing or whose value has the wrong type on most vaults.
+
+    Only items that identify a vault are counted. A field is a shape change when more
+    than ``SHAPE_PROBLEM_PERCENT`` of them have a problem with it; a few malformed
+    vaults are logged and read as values instead (an unusable value counts as null),
+    so one bad item cannot pause comparison for every other vault.
 
     ``isYearn`` may be absent inside ``inclusion``; that is a value, not a shape
     change. A missing ``inclusion`` object, or ``isYearn`` present as a non-boolean,
-    is a shape change. The first problem seen for a field wins.
+    is a shape problem. The first problem seen for a field is the one reported.
 
     Args:
         items: Raw Kong list payload.
@@ -316,23 +365,22 @@ def inspect_list_shape(items: list[Any]) -> dict[str, str]:
     Returns:
         Map of field name to ``missing`` or ``type <name>``.
     """
-    problems: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    first: dict[str, str] = {}
+    total = 0
     for item in items:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or parse_vault(item) is None:
             continue
-        for key in LIST_FIELDS:
-            if key not in item:
-                problems.setdefault(key, "missing")
-        inclusion = item.get("inclusion") if "inclusion" in item else None
-        if "inclusion" in item and not isinstance(inclusion, dict):
-            problems.setdefault("inclusion", f"type {type(inclusion).__name__}")
-        if isinstance(inclusion, dict) and "isYearn" in inclusion and not isinstance(inclusion["isYearn"], bool):
-            problems.setdefault("isYearn", f"type {type(inclusion['isYearn']).__name__}")
-        for key in STRING_FIELDS:
-            if key in item and item[key] is not None and not isinstance(item[key], str):
-                problems.setdefault(key, f"type {type(item[key]).__name__}")
-        if "inceptTime" in item and item["inceptTime"] is not None and type(item["inceptTime"]) is not int:
-            problems.setdefault("inceptTime", f"type {type(item['inceptTime']).__name__}")
+        total += 1
+        for key, problem in _item_shape_problems(item).items():
+            counts[key] = counts.get(key, 0) + 1
+            first.setdefault(key, problem)
+    problems: dict[str, str] = {}
+    for key, count in counts.items():
+        if count * 100 > total * SHAPE_PROBLEM_PERCENT:
+            problems[key] = first[key]
+        else:
+            logger.warning("Kong list field %s is %s on %d of %d vaults; read as values", key, first[key], count, total)
     return problems
 
 
@@ -424,14 +472,14 @@ def row_fields_complete(row: dict[str, Any]) -> bool:
 
 
 def mass_loss(lost: int, base: int) -> bool:
-    """Return True when more than 20% of the previous complete v3 vaults lost evidence.
+    """Return True when more than 20% of a baseline of complete vaults lost evidence.
 
     One vault is always reported on its own. A single complete vault is 100% of its
     baseline, and that transition is the per-vault alert, not an outage.
 
     Args:
-        lost: Complete v3 vaults from the previous run that are still listed and no longer complete.
-        base: Complete v3 vaults that were present on the previous run.
+        lost: Complete vaults from the previous run that are still listed and no longer complete.
+        base: Complete vaults that were present on the previous run.
     """
     return lost >= 2 and base > 0 and lost * 100 > base * MASS_LOSS_PERCENT
 
@@ -589,12 +637,52 @@ def _transition_alert(row: dict[str, Any] | None, obs: Observation) -> PendingAl
         lines.extend(diff_lines(old, obs.evidence, GOVERNANCE_FIELDS))
     if not lines and gov:
         lines = diff_lines(old, obs.evidence, GOVERNANCE_FIELDS)
+    summary = (
+        f"[{severity.value.upper()}] {_SHORT_HEADINGS[heading]}: {chain_label(obs.chain_id)} {obs.name} "
+        f"{vault_url(obs.chain_id, obs.display_address)} {'; '.join(lines)}"
+    )
     return PendingAlert(
         issue_id=f"vault:{obs.key}",
         fingerprint=f"{severity.value}|{'|'.join(lines)}",
         severity=severity,
         message=_vault_message(heading, obs, lines),
         revert_keys=(obs.key,),
+        summary=summary.rstrip(),
+    )
+
+
+def _lost_evidence(row: dict[str, Any], obs: Observation) -> bool:
+    """Return True when a complete stored row would now send a 'no longer' alert."""
+    return not obs.fields_complete or (row_v3(row) and not obs.v3)
+
+
+def burst_alert(alerts: list[PendingAlert]) -> PendingAlert:
+    """Collapse many per-vault alerts from one run into one summary alert.
+
+    The new values are stored once it is delivered, like the per-vault alerts it
+    replaces. If it is not delivered, every vault in it is re-compared next run.
+
+    Args:
+        alerts: Per-vault alerts, more than ``VAULT_ALERT_BURST_LIMIT``.
+    """
+    ordered = sorted(alerts, key=lambda alert: (alert.severity != AlertSeverity.HIGH, alert.issue_id))
+    high = sum(1 for alert in alerts if alert.severity == AlertSeverity.HIGH)
+    lines = [
+        f"{len(alerts)} vault endorsement changes in one run ({high} HIGH, {len(alerts) - high} MEDIUM).",
+        f"That is more than {VAULT_ALERT_BURST_LIMIT}, so this is one alert instead of one per vault.",
+        "Many changes at once often mean a CMS or Kong data change. Check yearn.fi.",
+    ]
+    lines.extend(f"- {alert.summary}" for alert in ordered[:MASS_SAMPLE_LIMIT])
+    remaining = len(ordered) - MASS_SAMPLE_LIMIT
+    if remaining > 0:
+        lines.append(f"... and {remaining} more")
+    keys = tuple(key for alert in ordered for key in alert.revert_keys)
+    return PendingAlert(
+        issue_id="burst",
+        fingerprint=",".join(sorted(keys)),
+        severity=AlertSeverity.HIGH if high else AlertSeverity.MEDIUM,
+        message="\n".join(lines),
+        revert_keys=keys,
     )
 
 
@@ -615,10 +703,12 @@ def _digest_left(row: dict[str, Any]) -> str:
     return f"left the list: {name}"
 
 
-def _mass_alert(lost: list[Observation], base: int, previous: dict[str, Any]) -> PendingAlert:
+def _mass_alert(
+    lost: list[Observation], base: int, v3_lost: int, v3_base: int, previous: dict[str, Any]
+) -> PendingAlert:
     percent = (100 * len(lost)) / base
     lines = [
-        f"Endorsement evidence was lost on {len(lost)} of {base} v3 vaults ({percent:.1f}%).",
+        f"Endorsement evidence was lost on {len(lost)} of {base} vaults ({percent:.1f}%); v3: {v3_lost} of {v3_base}.",
         "That is more than 20% in one run, so this is one alert instead of one per vault.",
         "Individual evidence was not stored. This often means a CMS or Kong outage.",
     ]
@@ -788,16 +878,23 @@ def compare(
     """
     previous = _vaults(state.get("vaults"))
     current = {obs.key: obs for obs in observations}
-    base = [key for key, row in previous.items() if row.get("present") and row_v3(row) and row_fields_complete(row)]
-    lost_keys = [key for key in base if key in current and not (current[key].v3 and current[key].fields_complete)]
+    # Every previously complete vault counts, legacy v2 included: each one that loses its
+    # fields would otherwise be its own alert. v3 is also judged alone so a v3-only outage
+    # is not diluted below the threshold by the larger v2 set.
+    base = [key for key, row in previous.items() if row.get("present") and row_fields_complete(row)]
+    v3_base = [key for key in base if row_v3(previous[key])]
+    lost_keys = [key for key in base if key in current and _lost_evidence(previous[key], current[key])]
+    v3_lost = [key for key in lost_keys if row_v3(previous[key])]
     lost = [current[key] for key in sorted(lost_keys)]
-    is_mass = mass_loss(len(lost), len(base))
+    is_mass = mass_loss(len(lost), len(base)) or mass_loss(len(v3_lost), len(v3_base))
     lost_set = set(lost_keys) if is_mass else set()
 
     alerts = _shape_alerts(problems)
     if is_mass:
-        alerts.append(_mass_alert(lost, len(base), previous))
-        logger.error("Endorsement mass loss on %d of %d v3 vaults", len(lost), len(base))
+        alerts.append(_mass_alert(lost, len(base), len(v3_lost), len(v3_base), previous))
+        logger.error(
+            "Endorsement mass loss on %d of %d vaults (%d of %d v3)", len(lost), len(base), len(v3_lost), len(v3_base)
+        )
     elif "mass" in _issues(state.get("open_issues")):
         logger.info("Endorsement mass-loss condition cleared")
 
@@ -807,6 +904,7 @@ def compare(
     for chain_id in sorted(seen_chains - known_chains):
         digest.append(f"new chain {chain_id}")
 
+    vault_alerts: list[PendingAlert] = []
     for obs in sorted(current.values(), key=lambda item: item.key):
         row = previous.get(obs.key)
         if obs.key in lost_set:
@@ -815,7 +913,7 @@ def compare(
             if obs.v3 and obs.fields_complete:
                 alert = _transition_alert(None, obs)
                 if alert is not None:
-                    alerts.append(alert)
+                    vault_alerts.append(alert)
             else:
                 digest.append(_digest_new(obs))
             continue
@@ -823,7 +921,12 @@ def compare(
             logger.debug("Vault %s is listed again", obs.key)
         alert = _transition_alert(row, obs)
         if alert is not None:
-            alerts.append(alert)
+            vault_alerts.append(alert)
+    if len(vault_alerts) > VAULT_ALERT_BURST_LIMIT:
+        logger.error("%d per-vault endorsement alerts in one run; sending one summary", len(vault_alerts))
+        alerts.append(burst_alert(vault_alerts))
+    else:
+        alerts.extend(vault_alerts)
 
     for key, row in sorted(previous.items()):
         if row.get("present") and key not in current:
@@ -899,7 +1002,7 @@ def fetch_list() -> list[Any]:
         KongListError: The request failed, the body was not a list, or the list was empty.
     """
     try:
-        response = request_with_retry("get", KONG_LIST_URL, timeout=LIST_TIMEOUT_SECONDS)
+        response = request_with_retry("get", KONG_LIST_URL, timeout=LIST_TIMEOUT_SECONDS, retries=LIST_RETRIES)
         payload = response.json()
     except (requests.RequestException, ValueError) as exc:
         raise KongListError(type(exc).__name__) from exc
@@ -952,26 +1055,41 @@ def refresh_from_fetch(fetched: SnapshotFetch | None, now: int) -> Refresh:
     return parse_last_refresh(fetched.header, now)
 
 
-def _fetch_target(target: tuple[int, str]) -> SnapshotFetch:
-    chain_id, address = target
-    return fetch_snapshot(chain_id, address)
+def fetch_snapshots(targets: list[tuple[int, str]], deadline: float | None = None) -> dict[str, SnapshotFetch]:
+    """Fetch snapshots with a small worker pool, starting none after ``deadline``.
 
-
-def fetch_snapshots(targets: list[tuple[int, str]]) -> dict[str, SnapshotFetch]:
-    """Fetch snapshots with a small worker pool.
+    The first target (the freshness probe) is always fetched. A target skipped for
+    time is left out of the result, so its ``snapshot_at`` does not advance and it
+    is among the oldest due on the next run.
 
     Args:
         targets: ``(chain id, address)`` pairs. The address is the one Kong published.
+        deadline: ``time.monotonic()`` value after which no request starts. None means no limit.
 
     Returns:
-        Results keyed by ``vault_key``.
+        Results keyed by ``vault_key``, for the targets that were fetched.
     """
     if not targets:
         return {}
+
+    def fetch(indexed: tuple[int, tuple[int, str]]) -> SnapshotFetch | None:
+        index, (chain_id, address) = indexed
+        if index and deadline is not None and time.monotonic() >= deadline:
+            return None
+        return fetch_snapshot(chain_id, address)
+
     workers = min(SNAPSHOT_CONCURRENCY, len(targets))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        fetched = list(pool.map(_fetch_target, targets))
-    return {vault_key(chain_id, address): result for (chain_id, address), result in zip(targets, fetched, strict=True)}
+        fetched = list(pool.map(fetch, enumerate(targets)))
+    results = {
+        vault_key(chain_id, address): result
+        for (chain_id, address), result in zip(targets, fetched, strict=True)
+        if result is not None
+    }
+    skipped = len(targets) - len(results)
+    if skipped:
+        logger.warning("Skipped %d Kong snapshots to stay inside the run time budget", skipped)
+    return results
 
 
 def freshness_target(observations: list[Observation]) -> Observation:
@@ -1138,20 +1256,54 @@ def _log_digest(lines: list[str]) -> None:
     logger.info("Endorsement digest (no alert):\n%s", text)
 
 
-def _bad_state_result(exc: StateError, *, dry_run: bool) -> RunResult:
+def _load_state_error() -> dict[str, Any]:
+    """Return the stored record of the last unreadable-state alert, or an empty dict."""
+    raw = state_get(STATE_NAMESPACE, STATE_ERROR_KEY)
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _clear_state_error() -> None:
+    """Forget a previous unreadable-state alert once the state loads again."""
+    if state_get(STATE_NAMESPACE, STATE_ERROR_KEY):
+        logger.info("Endorsement state is readable again")
+        state_set(STATE_NAMESPACE, STATE_ERROR_KEY, "")
+
+
+def _bad_state_result(exc: StateError, *, dry_run: bool, now: int) -> RunResult:
+    """Alert that state cannot be read, at most once per 24h for the same error.
+
+    The record lives under its own key, so it works while the main document is broken.
+    """
     alert = PendingAlert(
         issue_id="state",
-        fingerprint="bad-state",
+        fingerprint=str(exc),
         severity=AlertSeverity.MEDIUM,
-        message=f"Vault endorsement state could not be read ({exc}). The baseline was not replaced.",
+        message=(
+            f"Vault endorsement state could not be read ({exc}). The baseline was not replaced "
+            "and nothing is compared until it is fixed. Reminder every 24 hours."
+        ),
+        ongoing=True,
     )
+    if not _issue_due({alert.issue_id: _load_state_error()}, alert, now):
+        logger.info("Skipping unchanged endorsement state alert until the 24h reminder")
+        return RunResult(seeded_now=False, saved=False)
     if dry_run:
         logger.warning("Dry run would alert: %s", alert.message)
         return RunResult(seeded_now=False, alerts=[alert], saved=False)
     try:
-        deliver(alert)
+        delivered = deliver(alert)
     except Exception:
         logger.exception("Failed to send endorsement state alert")
+        delivered = False
+    if delivered:
+        record = {"fingerprint": alert.fingerprint, "last_sent": now}
+        state_set(STATE_NAMESPACE, STATE_ERROR_KEY, json.dumps(record, sort_keys=True))
     return RunResult(seeded_now=False, alerts=[alert], saved=False)
 
 
@@ -1226,10 +1378,10 @@ def _list_failure(state: dict[str, Any], error: str, *, dry_run: bool, now: int)
 
 
 def _observe(
-    state: dict[str, Any], observations: list[Observation], now: int
+    state: dict[str, Any], observations: list[Observation], now: int, deadline: float
 ) -> tuple[dict[str, SnapshotFetch], Refresh]:
     targets = snapshot_targets(observations, _vaults(state.get("vaults")), now)
-    fetched = fetch_snapshots(targets)
+    fetched = fetch_snapshots(targets, deadline)
     hydrate_governance(observations, _vaults(state.get("vaults")), fetched, now)
     fresh = freshness_target(observations)
     refresh = refresh_from_fetch(fetched.get(fresh.key), now)
@@ -1254,11 +1406,14 @@ def run(*, dry_run: bool = False, now: int | None = None) -> RunResult:
         The alerts that were due this run.
     """
     current = int(time.time() if now is None else now)
+    deadline = time.monotonic() + SNAPSHOT_DEADLINE_SECONDS
     try:
         state = load_state()
     except StateError as exc:
         logger.error("%s", exc)
-        return _bad_state_result(exc, dry_run=dry_run)
+        return _bad_state_result(exc, dry_run=dry_run, now=current)
+    if not dry_run:
+        _clear_state_error()
 
     try:
         items = fetch_list()
@@ -1272,7 +1427,7 @@ def run(*, dry_run: bool = False, now: int | None = None) -> RunResult:
         return _list_failure(state, "no vault identities", dry_run=dry_run, now=current)
 
     problems = inspect_list_shape(items)
-    frozen = bool(COMPARISON_BLOCKERS & problems.keys()) or (bool(problems) and not state.get("seeded"))
+    frozen = bool(COMPARISON_BLOCKERS & problems.keys())
     prior_issues = _issues(state.get("open_issues"))
     original_vaults = copy.deepcopy(_vaults(state.get("vaults")))
 
@@ -1281,10 +1436,10 @@ def run(*, dry_run: bool = False, now: int | None = None) -> RunResult:
         refresh = refresh_from_fetch(fetch_snapshot(target.chain_id, target.display_address), current)
         outcome = hold(state, problems, refresh)
     elif not state.get("seeded"):
-        _fetched, refresh = _observe(state, observations, current)
+        _fetched, refresh = _observe(state, observations, current, deadline)
         outcome = seed(observations, refresh)
     else:
-        _fetched, refresh = _observe(state, observations, current)
+        _fetched, refresh = _observe(state, observations, current, deadline)
         outcome = compare(state, observations, problems, refresh)
 
     return _commit(outcome, prior_issues, original_vaults, dry_run=dry_run, now=current)

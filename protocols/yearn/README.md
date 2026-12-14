@@ -29,11 +29,14 @@ A v3 vault's evidence is complete when `origin` is `yearn`, `inclusion.isYearn` 
 - v3 evidence becomes complete, including a new vault that already is: HIGH. These do not trigger emergency withdrawal.
 - evidence stops being complete, a complete v3 vault stops being v3, or a known v2 governance/registry value changes: MEDIUM
 - a new vault with incomplete evidence, a vault leaving the list, or a chain id not seen before: one log digest, no Telegram alert. A vault that leaves is remembered, so coming back unchanged is not treated as a new endorsement
-- more than 20% of the v3 vaults that were complete last run, and at least two of them, lose that evidence: one HIGH alert, and those new values are not stored, so the recovery does not alert once per vault. One vault is always its own alert. The same mass-loss set is re-sent at most once every 24 hours
-- a monitored list field disappears or changes type: one MEDIUM per field. Completeness is not compared until those fields are readable again. A missing field is not treated as unchanged or as null
+- more than 20% of the vaults that were complete last run (legacy v2 included), or more than 20% of the complete v3 vaults alone, and at least two of them, lose that evidence: one HIGH alert, and those new values are not stored, so the recovery does not alert once per vault. One vault is always its own alert. The same mass-loss set is re-sent at most once every 24 hours
+- more than 10 other per-vault alerts in one run (for example many vaults becoming complete at once): one summary alert, HIGH if any of them is HIGH. The new values are stored once it is delivered
+- a monitored list field disappears or changes type on more than half of the vaults: one MEDIUM per field. Completeness is not compared until those fields are readable again. A missing field is not treated as unchanged or as null. A few malformed vaults do not pause the others: their unusable values are read as null, and items with no vault address are ignored. A bad `inceptTime` alone does not block the first baseline
 - `x-last-refresh` on one snapshot per run is missing or older than 60 minutes, or the vault list fails twice in a row: MEDIUM. Unknown freshness is not treated as fresh
 
-The first well-shaped list stores the baseline and does not alert, even if the snapshot header is already stale. An unchanged freshness, list, shape, or mass-loss problem is re-sent at most once every 24 hours; a different problem alerts on the next run.
+The first well-shaped list stores the baseline and does not alert, even if the snapshot header is already stale. An unchanged freshness, list, shape, mass-loss, or unreadable-state problem is re-sent at most once every 24 hours; a different problem alerts on the next run.
+
+The task has a 300-second timeout. The list read gets one retry (45 seconds each), and no snapshot request starts after 150 seconds from the start of the run; vaults skipped for time are first in line on the next run.
 
 Alerts go to `TELEGRAM_CHAT_ID_YEARN_WEB` (the default bot). If that chat is unset they go to the errors channel. If the errors channel is also unset they are not sent. They never fall back to the public Yearn group. History is stored as `yearn-internal`, and crashes use `run_with_alert` with that same key.
 

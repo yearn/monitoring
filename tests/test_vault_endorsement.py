@@ -592,6 +592,145 @@ def test_bad_shape_does_not_seed(kong: Kong, memory: dict[tuple[str, str], str],
     assert sent == []
 
 
+def test_v2_mass_loss_is_one_alert(kong: Kong, memory: dict[tuple[str, str], str], sent: list[Alert]) -> None:
+    """Legacy vaults losing classification fields count toward the mass-loss guard."""
+    vaults = [clone(listed(2), n) for n in range(1, 11)]
+    kong.items = vaults
+    endorsement.run(now=NOW)
+    for vault in vaults[:5]:
+        vault["category"] = None
+    endorsement.run(now=NOW + 20)
+    assert len(sent) == 1
+    assert sent[0].severity == AlertSeverity.HIGH
+    assert "5 of 10 vaults" in sent[0].message
+    assert "v3: 0 of 0" in sent[0].message
+    key = f"1:{vaults[0]['address'].lower()}"
+    assert saved(memory)["vaults"][key]["evidence"]["category"] == "Curve"
+
+
+def test_v3_mass_loss_is_not_diluted_by_v2(kong: Kong, sent: list[Alert]) -> None:
+    """Two of two v3 vaults losing evidence is a mass loss even inside a larger v2 set."""
+    v3 = [clone(listed(0), n) for n in range(1, 3)]
+    v2 = [clone(listed(2), n) for n in range(10, 30)]
+    kong.items = [*v3, *v2]
+    endorsement.run(now=NOW)
+    for vault in v3:
+        set_is_yearn(vault, False)
+    endorsement.run(now=NOW + 20)
+    assert len(sent) == 1
+    assert "2 of 22 vaults" in sent[0].message
+    assert "v3: 2 of 2" in sent[0].message
+
+
+def test_many_vaults_becoming_complete_is_one_summary(
+    kong: Kong, memory: dict[tuple[str, str], str], sent: list[Alert]
+) -> None:
+    """More per-vault alerts than the burst limit are sent as one summary, and the new values are stored."""
+    count = endorsement.VAULT_ALERT_BURST_LIMIT + 2
+    vaults = [set_is_yearn(clone(listed(0), n), False) for n in range(1, count + 1)]
+    kong.items = vaults
+    endorsement.run(now=NOW)
+    for vault in vaults:
+        set_is_yearn(vault, True)
+    endorsement.run(now=NOW + 20)
+    assert len(sent) == 1
+    assert sent[0].severity == AlertSeverity.HIGH
+    assert f"{count} vault endorsement changes" in sent[0].message
+    assert sent[0].message.count("- [HIGH] became complete") == min(count, endorsement.MASS_SAMPLE_LIMIT)
+    assert all(row["evidence"]["isYearn"] is True for row in saved(memory)["vaults"].values())
+    sent.clear()
+    endorsement.run(now=NOW + 40)
+    assert sent == []
+
+
+def test_undelivered_summary_keeps_the_old_baseline(
+    kong: Kong, memory: dict[tuple[str, str], str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A summary that is not delivered leaves every vault in it to be compared again."""
+    count = endorsement.VAULT_ALERT_BURST_LIMIT + 1
+    vaults = [set_is_yearn(clone(listed(0), n), False) for n in range(1, count + 1)]
+    kong.items = vaults
+    endorsement.run(now=NOW)
+    for vault in vaults:
+        set_is_yearn(vault, True)
+    monkeypatch.setattr(endorsement, "send_alert", lambda _alert, **_kwargs: False)
+    endorsement.run(now=NOW + 20)
+    assert all(row["evidence"]["isYearn"] is False for row in saved(memory)["vaults"].values())
+
+
+def test_unreadable_state_alerts_once_a_day(kong: Kong, memory: dict[tuple[str, str], str], sent: list[Alert]) -> None:
+    """A broken state document alerts once, reminds after 24h, and is forgotten once it loads again."""
+    kong.items = [listed(0)]
+    memory[(STATE_NAMESPACE, STATE_KEY)] = "not json"
+    endorsement.run(now=NOW)
+    endorsement.run(now=NOW + 20)
+    assert len(sent) == 1
+    assert "could not be read" in sent[0].message
+    endorsement.run(now=NOW + REMINDER_SECONDS)
+    assert len(sent) == 2
+    memory[(STATE_NAMESPACE, STATE_KEY)] = json.dumps({"version": 99})
+    endorsement.run(now=NOW + REMINDER_SECONDS + 20)
+    assert len(sent) == 3
+    assert "unexpected shape" in sent[2].message
+    del memory[(STATE_NAMESPACE, STATE_KEY)]
+    endorsement.run(now=NOW + REMINDER_SECONDS + 40)
+    assert memory[(STATE_NAMESPACE, endorsement.STATE_ERROR_KEY)] == ""
+    memory[(STATE_NAMESPACE, STATE_KEY)] = "not json"
+    endorsement.run(now=NOW + REMINDER_SECONDS + 60)
+    assert len(sent) == 4
+
+
+def test_one_malformed_vault_does_not_pause_the_others(
+    kong: Kong, memory: dict[tuple[str, str], str], sent: list[Alert]
+) -> None:
+    """A minority of bad items are read as values; other vaults are still compared."""
+    vaults = [set_is_yearn(clone(listed(0), n), False) for n in range(1, 5)]
+    kong.items = vaults
+    endorsement.run(now=NOW)
+    vaults[0]["inclusion"] = None
+    set_is_yearn(vaults[1], True)
+    endorsement.run(now=NOW + 20)
+    assert len(sent) == 1
+    assert sent[0].severity == AlertSeverity.HIGH
+    assert vaults[1]["address"] in sent[0].message
+    assert not any("Kong vault list field" in alert.message for alert in sent)
+
+
+def test_unidentifiable_items_do_not_count_toward_shape(kong: Kong, sent: list[Alert]) -> None:
+    """An item with no vault identity is skipped, so its missing fields are not a shape change."""
+    kong.items = [listed(0), {"address": "not-an-address"}]
+    result = endorsement.run(now=NOW)
+    assert result.seeded_now
+    assert sent == []
+
+
+def test_incept_time_problem_still_seeds(kong: Kong, memory: dict[tuple[str, str], str], sent: list[Alert]) -> None:
+    """A non-blocking shape problem does not stop the first baseline."""
+    vault = listed(0)
+    vault.pop("inceptTime")
+    kong.items = [vault]
+    result = endorsement.run(now=NOW)
+    assert result.seeded_now
+    assert saved(memory)["seeded"] is True
+    assert sent == []
+
+
+def test_snapshots_stop_starting_after_the_deadline(kong: Kong) -> None:
+    """Past the deadline only the freshness probe is fetched; the rest stay due."""
+    targets = [(1, addr(n)) for n in range(1, 4)]
+    fetched = endorsement.fetch_snapshots(targets, deadline=0.0)
+    assert list(fetched) == [f"1:{addr(1)}"]
+    assert kong.snapshot_calls == [(1, addr(1))]
+
+
+def test_worst_case_requests_fit_inside_the_task_timeout() -> None:
+    """List retries plus the last snapshot started before the deadline leave a minute to alert and save."""
+    list_worst = (endorsement.LIST_RETRIES + 1) * endorsement.LIST_TIMEOUT_SECONDS
+    snapshot_worst = (endorsement.SNAPSHOT_RETRIES + 1) * endorsement.SNAPSHOT_TIMEOUT_SECONDS
+    assert list_worst < endorsement.SNAPSHOT_DEADLINE_SECONDS
+    assert endorsement.SNAPSHOT_DEADLINE_SECONDS + snapshot_worst + 60 < 300
+
+
 def test_scheduled_on_the_twenty_minute_profile_after_safe() -> None:
     """The endorsement task follows safe and cannot hold the profile for more than five minutes."""
     tasks = load_jobs_config().profiles["twenty_minute"].tasks
