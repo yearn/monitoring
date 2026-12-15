@@ -43,6 +43,9 @@ _REDUNDANT_ANALYSIS_HEADING_RE = re.compile(
     r"^\s*(?:#{1,6}\s*)?\**\s*(?:detailed|full|in-depth)?\s*analysis\s*\**\s*:?\s*\n+",
     re.IGNORECASE,
 )
+# A space or parenthesis ends a markdown link destination early. Drop those
+# URLs rather than publish a broken header line.
+_MARKDOWN_URL_RE = re.compile(r"https://[^\s()<>]+")
 
 
 # Standard ERC20 movement functions: signature -> (label, recipient_param_index,
@@ -180,6 +183,10 @@ class ReportContext:
     safety_notes: list[str] = field(default_factory=list)
     # Nested calls must use the names resolved for their own target.
     role_names_by_target: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Safe queue facts. Printed in the gist header and kept out of the prompt.
+    # ``None`` omits the nonce — ``0`` is a real Safe nonce and must be shown.
+    nonce: int | None = None
+    safe_url: str = ""
 
 
 @dataclass
@@ -725,8 +732,15 @@ def _model_label(model: str) -> str:
     return re.sub(r"([\\`*_\[\]])", r"\\\1", model)
 
 
+def _markdown_link(url: str) -> str:
+    """Return ``url`` as a markdown link, or "" when it would break link syntax."""
+    if _MARKDOWN_URL_RE.fullmatch(url):
+        return f"[{url}]({url})"
+    return ""
+
+
 def _format_metadata(ctx: ReportContext, risk_tag: str, model_names: tuple[str, ...], elapsed_s: float | None) -> str:
-    """Header bullet list: protocol, contract label, chain, risk, models and time."""
+    """Header bullet list: protocol, contract, chain, Safe nonce and queue, risk, models and time."""
     lines: list[str] = []
     if ctx.protocol:
         lines.append(f"- **Protocol:** {ctx.protocol}")
@@ -739,6 +753,11 @@ def _format_metadata(ctx: ReportContext, risk_tag: str, model_names: tuple[str, 
         )
     if ctx.chain_id:
         lines.append(f"- **Chain:** {_chain_name(ctx.chain_id)} (chain id {ctx.chain_id})")
+    if ctx.nonce is not None:
+        lines.append(f"- **Nonce:** {ctx.nonce}")
+    safe_link = _markdown_link(ctx.safe_url)
+    if safe_link:
+        lines.append(f"- **Safe URL:** {safe_link}")
     if risk_tag:
         lines.append(f"- **Risk:** {risk_tag}")
     if model_names:

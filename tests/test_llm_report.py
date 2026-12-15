@@ -463,6 +463,25 @@ class TestBuildReport(unittest.TestCase):
         self.assertIn("- **Risk:** HIGH", report)
         self.assertNotIn("**Model:**", report)
         self.assertNotIn("**Time:**", report)
+        self.assertNotIn("**Nonce:**", report)
+        self.assertNotIn("**Safe URL:**", report)
+
+    def test_safe_queue_metadata(self) -> None:
+        url = "https://app.safe.global/transactions/queue?safe=eth:0xFEB4acf3df3cDEA7399794D0869ef76A6EfAff52"
+        report = build_report("Summary.", "Analysis.", _add_farms_ctx(nonce=0, safe_url=url), "LOW")
+        self.assertIn("- **Nonce:** 0\n", report)
+        self.assertIn(f"- **Safe URL:** [{url}]({url})", report)
+        self.assertLess(report.index("**Chain:**"), report.index("**Nonce:**"))
+        self.assertLess(report.index("**Safe URL:**"), report.index("**Risk:**"))
+
+    def test_safe_url_that_breaks_markdown_is_omitted(self) -> None:
+        report = build_report(
+            "Summary.",
+            "Analysis.",
+            _add_farms_ctx(nonce=1, safe_url="https://app.safe.global/queue?safe=eth:0xabc)"),
+        )
+        self.assertIn("- **Nonce:** 1\n", report)
+        self.assertNotIn("**Safe URL:**", report)
 
     def test_contract_unlinked_without_label_address(self) -> None:
         report = build_report("Summary.", "Analysis.", _add_farms_ctx())
