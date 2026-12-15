@@ -2,10 +2,10 @@
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 from eth_utils import to_checksum_address
-from web3.exceptions import BadFunctionCallOutput, ContractLogicError
+from web3.exceptions import BadFunctionCallOutput, Web3Exception
 from web3.logs import DISCARD
 
 from protocols.infinifi.common import (
@@ -34,14 +34,18 @@ from utils.cache import (
     write_last_value_with_timestamp_to_file,
 )
 from utils.chains import Chain
+from utils.config import Config
 from utils.logger import get_logger
-from utils.telegram import send_error_message
+from utils.telegram import escape_markdown, send_error_message
 from utils.web3_wrapper import ChainManager, Web3Client
 
 PROTOCOL = "infinifi"
 logger = get_logger(f"{PROTOCOL}.escrow")
 
 STALE_SECONDS = 48 * 60 * 60
+ROUTER_CUSTODY_THRESHOLD_USD = Config.get_env_int("INFINIFI_ROUTER_CUSTODY_THRESHOLD_USD", 500_000)
+USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+MAX_ALLOWANCE = 2**256 - 1
 
 # Position tokens the team Safe can move through router externalCall.
 ROUTER_POSITIONS: tuple[tuple[str, str, str], ...] = (
@@ -345,30 +349,103 @@ def book_reports(
     return reports, covered
 
 
+@dataclass(frozen=True)
+class RouterToken:
+    """Block-specific symbol, decimals, and estimated USD unit price for a token."""
+
+    symbol: str
+    decimals: int | None
+    price: Decimal | None
+
+
+_USDC_ROUTER_TOKEN = RouterToken(symbol="USDC", decimals=6, price=Decimal(1))
+
+
+def _read_router_token(client: Web3Client, token: str, block: int) -> RouterToken:
+    """Use known Ethereum USDC metadata or read a token's metadata at the event block."""
+    if token == USDC:
+        return _USDC_ROUTER_TOKEN
+
+    erc20 = client.get_contract(token, _ERC20_ABI).functions
+    try:
+        symbol = erc20.symbol().call(block_identifier=block).strip()
+    except Web3Exception, UnicodeError:
+        symbol = ""
+    if not symbol.isprintable() or len(symbol) > 64:
+        symbol = ""
+
+    try:
+        decimals = int(erc20.decimals().call(block_identifier=block))
+    except Web3Exception:
+        return RouterToken(symbol, None, None)
+
+    price = None
+    for check in ISSUER_CHECKS:
+        if token.lower() == check.token.lower():
+            try:
+                issuer_price = _feed_price(client, check, block)
+            except Web3Exception as error:
+                logger.warning("Cannot value router token %s at block %s: %s", token, block, error)
+            else:
+                if issuer_price > 0:
+                    price = issuer_price
+            break
+    return RouterToken(symbol, decimals, price)
+
+
 def router_movements(client: Web3Client, escrow: str, log: dict, receipt: dict) -> list[str]:
-    """Render the receipt's ERC-20 outflows and positive approvals owned by the router."""
+    """Render all movements when total outflow or an individual approval crosses the USD threshold.
+
+    Unlimited approvals and movements with an unknown USD value also trigger the alert.
+    """
     decoder = client.get_contract(escrow, _MOVEMENT_ABI)
-    movements = []
-    for name, sender, recipient in (("Transfer", "from", "to"), ("Approval", "owner", "spender")):
-        for movement in getattr(decoder.events, name)().process_receipt(receipt, errors=DISCARD):
+    block = int(log["blockNumber"])
+    tokens: dict[str, RouterToken] = {}
+    lines: list[str] = []
+    outflow_usd = Decimal(0)
+    alert_on_approval = False
+    has_unpriced_movement = False
+    for event_name, owner, counterparty in (("Transfer", "from", "to"), ("Approval", "owner", "spender")):
+        is_transfer = event_name == "Transfer"
+        for movement in getattr(decoder.events, event_name)().process_receipt(receipt, errors=DISCARD):
             args = movement["args"]
-            if _checksum(args[sender]) != escrow or not int(args["value"]):
+            raw = int(args["value"])
+            if _checksum(args[owner]) != escrow or not raw:
                 continue
-            if name == "Transfer" and _checksum(args[recipient]) == escrow:
+            recipient = _checksum(args[counterparty])
+            if is_transfer and recipient == escrow:
                 continue
             # ERC-721 has identical topics, but its third indexed parameter cannot be decoded by this ABI.
-            token = movement["address"]
-            raw = int(args["value"])
-            try:
-                erc20 = client.get_contract(token, _ERC20_ABI).functions
-                block = int(log["blockNumber"])
-                decimals = int(erc20.decimals().call(block_identifier=block))
-                amount = f"{token_amount(raw, decimals):,.6g}"
-            except BadFunctionCallOutput, ContractLogicError:
-                amount = f"{raw} raw units"
-            verb = "Sent" if name == "Transfer" else "Approved"
-            movements.append(f"{verb} {amount} of {address_link(token)} to {address_link(args[recipient])}")
-    return movements
+            token = _checksum(movement["address"])
+            if token not in tokens:
+                tokens[token] = _read_router_token(client, token, block)
+            metadata = tokens[token]
+            asset = address_link(token)
+            if metadata.symbol:
+                asset = f"{escape_markdown(metadata.symbol)} ({asset})"
+            verb = "Sent" if is_transfer else "Approved"
+            if not is_transfer and raw == MAX_ALLOWANCE:
+                alert_on_approval = True
+                lines.append(f"{verb} unlimited {asset} to {address_link(recipient)}")
+                continue
+
+            # Compare before rounding for display, including amounts just above the threshold.
+            with localcontext(prec=78):
+                amount = token_amount(raw, metadata.decimals) if metadata.decimals is not None else None
+                value = amount * metadata.price if amount is not None and metadata.price is not None else None
+                if value is not None and is_transfer:
+                    outflow_usd += value
+            if value is None:
+                has_unpriced_movement = True
+            elif not is_transfer and value > ROUTER_CUSTODY_THRESHOLD_USD:
+                alert_on_approval = True
+            quantity = f"{amount:,f}" if amount is not None else f"{raw:,} raw units"
+            valuation = f" (~{usd(value)})" if value is not None else " (USD value unavailable)"
+            lines.append(f"{verb} {quantity} {asset}{valuation} to {address_link(recipient)}")
+
+    if outflow_usd > ROUTER_CUSTODY_THRESHOLD_USD or alert_on_approval or has_unpriced_movement:
+        return lines
+    return []
 
 
 def build_custody_alert(client: Web3Client, escrow: str, log: dict, receipt: dict | None = None) -> Alert | None:

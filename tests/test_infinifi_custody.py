@@ -2,8 +2,9 @@ from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
+from web3.exceptions import BadFunctionCallOutput
 
-from protocols.infinifi import access
+from protocols.infinifi import access, escrow
 from protocols.infinifi.access import role_hash, role_label, role_severity
 from protocols.infinifi.common import CORE, GATEWAY, SIUSD
 from protocols.infinifi.escrow import (
@@ -141,6 +142,86 @@ def test_queue_alerts_only_when_something_is_waiting() -> None:
 @pytest.mark.parametrize("event_name", ["AddressSet", "RoleAdminChanged", "Transfer"])
 def test_retired_events_in_the_inbox_do_not_trigger_rpc_or_alerts(event_name: str) -> None:
     assert build_risk_alert({"eventName": event_name}) is None
+
+
+@pytest.mark.parametrize(
+    ("outflows", "approval", "alerts"),
+    [
+        ([100_000_000], 100_000_000, False),
+        ([300_000_000_000], 300_000_000_000, False),
+        ([200_000_000_000, 300_000_000_000], 500_000_000_000, False),
+        ([200_000_000_000, 300_000_000_001], 0, True),
+        ([], 500_000_000_001, True),
+        ([], escrow.MAX_ALLOWANCE, True),
+    ],
+)
+def test_router_custody_threshold(outflows: list[int], approval: int, alerts: bool) -> None:
+    """Apply the strict USD cutoff to USDC without fetching token metadata."""
+    client = MagicMock()
+    decoder = client.get_contract.return_value.events
+    decoder.Transfer.return_value.process_receipt.return_value = [
+        {"address": escrow.USDC, "args": {"from": ESCROW, "to": GATEWAY, "value": amount}} for amount in outflows
+    ]
+    decoder.Approval.return_value.process_receipt.return_value = [
+        {"address": escrow.USDC, "args": {"owner": ESCROW, "spender": CORE, "value": approval}}
+    ]
+
+    log = {"event": "CallSuccess", "blockNumber": 100, "transactionHash": b"\x01" * 32}
+    alert = escrow.build_custody_alert(client, ESCROW, log, {"logs": []})
+
+    assert (alert is not None) == alerts
+    client.get_contract.assert_called_once_with(ESCROW, escrow._MOVEMENT_ABI)
+    if alert:
+        assert f"USDC ([{escrow.USDC}]" in alert.message
+        assert alert.severity == AlertSeverity.HIGH
+        if approval == escrow.MAX_ALLOWANCE:
+            assert "Approved unlimited USDC" in alert.message
+
+
+def test_router_custody_alerts_when_value_is_unavailable() -> None:
+    """A missing symbol or decimals cannot hide a custody movement."""
+    client = MagicMock()
+    decoder = client.get_contract.return_value.events
+    erc20 = client.get_contract.return_value.functions
+    erc20.decimals.return_value.call.side_effect = BadFunctionCallOutput()
+    erc20.symbol.return_value.call.side_effect = BadFunctionCallOutput()
+    decoder.Transfer.return_value.process_receipt.return_value = [
+        {"address": SIUSD, "args": {"from": ESCROW, "to": GATEWAY, "value": 10}}
+    ]
+    decoder.Approval.return_value.process_receipt.return_value = []
+
+    log = {"event": "CallSuccess", "blockNumber": 100, "transactionHash": b"\x01" * 32}
+    alert = escrow.build_custody_alert(client, ESCROW, log, {"logs": []})
+
+    assert alert is not None
+    assert f"Sent 10 raw units [{SIUSD}]" in alert.message
+    assert "USD value unavailable" in alert.message
+
+
+@pytest.mark.parametrize(("amount", "alerts"), [(249_999, False), (250_001, True)])
+def test_router_custody_values_position_token_at_issuer_price(amount: int, alerts: bool) -> None:
+    """An existing issuer feed determines the USD value of a position token."""
+    client = MagicMock()
+    decoder = client.get_contract.return_value.events
+    erc20 = client.get_contract.return_value.functions
+    erc20.decimals.return_value.call.return_value = 18
+    erc20.symbol.return_value.call.return_value = "mGLO"
+    erc20.getDataInBase18.return_value.call.return_value = 2 * 10**18
+    decoder.Transfer.return_value.process_receipt.return_value = [
+        {"address": escrow.ISSUER_CHECKS[0].token, "args": {"from": ESCROW, "to": GATEWAY, "value": amount * 10**18}}
+    ]
+    decoder.Approval.return_value.process_receipt.return_value = []
+
+    log = {"event": "CallSuccess", "blockNumber": 100, "transactionHash": b"\x01" * 32}
+    alert = escrow.build_custody_alert(client, ESCROW, log, {"logs": []})
+
+    erc20.decimals.return_value.call.assert_called_once_with(block_identifier=100)
+    erc20.symbol.return_value.call.assert_called_once_with(block_identifier=100)
+    erc20.getDataInBase18.return_value.call.assert_called_once_with(block_identifier=100)
+    assert (alert is not None) == alerts
+    if alert:
+        assert "250,001 mGLO" in alert.message
+        assert "$500,002.00" in alert.message
 
 
 def test_newly_funded_escrow_has_time_to_report(monkeypatch: pytest.MonkeyPatch) -> None:

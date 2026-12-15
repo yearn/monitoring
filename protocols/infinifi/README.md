@@ -22,7 +22,7 @@ Live delivery begins at the Envio cutover. Scheduled state checks continue.
 | `PriceSet` | Active iUSD oracle written below $1. |
 | `PortalUpdate` | Outland vault write-downs or unusually large asset increases. |
 | `UnwindingStarted` | A single unwind of at least $500k or a seven-day unwind wave over 10% of junior. |
-| `TokensSent`, `TokensWithdrawn`, `CallSuccess`, `WhitelistUpdated` | Escrow cash movements, router outflows or approvals decoded from receipt `Transfer` and `Approval` logs, and whitelist changes. |
+| `TokensSent`, `TokensWithdrawn`, `CallSuccess`, `WhitelistUpdated` | Escrow cash movements, large or unpriced router outflows and approvals decoded from receipt logs, and whitelist changes. |
 | `EmergencyWithdraw`, `RoleGranted`, `RoleRevoked`, `Paused`, `Unpaused` | Emergency farm withdrawals, direct fund-related role changes, and siUSD vault withdrawal or Gateway unstaking pauses and resumptions. |
 | `UnwindingCanceled`, `Withdrawal`, `TotalAssetsUpdated`, `AssetsUpdated` | Inputs to junior position tracking, escrow report freshness, and PT-reUSD withdrawal accounting. |
 | `FarmsAdded`, `OracleSet`, `VaultSet` | Discover new maturity escrows, iUSD oracles, and Outland vaults. |
@@ -195,8 +195,14 @@ sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
   router calls do not refresh report age. Reports come from Envio. Until the
   index spans 48 hours, an escrow with no indexed report is not judged stale.
 - **Custody events**: `TokensSent` and `TokensWithdrawn` alert at MEDIUM.
-  Whitelist changes and router calls with outgoing ERC-20 transfers or positive
-  approvals alert at HIGH. These alerts leave emergency dispatch disabled.
+  Whitelist changes alert at HIGH. A router call alerts at HIGH when the router's
+  total outgoing ERC-20 transfers in the transaction or any individual approval
+  exceeds `INFINIFI_ROUTER_CUSTODY_THRESHOLD_USD` (default $500,000). Ethereum USDC
+  uses its configured symbol, six decimals, and a $1 valuation. Valuations for
+  covered position tokens use the existing on-chain issuer feeds.
+  Unlimited approvals and movements with unavailable valuations also alert at HIGH.
+  The alert includes available token symbols and links to the full token addresses.
+  Emergency dispatch is disabled for custody events.
 
 `issuer_prices.py` runs daily. It values each escrow's position-token balance at the issuer feed and compares it with `totalAssets()`. GDADF alerts when the book is more than 5% above that value. mF-ONE and New Silver 2 alert when the two differ by more than 2% in either direction. HIGH, without emergency dispatch.
 
