@@ -444,8 +444,7 @@ def router_movements(client: Web3Client, escrow: str, log: dict, receipt: dict) 
             elif not is_transfer and value > ROUTER_CUSTODY_THRESHOLD_USD:
                 alert_on_approval = True
             quantity = f"{amount:,f}" if amount is not None else f"{raw:,} raw units"
-            valuation = f" (~{usd(value)})" if value is not None else " (USD value unavailable)"
-            lines.append(f"{verb} {quantity} {asset}{valuation} to {address_link(recipient)}")
+            lines.append(f"{verb} {quantity} {asset} to {address_link(recipient)}")
 
     if outflow_usd > ROUTER_CUSTODY_THRESHOLD_USD or alert_on_approval or has_unpriced_movement:
         return lines
