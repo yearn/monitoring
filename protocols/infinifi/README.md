@@ -26,7 +26,7 @@ Live delivery begins at the Envio cutover. Scheduled state checks continue.
 | `EmergencyWithdraw`, `RoleGranted`, `RoleRevoked`, `Paused`, `Unpaused` | Emergency farm withdrawals, direct fund-related role changes, and siUSD vault withdrawal or Gateway unstaking pauses and resumptions. |
 | `UnwindingCanceled`, `Withdrawal`, `TotalAssetsUpdated`, `AssetsUpdated` | Inputs to junior position tracking, escrow report freshness, and PT-reUSD withdrawal accounting. |
 | `FarmsAdded`, `OracleSet`, `VaultSet` | Discover new maturity escrows, iUSD oracles, and Outland vaults. |
-| `CallScheduled` | Proposed short- and long-timelock changes. The team Safe queue is also monitored. |
+| `CallScheduled` | Proposed short- and long-timelock changes. |
 
 ### Scheduled checks
 
@@ -201,7 +201,7 @@ sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
   uses its configured symbol, six decimals, and a $1 valuation. Valuations for
   covered position tokens use the existing on-chain issuer feeds.
   Unlimited approvals and movements with unavailable valuations also alert at HIGH.
-  The alert includes available token symbols and links to the full token addresses.
+  The alert shows the token amount and symbol, with a link to the token address, and does not include a dollar figure.
   Emergency dispatch is disabled for custody events.
 
 `issuer_prices.py` runs daily. It values each escrow's position-token balance at the issuer feed and compares it with `totalAssets()`. GDADF alerts when the book is more than 5% above that value. mF-ONE and New Silver 2 alert when the two differ by more than 2% in either direction. HIGH, without emergency dispatch.
@@ -230,9 +230,9 @@ access event stream.
 
 ## Governance Monitoring
 
-The team Safe is watched by the Safe queue monitor (`protocols/safe`). Timelocked calls are watched separately.
+Timelocked calls are watched by the timelock monitor. The team Safe queue is not watched.
 
-**Team Multisig**:
+**Team Multisig** (not monitored):
 
 - `0x80608f852D152024c0a2087b16939235fEc2400c`
 
