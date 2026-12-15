@@ -459,13 +459,13 @@ def build_custody_alert(client: Web3Client, escrow: str, log: dict, receipt: dic
         if not movements:
             return None
         message = (
-            "⚠️ *Infinifi Escrow Router Custody*\n\n"
+            "*Infinifi Escrow Router Custody*\n\n"
             f"Router: {address_link(escrow)}\n"
             + "\n".join(movements)
             + f"\nTransaction: {tx_link(transaction_hash(log))}"
         )
-        severity = AlertSeverity.HIGH
-    elif name == "WhitelistUpdated":
+        return Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False, include_severity_emoji=False)
+    if name == "WhitelistUpdated":
         args = log["args"]
         action = "enabled" if args["enabled"] else "disabled"
         message = (

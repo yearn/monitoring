@@ -81,6 +81,7 @@ class Alert:
             (single third-party sample, rounding-sized moves) so they notify
             without moving funds.
         dispatch_id: Stable emergency event ID for a notification that may be retried.
+        include_severity_emoji: Whether Telegram should prefix the message with the severity emoji.
     """
 
     severity: AlertSeverity
@@ -89,6 +90,7 @@ class Alert:
     channel: str = ""
     dispatch: bool = True
     dispatch_id: str | None = None
+    include_severity_emoji: bool = True
 
 
 def _ensure_default_dispatch_hook() -> None:
@@ -120,7 +122,7 @@ def send_alert(
     silent: bool | None = None,
     plain_text: bool = False,
 ) -> bool:
-    """Send an alert via Telegram with auto-emoji prefix and severity-based defaults.
+    """Send an alert via Telegram with severity-based defaults and an optional emoji prefix.
 
     Args:
         alert: The Alert to send.
@@ -133,8 +135,9 @@ def send_alert(
         True when Telegram accepted the message; False when it was skipped
         (debug mode or missing credentials). See ``send_telegram_message``.
     """
-    emoji = _SEVERITY_EMOJI[alert.severity.value]
-    message = f"{emoji} {alert.message}"
+    message = alert.message
+    if alert.include_severity_emoji:
+        message = f"{_SEVERITY_EMOJI[alert.severity.value]} {message}"
 
     if silent is None:
         silent = _SEVERITY_SILENT_DEFAULT[alert.severity.value]
