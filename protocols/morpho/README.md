@@ -67,25 +67,25 @@ V1 YV-collateral strategy vaults use the market-aware coverage check below inste
 
 #### YV Collateral Vault Liquidity Monitoring
 
-For vaults that are used as collateral in Yearn v3 strategies (YV collateral vaults), the system implements market-aware unwind liquidity monitoring. Instead of checking each vault individually, vaults with the same underlying asset are grouped together and their withdrawable liquidity is aggregated.
+For vaults that are used as collateral in Yearn v3 strategies (YV collateral vaults), the system implements market-aware unwind liquidity monitoring. It compares the collateral a price shock would put at risk with the amount Morpho can redeem from the Yearn collateral vault right now.
 
-**Configuration:** YV collateral strategy vaults set `collateral_asset` in [config.py](./config.py). Keep both generations configured while liquidity migrates from V1 to V2. Watched direct YV-collateral markets are defined in `YV_COLLATERAL_MARKETS_BY_ASSET` in the same file.
+**Configuration:** YV collateral strategy vaults set `collateral_asset` in [config.py](./config.py). Keep both generations configured while liquidity migrates from V1 to V2. Watched direct YV-collateral markets are defined in `YV_COLLATERAL_MARKETS_BY_ASSET` in the same file, and the Morpho Blue contract that holds the collateral in `MORPHO_BLUE_BY_CHAIN`.
 
 Each watched collateral asset must have at least one configured V1 or V2 strategy vault on the same chain. When removing the last vault for an asset, also remove its direct collateral market entries. Katana unwind coverage currently watches USDC, USDT, and WETH; WBTC was removed with its strategy vaults.
 
 **Thresholds:**
 
 - **Regular vaults:** `LIQUIDITY_THRESHOLD` (V1, 2%) and `V2_LIQUIDITY_THRESHOLD` (V2, 2%; also applied to YV-collateral V2 vaults) in [risk.py](./risk.py).
-- **YV collateral vaults:** Require enough combined withdrawable liquidity to cover collateral at risk in direct YV-collateral Morpho markets, plus a liquidation buffer (`YV_COLLATERAL_*` constants in [markets.py](./markets.py)). Price shock is selected from market LLTV: 2% for LLTV >= 86%, 15% for LLTV <= 77%, otherwise 10%.
+- **YV collateral vaults:** Require enough redeemable collateral to cover collateral at risk in direct YV-collateral Morpho markets, plus a liquidation buffer (`YV_COLLATERAL_*` constants in [markets.py](./markets.py)). The requirement is capped at the market's total collateral. Price shock is selected from market LLTV: 2% for LLTV >= 86%, 15% for LLTV <= 77%, otherwise 10%.
 
-**Logic:** For each asset group (e.g., all USDC vaults at one chain), the system:
+**Logic:** For each Yearn collateral vault (e.g., `yvvbETH` on Katana), the system:
 
-1. Calculates combined total assets across all configured v1 and v2 strategy vaults with the same asset
-2. Calculates combined immediately withdrawable liquidity across those vaults. Shared Morpho market liquidity is capped once per market. The V1 calculation reads the contributing vaults' withdrawal queues on-chain in one batch per chain, at the block reported by the API (capped at the RPC head). If that read fails, it counts every collateral allocation instead. V2 uses the API's `liquidityUsd` value (idle assets plus the selected liquidity adapter) and excludes force-deallocatable liquidity.
-3. Queries configured direct Yearn vault collateral markets such as `yvvbUSDC/vbUSDT` independently of vault allocations, so a v1 allocation removal cannot disable the check
-4. Fetches Morpho collateral-at-risk data at the configured adverse price shock
-5. Sums collateral at risk per underlying asset group
-6. Sends alerts only if combined withdrawable liquidity is below total collateral at risk plus buffer
+1. Queries configured direct Yearn vault collateral markets such as `yvvbUSDC/vbUSDT` independently of vault allocations, so a v1 allocation removal cannot disable the check
+2. Fetches Morpho collateral-at-risk data at the configured adverse price shock and sums it per collateral vault
+3. Reads `maxRedeem(Morpho Blue)` on the collateral vault, which counts the vault's own idle plus what its strategies can release, and values the shares at the market's collateral price
+4. Sends alerts only if redeemable collateral is below total collateral at risk plus buffer
+
+**Fallback:** if the on-chain read fails, the check uses the combined withdrawable liquidity of the configured v1 and v2 strategy vaults with the same underlying asset, and the alert says so. This misses the collateral vault's own idle and other strategies, so it can understate liquidity. Shared Morpho market liquidity is capped once per market. The V1 calculation reads the contributing vaults' withdrawal queues on-chain in one batch per chain, at the block reported by the API (capped at the RPC head). If that read fails, it counts every collateral allocation instead. V2 uses the API's `liquidityUsd` value (idle assets plus the selected liquidity adapter) and excludes force-deallocatable liquidity.
 
 **Routing:** unwind liquidity alerts go to the internal curation chat (`TELEGRAM_CHAT_ID_CURATION`), not the public morpho group — the fix is a curation decision (rebalance the vaults, adjust market caps). If that chat id is unset they fall back to the morpho group. Every other morpho alert is unaffected.
 
