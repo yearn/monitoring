@@ -97,6 +97,14 @@ ALL_SAFE_ADDRESSES = [
         "0xAeE017052DF6Ac002647229D58B786E380B9721A",
         "Bedrock admin Safe (3/5)",
     ],
+    # No Venice topic. The protocol key is the existing errors channel
+    # (TELEGRAM_TOPIC_ID_ERRORS / TELEGRAM_CHAT_ID_ERRORS).
+    [
+        "errors",
+        "base-main",
+        "0x2D8CB8DC596daD0e1E34E2042E7ae6Df93B11524",
+        "Venice multisig",
+    ],
     # [
     #     "INFINIFI",
     #     "mainnet",
