@@ -207,7 +207,7 @@ protocols:
       - name: "Timelock"
         description: "Long and short timelock events via Envio, with farm deposit routes, caps, and funding for registrations"
       - name: "Escrow Balances"
-        description: "Router accounting-asset or watched position-token balance decreases (HIGH). Envio can alert at inclusion on cash transfers, whitelist changes, and router receipts with total outflows or individual approvals above $500,000 by default, unlimited approvals, or unpriced movements. A funded book without a TotalAssetsUpdated report in 48h alerts at MEDIUM"
+        description: "Router accounting-asset or watched position-token balance decreases (HIGH). Envio can alert at inclusion on cash transfers, whitelist changes, and router receipts with total outflows or individual approvals above $100,000 by default, unlimited approvals, or unpriced movements. A funded book without a TotalAssetsUpdated report in 48h alerts at MEDIUM"
       - name: "Issuer Prices"
         description: "Daily. GDADF book more than 5% above its issuer price, or mF-ONE / New Silver 2 diverging by more than 2% (HIGH, no dispatch)"
       - name: "Roles and Pause"

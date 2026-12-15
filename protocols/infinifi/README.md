@@ -197,7 +197,7 @@ sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
 - **Custody events**: `TokensSent` and `TokensWithdrawn` alert at MEDIUM.
   Whitelist changes alert at HIGH. A router call alerts at HIGH when the router's
   total outgoing ERC-20 transfers in the transaction or any individual approval
-  exceeds `INFINIFI_ROUTER_CUSTODY_THRESHOLD_USD` (default $500,000). Ethereum USDC
+  exceeds `INFINIFI_ROUTER_CUSTODY_THRESHOLD_USD` (default $100,000). Ethereum USDC
   uses its configured symbol, six decimals, and a $1 valuation. Valuations for
   covered position tokens use the existing on-chain issuer feeds.
   Unlimited approvals and movements with unavailable valuations also alert at HIGH.

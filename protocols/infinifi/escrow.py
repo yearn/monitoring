@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from decimal import Decimal, localcontext
 
 from eth_utils import to_checksum_address
-from web3.exceptions import BadFunctionCallOutput, Web3Exception
+from web3.exceptions import BadFunctionCallOutput, ContractLogicError, Web3Exception
 from web3.logs import DISCARD
 
 from protocols.infinifi.common import (
@@ -43,7 +43,7 @@ PROTOCOL = "infinifi"
 logger = get_logger(f"{PROTOCOL}.escrow")
 
 STALE_SECONDS = 48 * 60 * 60
-ROUTER_CUSTODY_THRESHOLD_USD = Config.get_env_int("INFINIFI_ROUTER_CUSTODY_THRESHOLD_USD", 500_000)
+ROUTER_CUSTODY_THRESHOLD_USD = Config.get_env_int("INFINIFI_ROUTER_CUSTODY_THRESHOLD_USD", 100_000)
 USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
 MAX_ALLOWANCE = 2**256 - 1
 
@@ -367,30 +367,34 @@ def _read_router_token(client: Web3Client, token: str, block: int) -> RouterToke
         return _USDC_ROUTER_TOKEN
 
     erc20 = client.get_contract(token, _ERC20_ABI).functions
+    # The symbol is display-only, and any contract can emit a matching log. An oversized
+    # string length raises OverflowError, which web3 does not wrap.
     try:
         symbol = erc20.symbol().call(block_identifier=block).strip()
-    except Web3Exception, UnicodeError:
+    except Web3Exception, UnicodeError, OverflowError:
         symbol = ""
     if not symbol.isprintable() or len(symbol) > 64:
         symbol = ""
 
+    check = next((check for check in ISSUER_CHECKS if check.token.lower() == token.lower()), None)
+    if check is None:
+        # A token without a price always alerts, so failed decimals only cost display detail.
+        try:
+            return RouterToken(symbol, int(erc20.decimals().call(block_identifier=block)), None)
+        except Web3Exception:
+            return RouterToken(symbol, None, None)
+
+    # RPC errors propagate so the caller retries instead of alerting on a missing price.
     try:
         decimals = int(erc20.decimals().call(block_identifier=block))
-    except Web3Exception:
+    except BadFunctionCallOutput, ContractLogicError:
         return RouterToken(symbol, None, None)
-
-    price = None
-    for check in ISSUER_CHECKS:
-        if token.lower() == check.token.lower():
-            try:
-                issuer_price = _feed_price(client, check, block)
-            except Web3Exception as error:
-                logger.warning("Cannot value router token %s at block %s: %s", token, block, error)
-            else:
-                if issuer_price > 0:
-                    price = issuer_price
-            break
-    return RouterToken(symbol, decimals, price)
+    try:
+        price = _feed_price(client, check, block)
+    except (BadFunctionCallOutput, ContractLogicError) as error:
+        logger.warning("Cannot value router token %s at block %s: %s", token, block, error)
+        return RouterToken(symbol, decimals, None)
+    return RouterToken(symbol, decimals, price if price > 0 else None)
 
 
 def router_movements(client: Web3Client, escrow: str, log: dict, receipt: dict) -> list[str]:

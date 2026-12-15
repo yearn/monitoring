@@ -2,7 +2,7 @@ from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
-from web3.exceptions import BadFunctionCallOutput
+from web3.exceptions import BadFunctionCallOutput, Web3RPCError
 
 from protocols.infinifi import access, escrow
 from protocols.infinifi.access import role_hash, role_label, role_severity
@@ -148,15 +148,14 @@ def test_retired_events_in_the_inbox_do_not_trigger_rpc_or_alerts(event_name: st
     ("outflows", "approval", "alerts"),
     [
         ([100_000_000], 100_000_000, False),
-        ([300_000_000_000], 300_000_000_000, False),
-        ([200_000_000_000, 300_000_000_000], 500_000_000_000, False),
-        ([200_000_000_000, 300_000_000_001], 0, True),
-        ([], 500_000_000_001, True),
+        ([60_000_000_000], 60_000_000_000, False),
+        ([60_000_000_000, 60_000_000_000], 0, True),
+        ([], 150_000_000_000, True),
         ([], escrow.MAX_ALLOWANCE, True),
     ],
 )
 def test_router_custody_threshold(outflows: list[int], approval: int, alerts: bool) -> None:
-    """Apply the strict USD cutoff to USDC without fetching token metadata."""
+    """Apply the USD threshold to USDC without fetching token metadata."""
     client = MagicMock()
     decoder = client.get_contract.return_value.events
     decoder.Transfer.return_value.process_receipt.return_value = [
@@ -178,13 +177,14 @@ def test_router_custody_threshold(outflows: list[int], approval: int, alerts: bo
             assert "Approved unlimited USDC" in alert.message
 
 
-def test_router_custody_alerts_when_value_is_unavailable() -> None:
+@pytest.mark.parametrize("symbol_error", [BadFunctionCallOutput(), OverflowError()])
+def test_router_custody_alerts_when_value_is_unavailable(symbol_error: Exception) -> None:
     """A missing symbol or decimals cannot hide a custody movement."""
     client = MagicMock()
     decoder = client.get_contract.return_value.events
     erc20 = client.get_contract.return_value.functions
     erc20.decimals.return_value.call.side_effect = BadFunctionCallOutput()
-    erc20.symbol.return_value.call.side_effect = BadFunctionCallOutput()
+    erc20.symbol.return_value.call.side_effect = symbol_error
     decoder.Transfer.return_value.process_receipt.return_value = [
         {"address": SIUSD, "args": {"from": ESCROW, "to": GATEWAY, "value": 10}}
     ]
@@ -198,7 +198,7 @@ def test_router_custody_alerts_when_value_is_unavailable() -> None:
     assert "USD value unavailable" in alert.message
 
 
-@pytest.mark.parametrize(("amount", "alerts"), [(249_999, False), (250_001, True)])
+@pytest.mark.parametrize(("amount", "alerts"), [(25_000, False), (75_000, True)])
 def test_router_custody_values_position_token_at_issuer_price(amount: int, alerts: bool) -> None:
     """An existing issuer feed determines the USD value of a position token."""
     client = MagicMock()
@@ -220,8 +220,27 @@ def test_router_custody_values_position_token_at_issuer_price(amount: int, alert
     erc20.getDataInBase18.return_value.call.assert_called_once_with(block_identifier=100)
     assert (alert is not None) == alerts
     if alert:
-        assert "250,001 mGLO" in alert.message
-        assert "$500,002.00" in alert.message
+        assert "75,000 mGLO" in alert.message
+        assert "$150,000.00" in alert.message
+
+
+@pytest.mark.parametrize("failing_read", ["decimals", "getDataInBase18"])
+def test_router_custody_retries_priced_token_after_rpc_error(failing_read: str) -> None:
+    """An RPC failure reaches the retry loop instead of alerting without a price."""
+    client = MagicMock()
+    decoder = client.get_contract.return_value.events
+    erc20 = client.get_contract.return_value.functions
+    erc20.symbol.return_value.call.return_value = "mGLO"
+    erc20.decimals.return_value.call.return_value = 18
+    getattr(erc20, failing_read).return_value.call.side_effect = Web3RPCError("header not found")
+    decoder.Transfer.return_value.process_receipt.return_value = [
+        {"address": escrow.ISSUER_CHECKS[0].token, "args": {"from": ESCROW, "to": GATEWAY, "value": 10**18}}
+    ]
+    decoder.Approval.return_value.process_receipt.return_value = []
+
+    log = {"event": "CallSuccess", "blockNumber": 100, "transactionHash": b"\x01" * 32}
+    with pytest.raises(Web3RPCError):
+        escrow.build_custody_alert(client, ESCROW, log, {"logs": []})
 
 
 def test_newly_funded_escrow_has_time_to_report(monkeypatch: pytest.MonkeyPatch) -> None:
