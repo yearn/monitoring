@@ -31,7 +31,7 @@ TIMELOCK_ADDRESS = Web3.to_checksum_address("0x88ba032be87d5ef1fbe87336b7090767f
 EXPECTED_MIN_DELAY_SECONDS = 7 * 24 * 60 * 60
 
 # Optimism is not monitored: Yearn does not use its timelock there.
-CHAINS = [Chain.MAINNET, Chain.BASE, Chain.ARBITRUM, Chain.POLYGON, Chain.KATANA]
+CHAINS = [Chain.MAINNET, Chain.BASE, Chain.ARBITRUM, Chain.KATANA]
 
 TIMELOCK_ABI = [
     {

@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 from protocols.timelock.timelock_alerts import (
     TimelockConfig,
     build_alert_message,
+    load_events,
 )
 from utils.telegram import MAX_MESSAGE_LENGTH
 
@@ -40,6 +41,16 @@ TIMELOCK_INFO = TimelockConfig(
     protocol="TEST",
     label="Test Timelock",
 )
+
+
+@patch("protocols.timelock.timelock_alerts.gql_request")
+def test_load_events_excludes_retired_polygon_chain(mock_gql_request: MagicMock) -> None:
+    """The shared Yearn timelock address must not match stored Polygon events."""
+    load_events(limit=100, since_ts=0)
+
+    query, variables = mock_gql_request.call_args.args
+    assert "chainId: { _in: $chainIds }" in query
+    assert variables["chainIds"] == [1, 8453, 42161, 747474]
 
 
 class TestBuildAlertMessageTruncation(unittest.TestCase):
