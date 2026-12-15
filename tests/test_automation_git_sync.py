@@ -10,7 +10,9 @@ from unittest.mock import patch
 from automation.git_sync import (
     GIT_FETCH_TIMEOUT_SECONDS,
     STALE_LOCK_SECONDS,
+    SYNCED_REVISION_FILENAME,
     UV_SYNC_ARGV,
+    publish_synced_revision,
     sync_dependencies,
     sync_to_remote_main,
 )
@@ -90,6 +92,40 @@ class TestSyncToRemoteMain(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("timed out", result.output)
         self.assertEqual(mock_run.call_args.kwargs["timeout"], GIT_FETCH_TIMEOUT_SECONDS)
+
+
+class TestPublishSyncedRevision(unittest.TestCase):
+    def test_only_new_successful_revisions_replace_marker(self) -> None:
+        with TemporaryDirectory() as d:
+            cache = Path(d)
+            marker = cache / SYNCED_REVISION_FILENAME
+            initial = "a" * 40 + "\n"
+            updated = "b" * 40 + "\n"
+            with (
+                patch.dict(os.environ, {"CACHE_DIR": str(cache)}),
+                patch(
+                    "automation.git_sync.run_with_graceful_timeout",
+                    side_effect=[
+                        _Result(stdout=initial),
+                        _Result(stdout=initial),
+                        _Result(128, stderr="HEAD not found"),
+                        _Result(stdout=updated),
+                    ],
+                ),
+            ):
+                publish_synced_revision(cache)
+                self.assertEqual(marker.read_text(), initial)
+                inode = marker.stat().st_ino
+
+                publish_synced_revision(cache)
+                self.assertEqual(marker.stat().st_ino, inode)
+
+                publish_synced_revision(cache)
+                self.assertEqual(marker.stat().st_ino, inode)
+
+                publish_synced_revision(cache)
+                self.assertEqual(marker.read_text(), updated)
+                self.assertNotEqual(marker.stat().st_ino, inode)
 
 
 class TestGracefulTimeout(unittest.TestCase):

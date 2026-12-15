@@ -77,6 +77,9 @@ ExecStart=/usr/local/bin/supercronic -inotify /tmp/crontab
 # to the operator instead of crash-looping silently.
 Restart=on-failure
 RestartSec=10
+# Signal supercronic first so it can finish in-flight jobs during a code restart.
+KillMode=mixed
+TimeoutStopSec=6min
 
 # Hardening — cheap wins now that there's no container boundary. __CACHE_DIR__ is
 # the scripts' state path (dedupe caches, nonces). The repo tree is also writable

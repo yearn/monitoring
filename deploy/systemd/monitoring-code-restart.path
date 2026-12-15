@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch for a synced yearn monitoring revision
+
+[Path]
+PathChanged=__CACHE_DIR__/monitoring-code-revision
+
+[Install]
+WantedBy=multi-user.target

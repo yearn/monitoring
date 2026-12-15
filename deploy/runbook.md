@@ -79,10 +79,9 @@ Available profiles: `half_hourly`, `six_hourly`, `hourly`, `daily`, `ten_minute`
 ## Propagating code or config edits
 
 Contributors merge to `main` through PRs; nobody normally SSHes in to ship code.
-Two things move `main` onto the box, split on *"does the change need the
-scheduler restarted to take effect?"*
+The scheduled sync brings `main` onto the host and activates the new revision.
 
-**Auto-sync (no restart, the common case).** The `ten_minute` profile fetches
+**Auto-sync.** The `ten_minute` profile fetches
 `origin main` and runs `git reset --hard origin/main` before its tasks every 10
 minutes (`sync_before_run: true` in `jobs.yaml`). Since supercronic re-spawns
 every profile fresh against the on-disk tree, that one sync keeps the whole
@@ -102,7 +101,7 @@ Both the pre-run sync and the crontab rewrite only happen under the scheduler
 (`CRONTAB_PATH` set by the unit). Running `python -m automation run ten_minute`
 by hand runs the tasks without touching the checkout.
 
-**Schedule changes (no restart).** Adding, removing or renaming a profile, or
+**Schedule changes.** Adding, removing or renaming a profile, or
 changing its `cron:` cadence, also lands on the next sync. After each successful
 sync the runner re-renders the crontab from the pulled `jobs.yaml` and rewrites
 `$CRONTAB_PATH` (`/tmp/crontab`) when it differs; supercronic runs with
@@ -113,7 +112,7 @@ i.e. when `CRONTAB_PATH` is set, so a local typo never hard-resets a checkout), 
 `sync_before_run` profile cannot stop the box from pulling code (this happened
 on 2026-09-24 and stalled syncs for two days).
 
-**Dependencies (no restart).** After each successful sync the runner also runs
+**Dependencies.** After each successful sync the runner also runs
 `uv sync --frozen --extra ai`, so a `pyproject.toml` / `uv.lock` change —
 including a `requires-python` bump, which makes uv recreate `.venv` — lands in
 the venv on the same tick as the code that needs it. It is a ~40ms no-op when
@@ -121,8 +120,21 @@ the venv already matches the lockfile, and a failure is logged (`journalctl -u
 monitoring | grep 'pre-run uv sync'`) and retried on the next tick. Because the
 unit runs with `ProtectHome=read-only`, uv's cache and any managed-Python
 downloads go to `$CACHE_DIR/uv/` (`/srv/cache/uv/`) instead of `~`.
-`monitoring-api` is a long-running process, so it keeps its old imports until
-`sudo systemctl restart monitoring-api`. To rebuild by hand:
+Once the source, dependencies, and crontab are ready, the scheduler publishes
+the synced revision in `$CACHE_DIR/monitoring-code-revision`.
+`monitoring-code-restart.path` then triggers a restart of the running
+`monitoring.service`, `monitoring-api.service`, and
+`monitoring-timelock-subscriber.service`. An unchanged revision keeps the same
+marker. The scheduler has up to six minutes to finish in-flight jobs during
+shutdown. To inspect the restart, run
+`journalctl -u monitoring-code-restart.service`.
+
+On an existing host, rerun `sudo bash /srv/monitoring/deploy/install.sh` once
+after this change lands. The installer loads the revised scheduler unit and
+enables the restart watcher. The first successful sync publishes the initial
+revision.
+
+To rebuild dependencies by hand:
 
 ```sh
 cd /srv/monitoring
@@ -288,9 +300,8 @@ systemctl status monitoring-timelock-subscriber
 journalctl -u monitoring-timelock-subscriber -f
 ```
 
-It is a long-running process, so the 10-minute code sync does not reload it.
-Restart it after a change to `protocols/timelock/`, `utils/subscriber/`,
-`protocols/morpho/governance_stream.py`, or `utils/graphql_ws.py`:
+The code sync restarts the running subscriber through the restart watcher.
+After editing the subscriber environment, run
 `sudo systemctl restart monitoring-timelock-subscriber`.
 
 Check health and read the coverage/latency report:
@@ -505,7 +516,8 @@ Remove the variable and restart to return to SQLite-backed cache state.
   operator-supplied, not in git).
 - systemd units: `/etc/systemd/system/monitoring.service`,
   `/etc/systemd/system/monitoring-api.service`, and
-  `/etc/systemd/system/monitoring-timelock-subscriber.service`.
+  `/etc/systemd/system/monitoring-timelock-subscriber.service`, plus the
+  `monitoring-code-restart.path` and `monitoring-code-restart.service` units.
 - Timelock subscriber inbox: `/srv/cache/timelock_subscriber.db` plus WAL/shm
   sidecars.
 - Rendered crontab: `/tmp/crontab` (per-service `PrivateTmp`; regenerated on

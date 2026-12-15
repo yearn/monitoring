@@ -9,7 +9,7 @@ from unittest.mock import patch
 from automation.config import Profile, Task
 from automation.crontab import CRONTAB_PATH_ENV
 from automation.git_sync import SyncResult
-from automation.runner import ProfileResult, TaskResult, build_argv, run_profile
+from automation.runner import ProfileResult, TaskResult, build_argv, run_profile, sync_repo
 
 
 def _profile(tasks: list[Task], env: dict[str, str] | None = None, sync_before_run: bool = False) -> Profile:
@@ -121,6 +121,22 @@ class TestRunProfileSuccess(unittest.TestCase):
 
         mock_refresh.assert_called_once_with(Path("/srv/repo/automation/jobs.yaml"))
 
+    def test_successful_sync_publishes_revision_with_valid_schedule(self) -> None:
+        for schedule_state in (True, False, None):
+            with (
+                self.subTest(schedule_state=schedule_state),
+                patch("automation.runner.git_sync.sync_to_remote_main", return_value=SyncResult(ok=True, output="")),
+                patch("automation.runner.git_sync.sync_dependencies", return_value=SyncResult(ok=True, output="")),
+                patch("automation.runner.crontab.refresh_live_crontab", return_value=schedule_state),
+                patch("automation.runner.git_sync.publish_synced_revision") as publish,
+            ):
+                sync_repo(Path("/srv/repo"))
+
+            if schedule_state is None:
+                publish.assert_not_called()
+            else:
+                publish.assert_called_once_with(Path("/srv/repo"))
+
     def test_failed_sync_leaves_crontab_alone(self):
         profile = _profile([Task(name="x", script="x.py")], sync_before_run=True)
 
@@ -187,12 +203,14 @@ class TestRunProfileSuccess(unittest.TestCase):
             ),
             patch("automation.runner.crontab.refresh_live_crontab") as mock_refresh,
             patch("automation.runner.run_with_graceful_timeout", return_value=_Result()) as mock_run,
+            patch("automation.runner.git_sync.publish_synced_revision") as publish,
             self.assertLogs("automation.runner", level="WARNING") as logs,
         ):
             run_profile(profile, repo_root=Path("/srv/repo"), dry_run=False, send_digest=False)
 
         mock_refresh.assert_called_once()
         mock_run.assert_called_once()
+        publish.assert_not_called()
         self.assertIn("pre-run uv sync failed", "\n".join(logs.output))
 
 

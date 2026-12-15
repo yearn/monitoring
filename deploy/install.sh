@@ -203,29 +203,18 @@ fi
 
 # ─── systemd unit ──────────────────────────────────────────────────────
 log "installing systemd units (User=${TARGET_USER})…"
-sed -e "s|__MONITOR_USER__|${TARGET_USER}|g" \
-    -e "s|__REPO_DIR__|${REPO_DIR}|g" \
-    -e "s|__ETC_DIR__|${ETC_DIR}|g" \
-    -e "s|__CACHE_DIR__|${CACHE_DIR}|g" \
-    -e "s|__HOME_DIR__|${TARGET_HOME}|g" \
-  "${REPO_DIR}/deploy/systemd/monitoring.service" \
-  > /etc/systemd/system/monitoring.service
-chmod 0644 /etc/systemd/system/monitoring.service
-sed -e "s|__MONITOR_USER__|${TARGET_USER}|g" \
-    -e "s|__REPO_DIR__|${REPO_DIR}|g" \
-    -e "s|__ETC_DIR__|${ETC_DIR}|g" \
-    -e "s|__CACHE_DIR__|${CACHE_DIR}|g" \
-  "${REPO_DIR}/deploy/systemd/monitoring-api.service" \
-  > /etc/systemd/system/monitoring-api.service
-chmod 0644 /etc/systemd/system/monitoring-api.service
-sed -e "s|__MONITOR_USER__|${TARGET_USER}|g" \
-    -e "s|__REPO_DIR__|${REPO_DIR}|g" \
-    -e "s|__ETC_DIR__|${ETC_DIR}|g" \
-    -e "s|__CACHE_DIR__|${CACHE_DIR}|g" \
-  "${REPO_DIR}/deploy/systemd/monitoring-timelock-subscriber.service" \
-  > /etc/systemd/system/monitoring-timelock-subscriber.service
-chmod 0644 /etc/systemd/system/monitoring-timelock-subscriber.service
+for unit in monitoring.service monitoring-api.service monitoring-timelock-subscriber.service \
+    monitoring-code-restart.path monitoring-code-restart.service; do
+  sed -e "s|__MONITOR_USER__|${TARGET_USER}|g" \
+      -e "s|__REPO_DIR__|${REPO_DIR}|g" \
+      -e "s|__ETC_DIR__|${ETC_DIR}|g" \
+      -e "s|__CACHE_DIR__|${CACHE_DIR}|g" \
+      -e "s|__HOME_DIR__|${TARGET_HOME}|g" \
+    "${REPO_DIR}/deploy/systemd/${unit}" > "/etc/systemd/system/${unit}"
+  chmod 0644 "/etc/systemd/system/${unit}"
+done
 systemctl daemon-reload
+systemctl enable --now monitoring-code-restart.path
 
 cat <<NEXT
 

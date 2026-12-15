@@ -1,0 +1,7 @@
+[Unit]
+Description=Restart yearn monitoring services after a code sync
+
+[Service]
+Type=oneshot
+# The marker only requests this fixed action. No code from the checkout runs as root.
+ExecStart=/usr/bin/systemctl try-restart monitoring.service monitoring-api.service monitoring-timelock-subscriber.service
