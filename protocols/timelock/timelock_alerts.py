@@ -89,11 +89,10 @@ TIMELOCK_LIST: list[TimelockConfig] = [
     TimelockConfig("0x3d3c41419ab401cd25055e8f9421d7d96d887885", 1, "3JANE", "3Jane 7d TimelockController"),
     # Chain 8453 - Base
     TimelockConfig("0xf817cb3092179083c48c014688d98b72fb61464f", 8453, "LRT", "superOETH Timelock"),
-    # Yearn Timelock (0x88Ba032be87d5EF1fbE87336B7090767F367BF73) - all chains
+    # Yearn Timelock on the four monitored chains
     TimelockConfig("0x88ba032be87d5ef1fbe87336b7090767f367bf73", 1, "YEARN_TIMELOCK", "Yearn TimelockController"),
     TimelockConfig("0x88ba032be87d5ef1fbe87336b7090767f367bf73", 8453, "YEARN_TIMELOCK", "Yearn TimelockController"),
     TimelockConfig("0x88ba032be87d5ef1fbe87336b7090767f367bf73", 42161, "YEARN_TIMELOCK", "Yearn TimelockController"),
-    TimelockConfig("0x88ba032be87d5ef1fbe87336b7090767f367bf73", 137, "YEARN_TIMELOCK", "Yearn TimelockController"),
     TimelockConfig("0x88ba032be87d5ef1fbe87336b7090767f367bf73", 747474, "YEARN_TIMELOCK", "Yearn TimelockController"),
 ]
 
@@ -181,12 +180,14 @@ def load_events(limit: int, since_ts: int, timelocks: list[TimelockConfig] | Non
             )
         }
     )
+    chain_ids = sorted({t.chain_id for t in source})
     _logger.info("load_events limit=%s since_ts=%s addresses=%s", limit, since_ts, len(addresses))
     query = """
-    query GetTimelockEvents($limit: Int!, $sinceTs: Int!, $addresses: [String!]!) {
+    query GetTimelockEvents($limit: Int!, $sinceTs: Int!, $addresses: [String!]!, $chainIds: [Int!]!) {
       TimelockEvent(
         where: {
           timelockAddress: { _in: $addresses }
+          chainId: { _in: $chainIds }
           blockTimestamp: { _gt: $sinceTs }
         }
         order_by: { blockTimestamp: asc, blockNumber: asc, logIndex: asc }
@@ -215,7 +216,7 @@ def load_events(limit: int, since_ts: int, timelocks: list[TimelockConfig] | Non
       }
     }
     """
-    variables: dict = {"limit": limit, "sinceTs": since_ts, "addresses": addresses}
+    variables: dict = {"limit": limit, "sinceTs": since_ts, "addresses": addresses, "chainIds": chain_ids}
     return gql_request(query, variables)
 
 

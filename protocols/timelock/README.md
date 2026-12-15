@@ -89,15 +89,16 @@ Each alert also includes the AI summary and a "Full details" report link, genera
 
 ## GraphQL Schema
 
-The script queries the unified `TimelockEvent` type from the Envio indexer. The query fetches all timelock types (TimelockController, Aave, Compound, Lido, Maple) for monitored addresses.
+The script queries the unified `TimelockEvent` type from the Envio indexer. The query fetches all timelock types (TimelockController, Aave, Compound, Lido, Maple) for monitored addresses and chains.
 
 ### Query Structure
 
 ```graphql
-query GetTimelockEvents($limit: Int!, $sinceTs: Int!, $addresses: [String!]!) {
+query GetTimelockEvents($limit: Int!, $sinceTs: Int!, $addresses: [String!]!, $chainIds: [Int!]!) {
   TimelockEvent(
     where: {
       timelockAddress: { _in: $addresses }
+      chainId: { _in: $chainIds }
       blockTimestamp: { _gt: $sinceTs }
     }
     order_by: { blockTimestamp: asc, blockNumber: asc, logIndex: asc }
@@ -151,7 +152,7 @@ The `TimelockEvent` type includes fields that vary by timelock type:
 
 ## Monitored Timelocks
 
-The list of monitored timelocks (address, chain, protocol, label) is `TIMELOCK_LIST` in [`timelock_alerts.py`](./timelock_alerts.py).
+The list of monitored timelocks (address, chain, protocol, label) is `TIMELOCK_LIST` in [`timelock_alerts.py`](./timelock_alerts.py). The event alerts, stale-operation check, and subscriber use this list. Yearn timelock coverage includes Ethereum mainnet, Base, Arbitrum, and Katana.
 
 ## How to Add a New Timelock
 

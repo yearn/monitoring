@@ -95,7 +95,6 @@ CACHE_KEY_UNKNOWN_ALERT_PREFIX = "YEARN_INDEXER_UNKNOWN_ALERT_"
 # feeding a monitor.
 EXPECTED_CHAINS: tuple[Chain, ...] = (
     Chain.MAINNET,
-    Chain.POLYGON,
     Chain.BASE,
     Chain.ARBITRUM,
     Chain.KATANA,

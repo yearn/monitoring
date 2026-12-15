@@ -21,7 +21,6 @@ INDEXED_BLOCKS: dict[Chain, int] = {
     Chain.BASE: 49220190,
     Chain.MAINNET: 24150245,
     Chain.KATANA: 38465232,
-    Chain.POLYGON: 91016489,
     Chain.ARBITRUM: 488554295,
 }
 
@@ -83,7 +82,6 @@ def test_collect_freshness_computes_lag_and_sorts_by_chain(monkeypatch: pytest.M
     # Gnosis (100) and Berachain (80094) are indexed but unused here, so they drop out.
     assert [entry.chain for entry in result] == [
         Chain.MAINNET,
-        Chain.POLYGON,
         Chain.BASE,
         Chain.ARBITRUM,
         Chain.KATANA,
@@ -142,11 +140,11 @@ def test_is_stale_uses_threshold() -> None:
 def test_missing_chains_covers_absent_and_unsynced_chains(monkeypatch: pytest.MonkeyPatch) -> None:
     """A chain dropped from chain_metadata and one with no processed block both count."""
     monkeypatch.setattr(freshness, "fetch_block_timestamp", lambda chain, block: NOW - 60)
-    rows = _rows(omit=(Chain.KATANA,), zero_block=(Chain.POLYGON,))
+    rows = _rows(omit=(Chain.KATANA,), zero_block=(Chain.BASE,))
 
     missing = freshness.missing_chains(freshness.collect_freshness(rows, NOW))
 
-    assert missing == [Chain.POLYGON, Chain.KATANA]
+    assert missing == [Chain.BASE, Chain.KATANA]
 
 
 def test_build_alert_message_lists_lagging_and_missing_chains() -> None:

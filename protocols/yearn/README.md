@@ -355,7 +355,7 @@ For each configured Safe on each chain:
 
 ## Timelock Monitoring
 
-Yearn TimelockController contracts are monitored across 5 chains via the shared [timelock monitoring script](../timelock/README.md). Alerts are routed to the `YEARN` Telegram channel.
+Yearn TimelockController contracts are monitored across four chains via the shared [timelock monitoring script](../timelock/README.md). Alerts are routed to the `YEARN` Telegram channel.
 
 ### Monitored Addresses
 
@@ -366,10 +366,9 @@ All chains use the same contract address: `0x88ba032be87d5ef1fbe87336b7090767f36
 | Mainnet | [etherscan.io](https://etherscan.io/address/0x88ba032be87d5ef1fbe87336b7090767f367bf73) |
 | Base | [basescan.org](https://basescan.org/address/0x88ba032be87d5ef1fbe87336b7090767f367bf73) |
 | Arbitrum | [arbiscan.io](https://arbiscan.io/address/0x88ba032be87d5ef1fbe87336b7090767f367bf73) |
-| Polygon | [polygonscan.com](https://polygonscan.com/address/0x88ba032be87d5ef1fbe87336b7090767f367bf73) |
 | Katana | [katanascan.com](https://katanascan.com/address/0x88ba032be87d5ef1fbe87336b7090767f367bf73) |
 
-Optimism is not covered: Yearn does not use its timelock there, and the Envio indexer does not index it.
+Envio stopped indexing Polygon on December 14, 2026. [Indexer change](https://github.com/yearn/yearn-envio/pull/83)
 
 Separately, `yearn/check_timelock_delay.py` reads `getMinDelay()` on the same chains and sends a HIGH alert when it drops below 7 days. Like the event alerts, it goes to the public Yearn timelock topic (stored as `yearn`) and is mirrored to the internal chat (`TELEGRAM_CHAT_ID_YEARN_TIMELOCK_INTERNAL`, stored as `YEARN_TIMELOCK_INTERNAL`).
 
@@ -391,7 +390,7 @@ Step 2 is what makes the check trustworthy. Envio parks `chain_metadata.block_he
 
 Step 3 covers the inverse trap: an empty result set is not good news. If a chain drops out of the indexer's config, or comes back from a restart with no processed block, it simply stops appearing in `chain_metadata` — and a check that only looks at what it was given would report every remaining chain fresh while that chain's monitors sit blind. `EXPECTED_CHAINS` is therefore the authority on what must be present, and anything absent from it alerts.
 
-`EXPECTED_CHAINS` lists the chains whose indexed events feed monitors here (Mainnet, Polygon, Base, Arbitrum, Katana). It is deliberately spelled out rather than derived from the `Chain` enum, so adding an enum member for an unrelated protocol doesn't start alerting that the indexer is missing a chain it was never asked to index — **add a chain here when its events start feeding a monitor.** Optimism is deliberately absent: the indexer no longer covers it, so it must not be expected. Any other chain the indexer reports is one nothing here reads from; those are logged and skipped.
+`EXPECTED_CHAINS` lists the chains whose indexed events feed monitors here (Mainnet, Base, Arbitrum, and Katana). It is deliberately spelled out rather than derived from the `Chain` enum, so adding an enum member for an unrelated protocol doesn't start alerting that the indexer is missing a chain it was never asked to index — **add a chain here when its events start feeding a monitor.** The freshness check logs and skips any other chains the indexer reports.
 
 A chain whose block timestamp cannot be resolved has **unknown** lag, which is neither fresh nor stale: a broken provider is not a stale indexer, but it is not proof of a healthy one either. The raw `eth_getBlockByNumber` response is validated, so an RPC error, a `null` block (a provider that has not seen the block yet) or a malformed body produces a specific diagnostic rather than a generic exception. Those response-level failures are retried up to 3 times, moving to the next configured `PROVIDER_URL_<CHAIN>_<n>` between attempts; transport failures are not retried again because `make_request` has already cycled every provider. Provider URLs usually carry the API key, so logs reduce them to their host and alerts name only the exception type for a transport failure, leaving the per-provider detail in the logs. The other chains are checked regardless.
 
