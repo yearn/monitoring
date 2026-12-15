@@ -192,7 +192,8 @@ def test_withdraw_limit_alerts_below_threshold(monkeypatch: pytest.MonkeyPatch) 
     module.check_withdraw_limit(800_000, make_liquidity(module, 800_000, idle=9_800_000, ring_fenced=9_000_000))
 
     assert len(alerts) == 1
-    assert alerts[0].severity == module.AlertSeverity.MEDIUM
+    assert alerts[0].severity == module.AlertSeverity.HIGH
+    assert alerts[0].dispatch is False
     assert "Available withdraw limit: $800.00K" in alerts[0].message
     assert "threshold $1.00M" in alerts[0].message
     assert "Idle cash: $9.80M (9.80% of $100.00M TVL)" in alerts[0].message
@@ -931,7 +932,7 @@ def test_main_keeps_withdrawal_and_shutdown_alerts_when_liquidity_check_fails(
     client.eth.contract.return_value.functions.ringFencedLiquidity.return_value.call.assert_called_once_with(
         block_identifier=100
     )
-    assert [alert.severity.value for alert in alerts[:2]] == ["MEDIUM", "CRITICAL"]
+    assert [alert.severity.value for alert in alerts[:2]] == ["HIGH", "CRITICAL"]
     assert "Available withdraw limit: $800.00K" in alerts[0].message
     assert "USD3 Vault SHUTDOWN" in alerts[1].message
     if breakdown_reverts:

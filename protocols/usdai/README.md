@@ -48,7 +48,7 @@ The monitoring runner runs this monitor hourly (see `automation/jobs.yaml`).
 ## Cache Freshness
 
 The large-mint baseline expires after 3 hours and initializes from the next valid observation. Backing-invariant
-dedupe is re-armed after the same monitoring gap. Loan-principal history remains persistent so activity during an
+dedupe is re-armed after the same monitoring gap, and a lasting breach alerts again every 24 hours. Loan-principal history remains persistent so activity during an
 outage is still reported.
 
 ## Price Monitoring Scope

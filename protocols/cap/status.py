@@ -6,6 +6,7 @@ from typing import Any
 
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity, send_alert
+from utils.alert_reminder import mark_alert_sent, remind_if_due
 from utils.cache import cache_filename, get_last_value_for_key_from_file, write_last_value_to_file
 from utils.chains import Chain
 from utils.drawdown import peak_drawdown_dispatch_eligible
@@ -61,7 +62,7 @@ def _format_cusd(raw_value: int) -> str:
 
 
 def check_stcusd_backing(state: StcUsdState) -> None:
-    """Alert once while stcUSD lacks cUSD for accounted assets and locked profit.
+    """Alert while stcUSD lacks cUSD for accounted assets and locked profit, repeating every 6 hours.
 
     Args:
         state: Current stcUSD accounting values read from Mainnet.
@@ -76,7 +77,7 @@ def check_stcusd_backing(state: StcUsdState) -> None:
         has_deficit,
     )
 
-    if has_deficit and not previous_deficit:
+    if has_deficit:
         shortfall = required_backing - state.cusd_balance
         message = (
             "*stcUSD BACKING DEFICIT*\n"
@@ -86,7 +87,12 @@ def check_stcusd_backing(state: StcUsdState) -> None:
             f"Shortfall: {_format_cusd(shortfall)} cUSD\n"
             f"🔗 [stcUSD](https://etherscan.io/address/{STCUSD})"
         )
-        send_alert(Alert(AlertSeverity.CRITICAL, message, PROTOCOL))
+        alert = Alert(AlertSeverity.CRITICAL, message, PROTOCOL)
+        if previous_deficit:
+            remind_if_due(CACHE_KEY_STCUSD_BACKING_DEFICIT, alert)
+        else:
+            send_alert(alert)
+            mark_alert_sent(CACHE_KEY_STCUSD_BACKING_DEFICIT)
 
     if has_deficit != previous_deficit:
         write_last_value_to_file(cache_filename, CACHE_KEY_STCUSD_BACKING_DEFICIT, int(has_deficit))
