@@ -123,16 +123,17 @@ downloads go to `$CACHE_DIR/uv/` (`/srv/cache/uv/`) instead of `~`.
 Once the source, dependencies, and crontab are ready, the scheduler publishes
 the synced revision in `$CACHE_DIR/monitoring-code-revision`.
 `monitoring-code-restart.path` then triggers a restart of the running
-`monitoring.service`, `monitoring-api.service`, and
-`monitoring-timelock-subscriber.service`. An unchanged revision keeps the same
-marker. The scheduler has up to six minutes to finish in-flight jobs during
-shutdown. To inspect the restart, run
-`journalctl -u monitoring-code-restart.service`.
+`monitoring-api.service` and `monitoring-timelock-subscriber.service` — the two
+long-running processes that keep their old imports. An unchanged revision keeps
+the same marker. `monitoring.service` is deliberately not restarted: supercronic
+re-spawns every profile fresh against the on-disk tree, so it already runs the
+synced code, and stopping it would wait for in-flight jobs to drain (firing no
+ticks meanwhile) and then kill whatever was still running. To inspect the
+restart, run `journalctl -u monitoring-code-restart.service`.
 
 On an existing host, rerun `sudo bash /srv/monitoring/deploy/install.sh` once
-after this change lands. The installer loads the revised scheduler unit and
-enables the restart watcher. The first successful sync publishes the initial
-revision.
+after this change lands. The installer enables the restart watcher. The first
+successful sync publishes the initial revision.
 
 To rebuild dependencies by hand:
 

@@ -115,6 +115,7 @@ class TestRunProfileSuccess(unittest.TestCase):
             patch("automation.runner.git_sync.sync_to_remote_main", return_value=SyncResult(ok=True, output="")),
             patch("automation.runner.git_sync.sync_dependencies", return_value=SyncResult(ok=True, output="")),
             patch("automation.runner.crontab.refresh_live_crontab") as mock_refresh,
+            patch("automation.runner.git_sync.publish_synced_revision"),
             patch("automation.runner.run_with_graceful_timeout", return_value=_Result()),
         ):
             run_profile(profile, repo_root=Path("/srv/repo"), dry_run=False, send_digest=False)
@@ -132,10 +133,10 @@ class TestRunProfileSuccess(unittest.TestCase):
             ):
                 sync_repo(Path("/srv/repo"))
 
-            if schedule_state is None:
-                publish.assert_not_called()
-            else:
-                publish.assert_called_once_with(Path("/srv/repo"))
+                if schedule_state is None:
+                    publish.assert_not_called()
+                else:
+                    publish.assert_called_once_with(Path("/srv/repo"))
 
     def test_failed_sync_leaves_crontab_alone(self):
         profile = _profile([Task(name="x", script="x.py")], sync_before_run=True)
@@ -166,6 +167,7 @@ class TestRunProfileSuccess(unittest.TestCase):
                 "automation.runner.git_sync.sync_dependencies", return_value=SyncResult(ok=True, output="")
             ) as mock_deps,
             patch("automation.runner.crontab.refresh_live_crontab"),
+            patch("automation.runner.git_sync.publish_synced_revision"),
             patch("automation.runner.run_with_graceful_timeout", return_value=_Result()),
         ):
             run_profile(profile, repo_root=Path("/srv/repo"), dry_run=False, send_digest=False)

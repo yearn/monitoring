@@ -3,5 +3,11 @@ Description=Restart yearn monitoring services after a code sync
 
 [Service]
 Type=oneshot
+# Only these two hold code in memory. monitoring.service is deliberately absent:
+# supercronic re-execs `python -m automation run <profile>` against the on-disk tree
+# on every tick and reloads a rewritten crontab through -inotify, so it already runs
+# the synced code. Restarting it would instead stop the scheduler mid-profile — the
+# stop waits for every in-flight job to drain (no ticks fire meanwhile) and then
+# SIGKILLs whatever is still running, silently dropping that profile's checks.
 # The marker only requests this fixed action. No code from the checkout runs as root.
-ExecStart=/usr/bin/systemctl try-restart monitoring.service monitoring-api.service monitoring-timelock-subscriber.service
+ExecStart=/usr/bin/systemctl try-restart monitoring-api.service monitoring-timelock-subscriber.service

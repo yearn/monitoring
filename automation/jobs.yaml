@@ -132,7 +132,8 @@ profiles:
     # The sync also rewrites the live crontab when profiles or cadences change, and
     # a stale crontab calling a renamed profile still syncs (automation/__main__.py).
     # After the source, dependencies, and schedule are ready, the systemd restart
-    # watcher restarts the running monitoring services once per new revision.
+    # watcher restarts monitoring-api and the timelock subscriber once per new
+    # revision; this scheduler is left running, since each tick re-execs the synced code.
     # stables gets a tight timeout: a hang here would stall the code-sync heartbeat.
     sync_before_run: true
     tasks:
