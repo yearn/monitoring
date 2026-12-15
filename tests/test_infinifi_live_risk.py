@@ -3,8 +3,10 @@
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 from protocols.infinifi.common import SIUSD, WAD
-from protocols.infinifi.live_risk import LiveRiskConsumer, _waterfall_messages, build_risk_alert
+from protocols.infinifi.live_risk import LiveRiskConsumer, _publish, _waterfall_messages, build_risk_alert
 from protocols.infinifi.risk_stream import INFINIFI_RISK_STREAM, infinifi_risk_scope
 from protocols.timelock.event_subscriber import parse_streams
 from utils.alert import Alert, AlertSeverity
@@ -98,6 +100,30 @@ def test_siusd_pause_is_not_replayed_as_the_loss_waterfall(monkeypatch) -> None:
     assert "Loss" not in alert.message
     assert alert.dispatch is False
     client.get_contract.assert_not_called()
+
+
+def test_router_custody_title_has_no_emoji_in_telegram(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the live custody notification high severity with a plain title."""
+    event = _event(100, 4, "CallSuccess")
+    client = MagicMock()
+    client.eth.get_transaction_receipt.return_value = {"blockHash": bytes.fromhex(f"{100:064x}"), "logs": []}
+    monkeypatch.setattr("protocols.infinifi.live_risk.ChainManager.get_client", lambda _chain: client)
+    log = {"event": "CallSuccess", "blockNumber": 100, "transactionHash": b"\x01" * 32}
+    monkeypatch.setattr("protocols.infinifi.live_risk.indexed_log", lambda *_args: log)
+    monkeypatch.setattr("protocols.infinifi.escrow.router_movements", lambda *_args: ["Sent 600,000 USDC"])
+    telegram = MagicMock(return_value=True)
+    monkeypatch.setattr("utils.alert.send_telegram_message", telegram)
+
+    alert = build_risk_alert(event)
+
+    assert alert is not None
+    assert _publish(alert, "production")
+    message, channel, silent, _plain_text = telegram.call_args.args
+    assert message.splitlines()[0] == "*Infinifi Escrow Router Custody*"
+    assert message.endswith("Observed at block inclusion. Finality pending.")
+    assert channel == "infinifi"
+    assert silent is False
+    assert telegram.call_args.kwargs["severity"] == "HIGH"
 
 
 def test_waterfall_ignores_zero_vault_loss_and_checks_emitter() -> None:

@@ -5,6 +5,7 @@ import json
 import sqlite3
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 from eth_utils import keccak, to_checksum_address
@@ -173,7 +174,7 @@ def build_risk_alert(event: dict[str, Any]) -> Alert | None:
     if name in escrow._CASH_EVENTS:
         log = indexed_log(client, receipt, event, escrow._ESCROW_ABI)
         if alert := escrow.build_custody_alert(client, address, log, receipt):
-            return Alert(alert.severity, f"{alert.message}\n\n{_INCLUSION_NOTE}", "infinifi", dispatch=False)
+            return replace(alert, message=f"{alert.message}\n\n{_INCLUSION_NOTE}", dispatch=False)
         return None
     if name == "UnwindingStarted":
         if address != UNWINDING_MODULE:
