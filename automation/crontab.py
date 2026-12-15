@@ -63,7 +63,7 @@ def render_crontab(config: JobsConfig) -> str:
     return "\n".join(lines) + "\n"
 
 
-def refresh_live_crontab(config_path: Path | None = None) -> bool:
+def refresh_live_crontab(config_path: Path | None = None) -> bool | None:
     """Rewrite the live crontab if jobs.yaml now renders differently.
 
     Best-effort and never raises: a malformed jobs.yaml or an unwritable file is logged,
@@ -73,18 +73,18 @@ def refresh_live_crontab(config_path: Path | None = None) -> bool:
         config_path: jobs.yaml to render from (defaults to `automation/jobs.yaml`).
 
     Returns:
-        True when the live crontab was rewritten.
+        True when rewritten, False when already current, or None when unavailable.
     """
     live = os.environ.get(CRONTAB_PATH_ENV)
     if not live:
-        return False
+        return None
     live_path = Path(live)
 
     try:
         rendered = render_crontab(load_jobs_config(config_path))
     except JobsConfigError as exc:
         logger.error("crontab refresh skipped, jobs.yaml is invalid (keeping current schedule): %s", exc)
-        return False
+        return None
 
     try:
         current = live_path.read_text() if live_path.exists() else ""
@@ -94,7 +94,7 @@ def refresh_live_crontab(config_path: Path | None = None) -> bool:
         live_path.write_text(rendered)
     except OSError as exc:
         logger.error("crontab refresh failed to write %s: %s", live_path, exc)
-        return False
+        return None
 
     logger.warning("jobs.yaml schedule changed; rewrote %s for supercronic to reload:\n%s", live_path, rendered)
     return True

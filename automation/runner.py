@@ -211,7 +211,9 @@ def sync_repo(repo_root: Path) -> None:
         # A no-op sync only prints "Resolved/Checked N packages"; log the real changes.
         logger.info("pre-run uv sync updated the venv: %s", deps.output)
 
-    crontab.refresh_live_crontab(repo_root / "automation" / "jobs.yaml")
+    schedule_ready = crontab.refresh_live_crontab(repo_root / "automation" / "jobs.yaml") is not None
+    if deps.ok and schedule_ready:
+        git_sync.publish_synced_revision(repo_root)
 
 
 def _run_task(task: Task, *, profile: Profile, repo_root: Path, dry_run: bool) -> TaskResult:

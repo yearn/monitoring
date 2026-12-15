@@ -131,8 +131,9 @@ profiles:
     # Tracked local edits are intentionally discarded in favor of reviewed main.
     # The sync also rewrites the live crontab when profiles or cadences change, and
     # a stale crontab calling a renamed profile still syncs (automation/__main__.py).
-    # The sync also runs `uv sync --frozen --extra ai`, so dependency changes land
-    # with the code (a running monitoring-api still needs a restart to pick them up).
+    # After the source, dependencies, and schedule are ready, the systemd restart
+    # watcher restarts monitoring-api and the timelock subscriber once per new
+    # revision; this scheduler is left running, since each tick re-execs the synced code.
     # stables gets a tight timeout: a hang here would stall the code-sync heartbeat.
     sync_before_run: true
     tasks:
