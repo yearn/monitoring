@@ -12,8 +12,10 @@ them into deduplicated notices on a ``Notifier``:
 - a daily report summary.
 
 New events and changed rows go to the event notifier, which is the errors chat
-unless a subscriber event group is configured. Everything else is an operational
-diagnostic and always goes to the errors chat.
+unless a subscriber event group is configured. WebSocket outages, stalled heads,
+and reconcile failure streaks are indexer problems and go to the health notifier,
+which is the errors chat unless the Envio chat is configured. WS misses and the
+daily summary always go to the errors chat.
 
 Hooks that read the inbox run their queries in a thread; posting never blocks.
 """
@@ -65,9 +67,11 @@ class PilotNotices:
         now: Callable[[], float] = time.time,
         *,
         event_notifier: Notifier | None = None,
+        health_notifier: Notifier | None = None,
     ) -> None:
         self.notifier = notifier
         self.event_notifier = event_notifier or notifier
+        self.health_notifier = health_notifier or notifier
         self.inbox = inbox
         self.stream = inbox.stream
         self.labels = labels
@@ -79,6 +83,19 @@ class PilotNotices:
         self.reconcile_failure_notified = False
         self.now = now
         self.baseline: float | None = None
+
+    def notifiers(self) -> list[tuple[str, Notifier]]:
+        """Return each distinct notifier once, with the name of the task that drains it."""
+        named = (
+            ("notifier", self.notifier),
+            ("event_notifier", self.event_notifier),
+            ("health_notifier", self.health_notifier),
+        )
+        distinct: list[tuple[str, Notifier]] = []
+        for name, notifier in named:
+            if all(notifier is not seen for _name, seen in distinct):
+                distinct.append((name, notifier))
+        return distinct
 
     # ── events ────────────────────────────────────────────────────────
 
@@ -156,14 +173,14 @@ class PilotNotices:
 
         if report.ok:
             if self.reconcile_failure_notified:
-                self.notifier.post(messages.format_reconcile_recovered(self.reconcile_failures))
+                self.health_notifier.post(messages.format_reconcile_recovered(self.reconcile_failures))
             self.reconcile_failures = 0
             self.reconcile_failure_notified = False
             return
         self.reconcile_failures += 1
         if self.reconcile_failures >= self.config.reconcile_failures and not self.reconcile_failure_notified:
             error = report.error or "; ".join(f"chain {c.chain_id}: {c.error}" for c in report.chains if c.error)
-            self.notifier.post(messages.format_reconcile_failing(self.reconcile_failures, error))
+            self.health_notifier.post(messages.format_reconcile_failing(self.reconcile_failures, error))
             self.reconcile_failure_notified = True
 
     # ── WebSocket ─────────────────────────────────────────────────────
@@ -177,7 +194,7 @@ class PilotNotices:
     def ws_connected(self, now: float) -> None:
         """End an outage; post the recovery if its start was announced."""
         if self.ws_down_notified and self.ws_down_since is not None:
-            self.notifier.post(messages.format_ws_up(now - self.ws_down_since))
+            self.health_notifier.post(messages.format_ws_up(now - self.ws_down_since))
         self.ws_down_since = None
         self.ws_down_notified = False
 
@@ -186,7 +203,7 @@ class PilotNotices:
         if self.ws_down_since is None or self.ws_down_notified:
             return
         if now - self.ws_down_since >= self.config.ws_down_seconds:
-            self.notifier.post(messages.format_ws_down(now - self.ws_down_since, self.ws_last_error))
+            self.health_notifier.post(messages.format_ws_down(now - self.ws_down_since, self.ws_last_error))
             self.ws_down_notified = True
 
     # ── heartbeat ─────────────────────────────────────────────────────
@@ -194,9 +211,9 @@ class PilotNotices:
     def stall_changed(self, chain_id: int, stalled: bool, head: int, age: float) -> None:
         """Announce a chain's indexed head stalling or advancing again."""
         if stalled:
-            self.notifier.post(messages.format_stalled(chain_id, head, age))
+            self.health_notifier.post(messages.format_stalled(chain_id, head, age))
         else:
-            self.notifier.post(messages.format_unstalled(chain_id))
+            self.health_notifier.post(messages.format_unstalled(chain_id))
 
     async def maybe_daily_summary(self, now: float) -> None:
         """Post the report summary once per ``summary_interval``, surviving restarts."""

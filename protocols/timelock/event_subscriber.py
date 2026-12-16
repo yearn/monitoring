@@ -49,7 +49,7 @@ from utils.logger import get_logger
 from utils.subscriber.envio import SharedChainHeads, http_poster
 from utils.subscriber.inbox import EventInbox
 from utils.subscriber.notices import PilotNotices
-from utils.subscriber.notifier import NOTIFY_MODES, build_event_notifier, build_notifier
+from utils.subscriber.notifier import NOTIFY_MODES, build_event_notifier, build_health_notifier, build_notifier
 from utils.subscriber.reconcile import ReconcileConfig, reconcile_all
 from utils.subscriber.report import build_report, format_report, report_to_json
 from utils.subscriber.stream import EventStream, StreamScope
@@ -133,8 +133,16 @@ def cmd_run(args: argparse.Namespace) -> None:
         notice_destination = "off"
         if notifier is not None:
             event_notifier = build_event_notifier(stream.name)
-            notices = PilotNotices(notifier, inbox, scope.labels, event_notifier=event_notifier)
-            notice_destination = "event group and errors chat" if event_notifier is not None else "errors chat"
+            health_notifier = build_health_notifier(stream.name)
+            notices = PilotNotices(
+                notifier, inbox, scope.labels, event_notifier=event_notifier, health_notifier=health_notifier
+            )
+            destinations = [
+                name
+                for name, used in (("event group", event_notifier), ("Envio chat", health_notifier))
+                if used is not None
+            ]
+            notice_destination = " and ".join([*destinations, "errors chat"])
         consumer = None
         if stream is MORPHO_GOVERNANCE_STREAM:
             check_daily_governance_cache()

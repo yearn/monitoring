@@ -12,9 +12,13 @@ from functools import partial
 
 from utils.logger import get_logger
 from utils.telegram import (
+    ENVIO_CHANNEL,
+    ERROR_CHANNEL,
     MAX_MESSAGE_LENGTH,
     channel_configured,
     error_channel_configured,
+    resolve_channel,
+    send_envio_error_message,
     send_error_message,
     send_telegram_message,
 )
@@ -73,6 +77,24 @@ def send_to_event_chat(text: str, label: str) -> None:
         return
     _logger.warning("subscriber event group did not take a notice (%s); using the errors chat", reason)
     send_to_errors_chat(f"{text}{_SEPARATOR}(Event group unavailable: {reason})", label)
+
+
+def send_to_envio_chat(text: str, label: str) -> None:
+    """Send an indexer-health notice to the Envio chat, or to the errors chat if that fails.
+
+    WebSocket outages, stalled heads, and failing reconciliation are indexer problems,
+    so they join the scheduled jobs' Envio failures in one chat.
+
+    Args:
+        text: Notice text, without the label.
+        label: Stream label from ``notice_label``.
+    """
+    try:
+        send_envio_error_message(text, label, source=label.replace("-", "_"), alert_protocol=ALERT_PROTOCOL)
+    except Exception as error:  # noqa: BLE001 - any failure falls back instead of losing the notice
+        reason = str(error)[:_MAX_REASON_CHARS]
+        _logger.warning("Envio chat did not take a subscriber notice (%s); using the errors chat", reason)
+        send_to_errors_chat(f"{text}{_SEPARATOR}(Envio chat unavailable: {reason})", label)
 
 
 class Notifier:
@@ -152,3 +174,17 @@ def build_event_notifier(stream_name: str) -> Notifier | None:
     if not channel_configured(EVENT_CHANNEL):
         return None
     return Notifier(send=partial(send_to_event_chat, label=notice_label(stream_name)))
+
+
+def build_health_notifier(stream_name: str) -> Notifier | None:
+    """Create a separate sender for indexer-health notices when the Envio chat is configured.
+
+    Args:
+        stream_name: Stream whose label prefixes each notice.
+
+    Returns:
+        A notifier for the Envio chat, or None so these notices stay in the errors chat.
+    """
+    if resolve_channel(ENVIO_CHANNEL, ERROR_CHANNEL) != ENVIO_CHANNEL:
+        return None
+    return Notifier(send=partial(send_to_envio_chat, label=notice_label(stream_name)))
