@@ -69,6 +69,72 @@ def test_retry_restart_grouping_and_reorg(tmp_path: Path, monkeypatch) -> None:
     assert sender.call_count == 3
 
 
+def _production_consumer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, build, sender) -> tuple:
+    monkeypatch.setenv("INFINIFI_LIVE_DELIVERY", "production")
+    monkeypatch.setenv("INFINIFI_EVENT_START_BLOCK", "100")
+    monkeypatch.setenv("INFINIFI_LIVE_FROM_BLOCK", "100")
+    monkeypatch.setattr("protocols.infinifi.common.send_error_message", MagicMock())
+    inbox = EventInbox(INFINIFI_RISK_STREAM, str(tmp_path / "inbox.db"))
+    return inbox, LiveRiskConsumer(inbox, "production", build, sender, now=lambda: 1200.0)
+
+
+@pytest.mark.parametrize(("custody_chat_works", "expected_channel"), [(True, "infinifi_custody"), (False, "")])
+def test_reorg_correction_goes_to_the_chat_that_took_the_alert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, custody_chat_works: bool, expected_channel: str
+) -> None:
+    """The correction follows the alert, including when the custody chat rejected it."""
+    alert = Alert(AlertSeverity.HIGH, "moved", "infinifi", channel="infinifi_custody", dispatch=False)
+    sent: list[tuple[str, str]] = []
+
+    def sender(candidate: Alert, _mode: str) -> bool:
+        if candidate.channel and not custody_chat_works:
+            raise RuntimeError("Forbidden: bot is not a member of the chat")
+        sent.append((candidate.channel, candidate.message.splitlines()[0]))
+        return True
+
+    inbox, consumer = _production_consumer(tmp_path, monkeypatch, MagicMock(return_value=alert), sender)
+    inbox.observe([_event(100, 1, "CallSuccess")], SOURCE_WS, 1200.0)
+
+    # A rejected custody chat does not leave the event pending: the group takes the alert.
+    assert consumer.process_once() == 1
+    assert sent == [(expected_channel, "moved")]
+
+    inbox.mark_missing(1, 100, 100, set(), SOURCE_HTTP, 1200.0)
+    consumer.process_once()
+    assert sent[1] == (expected_channel, "⚠️ *InfiniFi live alert correction*")
+    assert len(sent) == 2
+
+
+def test_decision_table_from_before_the_channel_column_is_migrated(tmp_path: Path, monkeypatch) -> None:
+    """An existing production inbox keeps its decisions; their corrections go to the group."""
+    inbox = EventInbox(INFINIFI_RISK_STREAM, str(tmp_path / "inbox.db"))
+    with inbox._connect(write=True) as conn:
+        conn.execute(
+            """
+            CREATE TABLE infinifi_live_decisions (
+              block_hash TEXT NOT NULL, transaction_hash TEXT NOT NULL, event_group TEXT NOT NULL,
+              mode TEXT NOT NULL, event_id TEXT NOT NULL, decided_at REAL NOT NULL, sent INTEGER NOT NULL,
+              corrected INTEGER NOT NULL DEFAULT 0,
+              PRIMARY KEY (block_hash, transaction_hash, event_group, mode)
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO infinifi_live_decisions VALUES ('0xaa', '0xbb', 'waterfall', 'production', '1_100_1', 1.0, 1, 0)"
+        )
+    monkeypatch.setenv("INFINIFI_LIVE_DELIVERY", "production")
+    monkeypatch.setenv("INFINIFI_EVENT_START_BLOCK", "100")
+    monkeypatch.setenv("INFINIFI_LIVE_FROM_BLOCK", "100")
+
+    for _restart in range(2):  # the migration must be safe to run on every start
+        LiveRiskConsumer(inbox, "production", MagicMock(), MagicMock(), now=lambda: 1200.0)
+
+    with inbox._connect() as conn:
+        (row,) = conn.execute("SELECT * FROM infinifi_live_decisions").fetchall()
+    assert row["channel"] == ""
+    assert row["sent"] == 1
+
+
 def test_non_alert_event_is_not_a_waterfall(monkeypatch) -> None:
     """An indexed log outside the alert set must not read a receipt or page the waterfall."""
 

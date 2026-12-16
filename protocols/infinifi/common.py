@@ -7,13 +7,21 @@ liquidity sum rather than priced as if it were.
 """
 
 import os
+from collections.abc import Callable
+from dataclasses import replace
 from decimal import Decimal
 
 from eth_utils import to_checksum_address
 
 from utils.alert import Alert, send_alert
+from utils.logger import get_logger
+from utils.telegram import send_error_message
+
+logger = get_logger("infinifi.common")
 
 EXPLORER = "https://etherscan.io"
+# Keeps a Telegram error readable in the errors-chat note about a skipped dedicated chat.
+_MAX_REASON_CHARS = 200
 WAD = 10**18
 
 # Asset tokens whose unit is treated as one dollar.
@@ -147,7 +155,50 @@ def live_event_cutover_block() -> int | None:
     return value
 
 
+def deliver_with_fallback(alert: Alert, send: Callable[[Alert], bool] | None = None) -> Alert | None:
+    """Send ``alert``, using the protocol group when its dedicated chat does not take it.
+
+    A dedicated chat, such as the custody chat, is a second place a send can fail:
+    the bot may not be in it, or its id may be wrong. That must not hold back the
+    alert, or the checks queued behind it in the same run. The protocol group is
+    where the alert went before the dedicated chat existed, and the errors chat is
+    told why the dedicated chat was skipped.
+
+    Args:
+        alert: Alert to send.
+        send: Sender returning True once Telegram accepted the message. Defaults to
+            ``send_alert``.
+
+    Returns:
+        The alert as delivered, with its channel cleared when the protocol group
+        took it, or None when Telegram skipped it.
+    """
+    send = send or send_alert
+    if alert.channel and alert.channel != alert.protocol:
+        try:
+            if send(alert):
+                return alert
+            reason = "the send was skipped"
+        except Exception as error:  # noqa: BLE001 - any failure falls back to the protocol group
+            reason = str(error)[:_MAX_REASON_CHARS]
+        logger.warning("%s chat did not take an alert (%s); using the %s group", alert.channel, reason, alert.protocol)
+        try:
+            send_error_message(
+                f"Infinifi {alert.channel} chat did not take an alert ({reason}). "
+                f"It was sent to the {alert.protocol} group instead.",
+                alert.protocol,
+            )
+        except Exception:  # noqa: BLE001 - the note is best-effort; the alert still has to go out
+            logger.warning("Could not report the skipped %s chat", alert.channel, exc_info=True)
+        alert = replace(alert, channel="")
+    return alert if send(alert) else None
+
+
 def require_delivery(alert: Alert) -> None:
-    """Leave the notification pending when Telegram skips delivery."""
-    if not send_alert(alert):
+    """Leave the notification pending when Telegram skips delivery.
+
+    Raises:
+        RuntimeError: Neither the alert's dedicated chat nor the protocol group took it.
+    """
+    if deliver_with_fallback(alert) is None:
         raise RuntimeError("Telegram skipped the InfiniFi alert")

@@ -445,10 +445,11 @@ variables from `/etc/monitoring/.env` and restart the same two units. Do this on
 the summaries have read correctly for real redemptions, subscriptions, and cash
 returns. Nothing is replayed: the change only affects alerts sent after the restart.
 
-There is no fallback while the chat is configured. If Telegram rejects a send, for
-example because the bot is not in the chat, the hourly job reports the failure to
-the errors chat and retries on its next run, and the live consumer retries with
-backoff and shows the event as pending in `health`. The alert is delayed, not lost.
+If Telegram rejects a send to the custody chat, for example because the bot is not
+in it, the alert goes to the InfiniFi group instead and the errors chat gets a note
+with the reason. A broken custody chat therefore never holds back an alert or the
+checks that run after it. A reorg correction is sent to whichever chat took the
+original alert.
 
 
 ### Controlled recovery tests

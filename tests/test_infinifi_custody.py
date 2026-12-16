@@ -3,7 +3,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from protocols.infinifi import access, custody
+from protocols.infinifi import access, common, custody
 from protocols.infinifi.access import role_hash, role_label, role_severity
 from protocols.infinifi.common import CORE, GATEWAY, SIUSD
 from protocols.infinifi.custody import RouterToken
@@ -16,7 +16,7 @@ from protocols.infinifi.escrow import (
 )
 from protocols.infinifi.live_risk import build_risk_alert
 from protocols.infinifi.redemptions import queue_message
-from utils.alert import AlertSeverity
+from utils.alert import Alert, AlertSeverity
 
 ESCROW = "0x7912Eaff92B2f5Bc64Cdd21C76d79FFC12eA855E"
 NOW = 1_700_000_000
@@ -395,3 +395,110 @@ def test_a_lagging_index_defers_the_backstop_instead_of_paging(monkeypatch: pyte
     deliver.assert_not_called()
     assert state[f"infinifi_escrow_balance_{router.lower()}_{token.lower()}"] == "10000"
     assert state[f"infinifi_escrow_balance_{router.lower()}_{token.lower()}_block"] == 100
+
+
+def _custody_alert() -> Alert:
+    return Alert(AlertSeverity.HIGH, "moved", "infinifi", channel=custody.CUSTODY_CHANNEL, dispatch=False)
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("Forbidden: bot is not a member of the chat"), False])
+def test_rejected_custody_chat_falls_back_to_the_protocol_group(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception | bool
+) -> None:
+    """A custody chat that raises or skips must not hold the alert back."""
+    attempts: list[str] = []
+
+    def send(alert: Alert) -> bool:
+        attempts.append(alert.channel)
+        if not alert.channel:
+            return True
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
+
+    note = MagicMock()
+    monkeypatch.setattr(common, "send_error_message", note)
+
+    delivered = common.deliver_with_fallback(_custody_alert(), send)
+
+    assert attempts == [custody.CUSTODY_CHANNEL, ""]
+    assert delivered is not None
+    assert delivered.channel == ""
+    assert delivered.message == "moved"
+    note.assert_called_once()
+    assert "infinifi_custody chat did not take an alert" in note.call_args.args[0]
+    assert note.call_args.args[1] == "infinifi"
+
+
+def test_accepted_custody_chat_is_used_once_and_stays_quiet(monkeypatch: pytest.MonkeyPatch) -> None:
+    note = MagicMock()
+    monkeypatch.setattr(common, "send_error_message", note)
+    send = MagicMock(return_value=True)
+
+    delivered = common.deliver_with_fallback(_custody_alert(), send)
+
+    assert delivered is not None
+    assert delivered.channel == custody.CUSTODY_CHANNEL
+    send.assert_called_once()
+    note.assert_not_called()
+
+
+def test_alert_without_a_dedicated_chat_is_sent_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    note = MagicMock()
+    monkeypatch.setattr(common, "send_error_message", note)
+    send = MagicMock(return_value=False)
+    plain = Alert(AlertSeverity.MEDIUM, "stale", "infinifi")
+
+    assert common.deliver_with_fallback(plain, send) is None
+    send.assert_called_once_with(plain)
+    note.assert_not_called()
+
+
+def test_fallback_survives_a_failing_errors_chat_and_a_failing_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The errors-chat note is best-effort, and a group that also fails leaves the alert pending."""
+    monkeypatch.setattr(common, "send_error_message", MagicMock(side_effect=RuntimeError("errors chat down")))
+    monkeypatch.setattr(common, "send_alert", lambda alert: not alert.channel)
+    common.require_delivery(_custody_alert())
+
+    monkeypatch.setattr(common, "send_alert", lambda _alert: False)
+    with pytest.raises(RuntimeError, match="Telegram skipped"):
+        common.require_delivery(_custody_alert())
+
+
+def test_rejected_custody_chat_does_not_stop_the_hourly_escrow_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stale-book checks and the cursor must not wait on the custody chat."""
+    from protocols.infinifi import escrow
+    from protocols.infinifi.junior import EscrowBook
+
+    other = "0x88026cd3A7f9Ea4232db0Bc77dAEeeDe3e79C927"
+    state: dict[str, object] = {
+        f"infinifi_escrow_events_{ESCROW.lower()}": 150,
+        f"infinifi_escrow_events_{other.lower()}": 150,
+    }
+    monkeypatch.setattr(escrow, "book_reports", lambda *_: ({ESCROW: NOW, other: NOW}, True))
+    monkeypatch.setattr(escrow, "live_event_cutover_block", lambda: None)
+    monkeypatch.setattr(escrow, "get_fresh_last_value_for_key_from_file", lambda *_: 0)
+    monkeypatch.setattr(escrow, "get_last_value_for_key_from_file", lambda _f, key: state.get(key, 0))
+    monkeypatch.setattr(
+        escrow, "write_last_value_with_timestamp_to_file", lambda _f, key, value: state.__setitem__(key, value)
+    )
+    monkeypatch.setattr(escrow, "indexed_logs", lambda *_: [{"event": "CallSuccess", "transactionHash": b"\x01" * 32}])
+    monkeypatch.setattr(escrow, "build_custody_alert", lambda *_: _custody_alert())
+    monkeypatch.setattr(common, "send_error_message", MagicMock())
+    delivered: list[str] = []
+
+    def send(alert: Alert) -> bool:
+        if alert.channel:
+            raise RuntimeError("Forbidden: bot is not a member of the chat")
+        delivered.append(alert.message)
+        return True
+
+    monkeypatch.setattr(common, "send_alert", send)
+
+    books = [EscrowBook(CORE, ESCROW, Decimal(10)), EscrowBook(GATEWAY, other, Decimal(10))]
+    escrow.check_escrow_books(MagicMock(), 200, NOW, books)
+
+    # Both escrows were scanned, both alerts reached the protocol group, both cursors moved.
+    assert delivered == ["moved", "moved"]
+    assert state[f"infinifi_escrow_events_{ESCROW.lower()}"] == 200
+    assert state[f"infinifi_escrow_events_{other.lower()}"] == 200
