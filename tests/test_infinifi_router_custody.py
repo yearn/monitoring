@@ -389,6 +389,12 @@ def test_custody_alerts_use_their_own_chat_when_one_is_configured(monkeypatch: p
     assert alert.protocol == "infinifi"
 
 
+def test_a_topic_id_selects_the_custody_chat_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A topic in the shared topics group works like a standalone chat id."""
+    monkeypatch.setenv("TELEGRAM_TOPIC_ID_INFINIFI_CUSTODY", "42")
+    assert custody.custody_channel() == custody.CUSTODY_CHANNEL
+
+
 def test_the_farm_leg_is_not_counted_as_value_leaving() -> None:
     """Cash going back to the router's own farm stays inside InfiniFi."""
     chain = _cash_return_chain()

@@ -26,6 +26,7 @@ issuer venue missing from :data:`KNOWN_COUNTERPARTIES` pages as an unknown
 address until it is added, which is the safe direction to fail.
 """
 
+import os
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 
@@ -55,8 +56,8 @@ PROTOCOL = "infinifi"
 logger = get_logger(f"{PROTOCOL}.custody")
 
 # New custody summaries land in their own chat while the wording is verified, then
-# the chat id is removed and they join the protocol's own group. An unset chat id
-# falls back to that group rather than dropping the alert.
+# the chat or topic id is removed and they join the protocol's own group. With
+# neither set they go to that group rather than being dropped.
 CUSTODY_CHANNEL = "infinifi_custody"
 
 MAX_ALLOWANCE = 2**256 - 1
@@ -208,7 +209,14 @@ def checksum(value: str) -> str:
 
 
 def custody_channel() -> str:
-    """Return the chat the custody summaries go to, falling back to the protocol group."""
+    """Return the chat the custody summaries go to, falling back to the protocol group.
+
+    ``send_telegram_message`` routes to a topic before a chat id, so either
+    ``TELEGRAM_TOPIC_ID_INFINIFI_CUSTODY`` or ``TELEGRAM_CHAT_ID_INFINIFI_CUSTODY``
+    selects the custody chat.
+    """
+    if os.getenv(f"TELEGRAM_TOPIC_ID_{CUSTODY_CHANNEL.upper()}"):
+        return CUSTODY_CHANNEL
     return resolve_channel(CUSTODY_CHANNEL, PROTOCOL)
 
 

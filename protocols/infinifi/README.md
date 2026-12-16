@@ -221,8 +221,10 @@ sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
   to fail. Emergency dispatch is disabled throughout.
 
   While the wording is being verified these summaries go to their own chat,
-  `TELEGRAM_CHAT_ID_INFINIFI_CUSTODY`. With that chat id unset they fall back to
-  the protocol's own group.
+  `TELEGRAM_CHAT_ID_INFINIFI_CUSTODY` (or `TELEGRAM_TOPIC_ID_INFINIFI_CUSTODY` for a
+  topic in the shared topics group). With neither set they go to the protocol's own
+  group. Setup and the switch to the protocol group are in the
+  [runbook](../../deploy/runbook.md#infinifi-custody-chat).
 - **Whitelist changes**: HIGH, with their own alert, since they change what a
   router may call rather than what it moved.
 - **Position-token backstop**: the hourly balance check reports only the part of
