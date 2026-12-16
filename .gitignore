@@ -49,7 +49,11 @@ selector-cache.txt
 
 # File-backed disk caches (utils/disk_cache.py)
 source-cache/
+source-cache-v*/
 label-cache/
+label-api-backoff/
+sourcify-layout-v*/
+wavey-upgrade-diffs-v*/
 
 # SQLite state (alerts + migrated monitor state); resolved under CACHE_DIR
 monitoring.db

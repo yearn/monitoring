@@ -30,6 +30,7 @@ from protocols.infinifi.common import (
     view,
 )
 from utils.alert import Alert, AlertSeverity, send_alert
+from utils.alert_reminder import mark_alert_sent, remind_if_due
 from utils.cache import (
     HOURLY_CACHE_STALE_AFTER_SECONDS,
     cache_filename,
@@ -269,7 +270,7 @@ def _refresh_stored(key: str) -> None:
 
 
 def _raise_latched(key: str, dispatch_key: str, breached: bool, alert: Alert | None = None) -> bool:
-    """Alert once per breach. A skipped send keeps the same emergency id."""
+    """Alert per breach, then remind while it lasts. A skipped first send keeps the same emergency id."""
     last = int(get_fresh_last_value_for_key_from_file(cache_filename, key, HOURLY_CACHE_STALE_AFTER_SECONDS))
     latched = breached
     if breached and last == 0:
@@ -287,6 +288,9 @@ def _raise_latched(key: str, dispatch_key: str, breached: bool, alert: Alert | N
         )
         if latched:
             _clear_dispatch_id(dispatch_key)
+            mark_alert_sent(key)
+    elif breached and alert is not None:
+        remind_if_due(key, alert)
     elif not breached:
         _clear_dispatch_id(dispatch_key)
     write_last_value_with_timestamp_to_file(cache_filename, key, 1 if latched else 0)
@@ -302,12 +306,13 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
     leaves that latch open and retries with the same emergency id, so a failed
     delivery does not open a second withdrawal after the destination cooldown.
     The 5%-of-TVL line alerts once the
-    breach has been observed for seven days of readings at most three hours apart,
-    and stays quiet until liquidity recovers. A longer gap restarts that clock.
-    It does not emergency-dispatch: a week of thin liquidity is a reassessment,
-    not a confirmed loss. An unpriced farm makes the liquidity figure a lower
-    bound, so a low reading is not dispatched and does not latch; a healthy
-    lower bound still clears an open coverage breach.
+    breach has been observed for seven days of readings at most three hours apart.
+    A longer gap restarts that clock. It does not emergency-dispatch: a week of
+    thin liquidity is a reassessment, not a confirmed loss. While a breach lasts,
+    HIGH repeats every 24 hours and CRITICAL every 6, without dispatching. An
+    unpriced farm makes the liquidity figure a lower bound, so a low reading is not
+    dispatched and does not latch; a healthy lower bound still clears an open
+    coverage breach.
 
     Args:
         snapshot: Liquidity, free supply, and TVL from one block.
@@ -350,6 +355,8 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
                 and breached
             ):
                 write_last_value_with_timestamp_to_file(cache_filename, _COVERAGE_KEY, 1)
+                # The CRITICAL alert and its reminders cover this line too.
+                mark_alert_sent(_COVERAGE_KEY)
                 _clear_dispatch_id(_COVERAGE_DISPATCH_KEY)
         else:
             _raise_latched(
@@ -378,6 +385,11 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
         since = now
     write_last_value_with_timestamp_to_file(cache_filename, _TVL_SINCE_KEY, since)
     write_last_value_with_timestamp_to_file(cache_filename, _TVL_SEEN_KEY, now)
-    if now - since >= TVL_RATIO_DURATION_SECONDS and alerted == 0:
-        if send_alert(Alert(AlertSeverity.HIGH, _tvl_message(snapshot, since), PROTOCOL, dispatch=False)):
-            write_last_value_with_timestamp_to_file(cache_filename, _TVL_BREACH_KEY, 1)
+    alert = Alert(AlertSeverity.HIGH, _tvl_message(snapshot, since), PROTOCOL, dispatch=False)
+    if now - since < TVL_RATIO_DURATION_SECONDS:
+        return
+    if alerted:
+        remind_if_due(_TVL_BREACH_KEY, alert)
+    elif send_alert(alert):
+        write_last_value_with_timestamp_to_file(cache_filename, _TVL_BREACH_KEY, 1)
+        mark_alert_sent(_TVL_BREACH_KEY)

@@ -20,6 +20,7 @@ from web3 import Web3
 
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity, send_alert
+from utils.alert_reminder import mark_alert_sent, remind_if_due
 from utils.cache import cache_filename, get_last_value_for_key_from_file, write_last_value_to_file
 from utils.chains import Chain
 from utils.defillama import fetch_prices
@@ -280,19 +281,23 @@ def _alert_on_change(key: str, fingerprint: str, alert: Alert) -> None:
 
     Unlike a plain boolean latch this re-fires when the *contents* of a condition
     change (a second reserve-gate field is tampered with, a different component is
-    paused) instead of silently holding the first alert's state.
+    paused) instead of silently holding the first alert's state. An unchanged
+    condition repeats on the ``utils.alert_reminder`` schedule.
     """
     previous = str(_cache_raw(key))
     if previous in ("0", ""):
         previous = ""
     if fingerprint and fingerprint != previous:
         send_alert(alert)
+        mark_alert_sent(key)
+    elif fingerprint:
+        remind_if_due(key, alert)
     if fingerprint != previous:
         _set_cache(key, fingerprint or 0)
 
 
 def _alert_while_true(key: str, active: bool, alert: Alert) -> None:
-    """Send ``alert`` once while ``active`` is true; recovery re-arms."""
+    """Send ``alert`` when ``active`` turns true, then as reminders; recovery re-arms."""
     _alert_on_change(key, "1" if active else "", alert)
 
 
@@ -312,7 +317,8 @@ def _alert_on_band_escalation(key: str, band: str, alerts: dict[str, Alert]) -> 
     """Send the alert for ``band`` when it is worse than the cached band.
 
     Moving to a better band updates the cache silently, so HIGH → CRITICAL alerts
-    again but CRITICAL → HIGH does not; recovering to ``"ok"`` re-arms both.
+    again but CRITICAL → HIGH does not; recovering to ``"ok"`` re-arms both. While
+    the band is not ``"ok"``, its alert also repeats as a reminder.
 
     Args:
         key: Cache key holding the last band.
@@ -324,6 +330,9 @@ def _alert_on_band_escalation(key: str, band: str, alerts: dict[str, Alert]) -> 
         previous = "ok"
     if BAND_RANK[band] > BAND_RANK[previous]:
         send_alert(alerts[band])
+        mark_alert_sent(key)
+    elif band != "ok":
+        remind_if_due(key, alerts[band])
     if band != previous:
         _set_cache(key, band)
 
@@ -1049,6 +1058,8 @@ def uncleared_wbtc_debt(state: UnibtcState) -> int:
 def check_redemptions_underfunded(state: UnibtcState) -> None:
     """Alert when uncleared WBTC redemptions exceed Vault WBTC for >24h and grow.
 
+    Once alerted, repeats every 24 hours until the Vault covers the debt.
+
     Args:
         state: Current on-chain snapshot.
     """
@@ -1078,21 +1089,23 @@ def check_redemptions_underfunded(state: UnibtcState) -> None:
     growing = uncleared > last_uncleared
     should_alert = duration > REDEMPTION_UNDERFUNDED_SECONDS and growing
     already = _cache_int(CACHE_KEY_REDEEM_ALERTED) == 1
-    if should_alert and not already:
-        send_alert(
-            Alert(
-                AlertSeverity.HIGH,
-                "*uniBTC redemptions underfunded*\n"
-                f"Uncleared WBTC debt {_fmt_btc(uncleared, WBTC_DECIMALS)} exceeds Vault WBTC "
-                f"{_fmt_btc(state.vault_wbtc_balance, WBTC_DECIMALS)} for {format_duration(duration)} "
-                "and is growing.\n"
-                f"Includes requests still inside the 8-day delay.\n"
-                f"🔗 Router {_etherscan(ROUTER)}\n"
-                f"🔗 Vault {_etherscan(VAULT)}",
-                PROTOCOL,
-            )
-        )
+    alert = Alert(
+        AlertSeverity.HIGH,
+        "*uniBTC redemptions underfunded*\n"
+        f"Uncleared WBTC debt {_fmt_btc(uncleared, WBTC_DECIMALS)} exceeds Vault WBTC "
+        f"{_fmt_btc(state.vault_wbtc_balance, WBTC_DECIMALS)} for {format_duration(duration)}"
+        f"{' and is growing' if growing else ''}.\n"
+        f"Includes requests still inside the 8-day delay.\n"
+        f"🔗 Router {_etherscan(ROUTER)}\n"
+        f"🔗 Vault {_etherscan(VAULT)}",
+        PROTOCOL,
+    )
+    if already:
+        remind_if_due(CACHE_KEY_REDEEM_ALERTED, alert)
+    elif should_alert:
+        send_alert(alert)
         _set_cache(CACHE_KEY_REDEEM_ALERTED, 1)
+        mark_alert_sent(CACHE_KEY_REDEEM_ALERTED)
     _set_cache(CACHE_KEY_REDEEM_UNCLEARED, uncleared)
 
 

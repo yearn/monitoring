@@ -8,6 +8,7 @@ from protocols.infinifi.liquidity import check_liquid_coverage, fetch_liquid_sna
 from protocols.infinifi.redemptions import check_redemption_queue, fetch_redemption_queue
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity, send_alert
+from utils.alert_reminder import mark_alert_sent, remind_if_due
 from utils.cache import (
     HOURLY_CACHE_STALE_AFTER_SECONDS,
     cache_filename,
@@ -103,7 +104,10 @@ def _clear_dispatch_id(cache_key: str) -> None:
 
 
 def send_breach_alert_once(cache_key, alert_message, severity=AlertSeverity.HIGH):
-    """Alert once per breach, retrying a skipped Telegram send with the same emergency id."""
+    """Alert per breach, then remind while it lasts (see ``utils.alert_reminder``).
+
+    A skipped Telegram send of the first alert retries with the same emergency id.
+    """
     last_state = int(
         get_fresh_last_value_for_key_from_file(cache_filename, cache_key, HOURLY_CACHE_STALE_AFTER_SECONDS)
     )
@@ -112,6 +116,9 @@ def send_breach_alert_once(cache_key, alert_message, severity=AlertSeverity.HIGH
         if not send_alert(Alert(severity, alert_message, PROTOCOL, dispatch_id=dispatch_id)):
             return
         _clear_dispatch_id(cache_key)
+        mark_alert_sent(cache_key)
+    else:
+        remind_if_due(cache_key, Alert(severity, alert_message, PROTOCOL))
     write_last_value_with_timestamp_to_file(cache_filename, cache_key, 1)
 
 

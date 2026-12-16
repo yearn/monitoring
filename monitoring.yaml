@@ -28,21 +28,21 @@ protocols:
       - name: "TVL"
         description: "Absolute TVL change >=15% for USD3 or sUSD3 using a baseline no older than 3 hours"
       - name: "USD3 Protection"
-        description: "Junior buffer (sUSD3 / deployed credit) with equivalent OC: <6% MEDIUM, <5% HIGH, <2.5% CRITICAL; re-alerts on a further 0.5pp buffer drop or a HIGH/CRITICAL crossing; re-armed after a monitoring gap >3 hours"
+        description: "Junior buffer (sUSD3 / deployed credit) with equivalent OC: <6% MEDIUM, <5% HIGH, <2.5% CRITICAL; re-alerts on a further 0.5pp buffer drop or a HIGH/CRITICAL crossing, every 24h while HIGH and every 6h while CRITICAL; re-armed after a monitoring gap >3 hours"
       - name: "Insurance Fund Outflow"
         description: "waUSDC outflow >=$50k since prior run"
       - name: "Idle Liquidity"
         description: "USD3 unlent cash (Morpho idle + local waUSDC/USDC, ring-fenced included) < 5% of USD3 TVL; re-alerts on a further 1pp drop; re-armed after a monitoring gap >3 hours"
       - name: "Withdrawable Liquidity"
-        description: "USD3 availableWithdrawLimit < $1M (LCC ring-fence applies during normal operation); re-alerts on a further $250k drop or on falling below $10k; re-armed after a monitoring gap >3 hours"
+        description: "USD3 availableWithdrawLimit < $1M (HIGH, no emergency dispatch; LCC ring-fence applies during normal operation); re-alerts on a further $250k drop, on falling below $10k, or every 24h; re-armed after a monitoring gap >3 hours"
       - name: "Vault Shutdown"
-        description: "Alert-once when isShutdown() is true; re-armed after a monitoring gap >3 hours"
+        description: "Alerts when isShutdown() is true, repeated every 6h; re-armed after a monitoring gap >3 hours"
       - name: "Debt Cap"
         description: "Any change to ProtocolConfig.getDebtCap(), shown in waUSDC shares and USDC equivalent"
       - name: "Nominal sUSD3 Backing Floor"
         description: "Any floor change; floor-breach dedupe re-armed after a monitoring gap >3 hours"
       - name: "Protocol Pause"
-        description: "Alert-once when IS_PAUSED is true; re-armed after a monitoring gap >3 hours"
+        description: "Alerts when IS_PAUSED is true, repeated every 6h; re-armed after a monitoring gap >3 hours"
       - name: "Borrower Default Watch"
         description: "Envio-backed MorphoCredit borrower watch using live ProtocolConfig timing; MEDIUM alerts when unpaid obligations become delinquent after grace or reach default"
       - name: "DefiLlama Verified"
@@ -83,7 +83,7 @@ protocols:
       - protocols/cap/liquidity.py
     monitors:
       - name: "stcUSD Backing"
-        description: "Same-block cUSD balance covers stcUSD totalAssets plus lockedProfit"
+        description: "Same-block cUSD balance covers stcUSD totalAssets plus lockedProfit; a deficit repeats every 6h"
       - name: "stcUSD Assets Per Share"
         description: "Critical alert if convertToAssets(1 stcUSD) decreases"
       - name: "Withdrawable Liquidity"
@@ -180,11 +180,11 @@ protocols:
       - protocols/infinifi/issuer_prices.py
     monitors:
       - name: "Liquid Coverage"
-        description: "Sum of liquid-farm liquidity() / iUSD outside locking and unwinding <10% (HIGH), or liquidity <5% of on-chain TVL across 7 days of readings at most 3h apart (HIGH, no emergency dispatch). A longer gap restarts the streak"
+        description: "Sum of liquid-farm liquidity() / iUSD outside locking and unwinding <10% (HIGH), or liquidity <5% of on-chain TVL across 7 days of readings at most 3h apart (HIGH, no emergency dispatch). A longer gap restarts the streak. Repeated every 24h (HIGH) or 6h (CRITICAL)"
       - name: "Backing Per iUSD"
-        description: "On-chain Accounting.totalAssetsValue() / iUSD supply < 0.999, both read at the same block (CRITICAL); block included in alerts"
+        description: "On-chain Accounting.totalAssetsValue() / iUSD supply < 0.999, both read at the same block (CRITICAL), repeated every 6h; block included in alerts"
       - name: "Redemption Pressure"
-        description: "On-chain unfunded redemptions converted to collateral / withdrawable liquidity >80%; re-armed after a monitoring gap >3 hours. A non-empty on-chain queue alerts separately"
+        description: "On-chain unfunded redemptions converted to collateral / withdrawable liquidity >80%, repeated every 24h; re-armed after a monitoring gap >3 hours. A non-empty on-chain queue alerts separately"
       - name: "Large iUSD Mints"
         description: "totalSupply delta >5% vs a cached prior no older than 3 hours"
       - name: "Farm Allocation Shift"
@@ -225,7 +225,7 @@ protocols:
       - name: "stETH Exit Liquidity"
         description: >-
           Silent alert when Curve and Uniswap both quote a discount of at least 10 bp for 100 stETH.
-          Loud alert when both Curve quotes for 1,000 stETH exceed the loss budget of 50 bp by default.
+          Loud alert when both Curve quotes for 1,000 stETH exceed the loss budget of 50 bp by default, repeated every 24h.
           The alert re-arms when either quote reaches the recovery threshold of 45 bp by default.
       - name: "Timelock"
         description: "Lido StartVote events via Envio with direct governance vote links"
@@ -517,7 +517,7 @@ protocols:
       - protocols/usdai/large_mints.py
     monitors:
       - name: "Backing Invariant"
-        description: "totalSupply + bridgedSupply - PYUSD balance >= 100 USDai; re-armed after a gap >3 hours"
+        description: "totalSupply + bridgedSupply - PYUSD balance >= 100 USDai, repeated every 24h; re-armed after a gap >3 hours"
       - name: "Loan Activity"
         description: "Total verified principal change >1% vs prior run"
       - name: "Legacy Loan Expiry"

@@ -43,6 +43,7 @@ from web3.exceptions import Web3Exception
 
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity, send_alert
+from utils.alert_reminder import mark_alert_sent, remind_if_due
 from utils.cache import (
     HOURLY_CACHE_STALE_AFTER_SECONDS,
     cache_path,
@@ -360,6 +361,7 @@ def should_alert_value_drop(
 def mark_alerted_value(cache_key: str, value: float) -> None:
     """Record the value a threshold alert fired for; call after send_alert() returns."""
     set_fresh_cache_value(cache_key, value)
+    mark_alert_sent(cache_key)
 
 
 def clear_alerted_value(cache_key: str) -> None:
@@ -789,7 +791,7 @@ def check_usd3_oc(susd3_backing: float, deployed_credit: float) -> None:
     Bands: MEDIUM below 6%, HIGH below 5%, CRITICAL below 2.5% buffer. Deduped
     via cache: re-alerts only when the buffer drops at least
     USD3_BUFFER_REALERT_STEP further, or on the first crossing into HIGH or
-    CRITICAL.
+    CRITICAL. While breached, HIGH also repeats every 24 hours and CRITICAL every 6.
 
     Args:
         susd3_backing: USD3 held by sUSD3, valued in USDC.
@@ -822,13 +824,14 @@ def check_usd3_oc(susd3_backing: float, deployed_credit: float) -> None:
         format_usd(senior_at_risk),
     )
 
-    if not should_alert_value_drop(
+    newly_breached = should_alert_value_drop(
         CACHE_KEY_USD3_BUFFER_ALERTED,
         buffer_ratio,
         USD3_BUFFER_MEDIUM_THRESHOLD,
         min_step=USD3_BUFFER_REALERT_STEP,
         escalate_below=(USD3_BUFFER_HIGH_THRESHOLD, USD3_BUFFER_CRITICAL_THRESHOLD),
-    ):
+    )
+    if buffer_ratio >= USD3_BUFFER_MEDIUM_THRESHOLD:
         return
 
     if buffer_ratio < USD3_BUFFER_CRITICAL_THRESHOLD:
@@ -855,8 +858,12 @@ def check_usd3_oc(susd3_backing: float, deployed_credit: float) -> None:
         f"⚠️ Threshold: {threshold:.2%} junior buffer / {threshold_oc:.2%} OC\n"
         f"🔗 [USD3](https://etherscan.io/address/{USD3_ADDRESS})"
     )
-    send_alert(Alert(severity, message, PROTOCOL))
-    mark_alerted_value(CACHE_KEY_USD3_BUFFER_ALERTED, buffer_ratio)
+    alert = Alert(severity, message, PROTOCOL)
+    if newly_breached:
+        send_alert(alert)
+        mark_alerted_value(CACHE_KEY_USD3_BUFFER_ALERTED, buffer_ratio)
+    else:
+        remind_if_due(CACHE_KEY_USD3_BUFFER_ALERTED, alert)
 
 
 def check_insurance_fund(
@@ -923,7 +930,11 @@ def check_withdraw_limit(withdraw_limit: float, liquidity: Usd3Liquidity | None 
     stall, signalling a liquidity squeeze on the senior tranche.
     Deduped via cache: re-alerts only when the limit drops at least
     WITHDRAW_LIMIT_REALERT_STEP further, or when it first falls below
-    WITHDRAW_LIMIT_DRAINED_THRESHOLD (effectively drained).
+    WITHDRAW_LIMIT_DRAINED_THRESHOLD (effectively drained). While the limit stays
+    low the alert also repeats every 24 hours.
+
+    The alert is HIGH but does not emergency-dispatch: blocked exits are not a
+    loss, and a vault with no withdrawable cash cannot be exited anyway.
 
     Args:
         withdraw_limit: USD3 availableWithdrawLimit in USDC.
@@ -940,27 +951,34 @@ def check_withdraw_limit(withdraw_limit: float, liquidity: Usd3Liquidity | None 
             format_usd(withdraw_limit),
         )
 
-    if should_alert_value_drop(
+    newly_breached = should_alert_value_drop(
         CACHE_KEY_WITHDRAW_LIMIT_ALERTED,
         withdraw_limit,
         WITHDRAW_LIMIT_THRESHOLD,
         min_step=WITHDRAW_LIMIT_REALERT_STEP,
         escalate_below=WITHDRAW_LIMIT_DRAINED_THRESHOLD,
-    ):
-        breakdown = (
-            format_liquidity_breakdown(liquidity, show_withdrawable=False)
-            if liquidity is not None
-            else f"ℹ️ Idle and ring-fenced liquidity unavailable\n🔗 [USD3](https://etherscan.io/address/{USD3_ADDRESS})"
-        )
-        message = (
-            f"🚨 *3Jane USD3 Withdrawable Liquidity Low*\n"
-            f"📉 Available withdraw limit: {format_usd(withdraw_limit)} "
-            f"(threshold {format_usd(WITHDRAW_LIMIT_THRESHOLD)})\n"
-            f"⚠️ Senior-tranche withdrawals may queue or stall\n"
-            f"{breakdown}"
-        )
-        send_alert(Alert(AlertSeverity.MEDIUM, message, PROTOCOL))
+    )
+    if withdraw_limit >= WITHDRAW_LIMIT_THRESHOLD:
+        return
+
+    breakdown = (
+        format_liquidity_breakdown(liquidity, show_withdrawable=False)
+        if liquidity is not None
+        else f"ℹ️ Idle and ring-fenced liquidity unavailable\n🔗 [USD3](https://etherscan.io/address/{USD3_ADDRESS})"
+    )
+    message = (
+        f"*3Jane USD3 Withdrawable Liquidity Low*\n"
+        f"📉 Available withdraw limit: {format_usd(withdraw_limit)} "
+        f"(threshold {format_usd(WITHDRAW_LIMIT_THRESHOLD)})\n"
+        f"⚠️ Senior-tranche withdrawals may queue or stall\n"
+        f"{breakdown}"
+    )
+    alert = Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False)
+    if newly_breached:
+        send_alert(alert)
         mark_alerted_value(CACHE_KEY_WITHDRAW_LIMIT_ALERTED, withdraw_limit)
+    else:
+        remind_if_due(CACHE_KEY_WITHDRAW_LIMIT_ALERTED, alert)
 
 
 def check_idle_liquidity(liquidity: Usd3Liquidity) -> None:
@@ -1037,11 +1055,21 @@ def read_vault_shutdown(client: Any, usd3_vault: Any, susd3_vault: Any, block_nu
     return bool(responses[0]), bool(responses[1])
 
 
+def _alert_flag(cache_key: str, newly_set: bool, message: str) -> None:
+    """Send a CRITICAL alert for a flag that is set: at once when new, then every 6 hours."""
+    alert = Alert(AlertSeverity.CRITICAL, message, PROTOCOL)
+    if newly_set:
+        send_alert(alert)
+        mark_alert_sent(cache_key)
+    else:
+        remind_if_due(cache_key, alert)
+
+
 def check_vault_shutdown(usd3_shutdown: bool, susd3_shutdown: bool) -> None:
     """Check if either vault has been emergency shut down.
 
-    Uses alert-once pattern: only sends alert when shutdown state transitions
-    from False to True.
+    Alerts when shutdown state transitions from False to True, then every 6
+    hours while the vault stays shut down.
 
     Args:
         usd3_shutdown: USD3 isShutdown() read at the run's pinned block.
@@ -1049,26 +1077,24 @@ def check_vault_shutdown(usd3_shutdown: bool, susd3_shutdown: bool) -> None:
     """
     logger.info("Vault shutdown — USD3: %s, sUSD3: %s", usd3_shutdown, susd3_shutdown)
 
-    # Alert once on USD3 shutdown
     previous_usd3_shutdown = get_fresh_cache_value(CACHE_KEY_SHUTDOWN_USD3)
-    if usd3_shutdown and previous_usd3_shutdown == 0:
+    if usd3_shutdown:
         message = (
             f"🚨 *3Jane USD3 Vault SHUTDOWN*\n"
             f"⚠️ USD3 vault has entered emergency shutdown\n"
             f"🔗 [USD3](https://etherscan.io/address/{USD3_ADDRESS})"
         )
-        send_alert(Alert(AlertSeverity.CRITICAL, message, PROTOCOL))
+        _alert_flag(CACHE_KEY_SHUTDOWN_USD3, previous_usd3_shutdown == 0, message)
     set_fresh_cache_value(CACHE_KEY_SHUTDOWN_USD3, float(usd3_shutdown))
 
-    # Alert once on sUSD3 shutdown
     previous_susd3_shutdown = get_fresh_cache_value(CACHE_KEY_SHUTDOWN_SUSD3)
-    if susd3_shutdown and previous_susd3_shutdown == 0:
+    if susd3_shutdown:
         message = (
             f"🚨 *3Jane sUSD3 Vault SHUTDOWN*\n"
             f"⚠️ sUSD3 vault has entered emergency shutdown\n"
             f"🔗 [sUSD3](https://etherscan.io/address/{SUSD3_ADDRESS})"
         )
-        send_alert(Alert(AlertSeverity.CRITICAL, message, PROTOCOL))
+        _alert_flag(CACHE_KEY_SHUTDOWN_SUSD3, previous_susd3_shutdown == 0, message)
     set_fresh_cache_value(CACHE_KEY_SHUTDOWN_SUSD3, float(susd3_shutdown))
 
 
@@ -1180,13 +1206,13 @@ def check_protocol_paused(is_paused: bool) -> None:
     logger.info("Protocol IS_PAUSED: %s", is_paused)
 
     previous_paused = get_fresh_cache_value(CACHE_KEY_IS_PAUSED)
-    if is_paused and previous_paused == 0:
+    if is_paused:
         message = (
             f"🚨 *3Jane Protocol PAUSED*\n"
             f"⚠️ ProtocolConfig IS_PAUSED flipped to true\n"
             f"🔗 [ProtocolConfig](https://etherscan.io/address/{PROTOCOL_CONFIG_ADDRESS})"
         )
-        send_alert(Alert(AlertSeverity.CRITICAL, message, PROTOCOL))
+        _alert_flag(CACHE_KEY_IS_PAUSED, previous_paused == 0, message)
     set_fresh_cache_value(CACHE_KEY_IS_PAUSED, float(is_paused))
 
 

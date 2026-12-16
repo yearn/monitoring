@@ -39,6 +39,7 @@ from protocols.infinifi.common import (
 from protocols.infinifi.indexed import fetch_indexed_rows
 from protocols.infinifi.risk_stream import INFINIFI_RISK_STREAM
 from utils.alert import Alert, AlertSeverity
+from utils.alert_reminder import mark_alert_sent, remind_if_due
 from utils.cache import (
     HOURLY_CACHE_STALE_AFTER_SECONDS,
     cache_filename,
@@ -633,6 +634,8 @@ def check_floor(
 def check_flights(opened: list[tuple[str, Start]], starts: list[Start], junior_wei: int, now: int) -> None:
     """Alert on a large new unwind and on a wave of unwinds over seven days.
 
+    The wave alert repeats every 24 hours while the wave lasts.
+
     Args:
         opened: Starts seen in this scan. Historical starts from the backfill
             are included once, the first time the cursor passes them.
@@ -654,8 +657,13 @@ def check_flights(opened: list[tuple[str, Start]], starts: list[Start], junior_w
     waved = wave_amount(starts, now)
     breached = junior_wei > 0 and Decimal(waved) > Decimal(junior_wei) * WAVE_FRACTION
     last = int(get_fresh_last_value_for_key_from_file(cache_filename, _WAVE_KEY, HOURLY_CACHE_STALE_AFTER_SECONDS))
-    if breached and last == 0:
-        require_delivery(Alert(AlertSeverity.HIGH, wave_message(waved, junior_wei), PROTOCOL, dispatch=False))
+    if breached:
+        alert = Alert(AlertSeverity.HIGH, wave_message(waved, junior_wei), PROTOCOL, dispatch=False)
+        if last == 0:
+            require_delivery(alert)
+            mark_alert_sent(_WAVE_KEY)
+        else:
+            remind_if_due(_WAVE_KEY, alert)
     write_last_value_with_timestamp_to_file(cache_filename, _WAVE_KEY, 1 if breached else 0)
 
 

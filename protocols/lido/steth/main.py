@@ -5,6 +5,7 @@ from decimal import Decimal
 
 from protocols.lido.steth.quotes import CROSS_CHECK_SIZE, CURVE, EXIT_SIZE, UNISWAP, WEI_PER_ETH, Quotes, read_quotes
 from utils.alert import Alert, AlertSeverity, send_alert
+from utils.alert_reminder import mark_alert_sent, remind_if_due
 from utils.cache import cache_filename, get_last_value_for_key_from_file, write_last_value_to_file
 from utils.chains import Chain
 from utils.file_lock import file_lock
@@ -41,7 +42,10 @@ def _quote_lines(quotes: Quotes) -> list[str]:
 
 
 def update_alert_state(quotes: Quotes, block_number: int, budget_bps: int) -> None:
-    """Send at most one alert on a state change and persist confirmed delivery."""
+    """Send at most one alert on a state change and persist confirmed delivery.
+
+    An exit loss that stays over budget repeats every 24 hours.
+    """
     lines = _quote_lines(quotes)
     logger.info("stETH sell quotes at block %d\n%s", block_number, "\n".join(lines))
     exit_quotes = {venue: out for (venue, size), out in quotes.items() if size == EXIT_SIZE and out is not None}
@@ -65,11 +69,15 @@ def update_alert_state(quotes: Quotes, block_number: int, budget_bps: int) -> No
         active.discard("discount")
 
     notification: tuple[AlertSeverity, str] | None = None
+    breach_continues = False
     if "exit" in active:
         # A single acceptable exit proves recovery even if the other quote is missing.
         if exit_discount <= recovery_bps:
             active.remove("exit")
             notification = (AlertSeverity.LOW, "stETH exit loss back within budget")
+        else:
+            breach_continues = True
+            notification = (AlertSeverity.HIGH, "stETH exit loss budget breached")
     elif len(exit_quotes) == 2 and exit_discount > budget_bps:
         active.add("exit")
         notification = (AlertSeverity.HIGH, "stETH exit loss budget breached")
@@ -81,9 +89,14 @@ def update_alert_state(quotes: Quotes, block_number: int, budget_bps: int) -> No
         best = f"Best {EXIT_SIZE:,} stETH exit · {best_venue} · {exit_discount:+.2f} bp vs {budget_bps} bp budget"
         block = f"[Ethereum block {block_number}](https://etherscan.io/block/{block_number})"
         message = "\n".join([heading, best, block, "", *lines, "", "Quotes include pool fees and exclude gas."])
-        if not send_alert(Alert(severity, message, PROTOCOL)):
+        alert = Alert(severity, message, PROTOCOL)
+        if breach_continues:
+            delivered = remind_if_due(STATE_KEY, alert)
+        elif delivered := send_alert(alert):
+            mark_alert_sent(STATE_KEY)
+        else:
             return
-        if discount_confirmed:
+        if delivered and discount_confirmed:
             active.add("discount")
 
     status = "+".join(sorted(active)) or "normal"

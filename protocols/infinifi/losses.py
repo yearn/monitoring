@@ -31,6 +31,7 @@ from protocols.infinifi.common import (
 )
 from protocols.infinifi.indexed import check_unindexed, indexed_logs
 from utils.alert import Alert, AlertSeverity, send_alert
+from utils.alert_reminder import mark_alert_sent, remind_if_due
 from utils.cache import (
     HOURLY_CACHE_STALE_AFTER_SECONDS,
     cache_filename,
@@ -153,6 +154,7 @@ def check_oracle_price(price: int, block_number: int, oracle: str = ORACLE_IUSD)
 
     A skipped Telegram send leaves the breach unlatched and retries with the
     same emergency id. Recovery drops that id so the next breach can dispatch.
+    A breach that lasts repeats every 6 hours without dispatching.
 
     Args:
         price: Active iUSD oracle's price as an 18-decimal integer.
@@ -162,7 +164,7 @@ def check_oracle_price(price: int, block_number: int, oracle: str = ORACLE_IUSD)
     logger.info("iUSD oracle price: %s", _pps(price))
     breached = price < WAD
     last = int(get_fresh_last_value_for_key_from_file(cache_filename, _ORACLE_KEY, HOURLY_CACHE_STALE_AFTER_SECONDS))
-    if breached and last == 0:
+    if breached:
         message = (
             "🚨 *Infinifi iUSD Oracle Below Par*\n\n"
             f"ORACLE_IUSD.price() is {_pps(price)}, below 1.\n"
@@ -171,11 +173,15 @@ def check_oracle_price(price: int, block_number: int, oracle: str = ORACLE_IUSD)
             "Yield sharing writes this price down only after the safety buffer, junior, and siUSD "
             "have taken the loss."
         )
-        dispatch_id = _reuse_dispatch_id(_ORACLE_DISPATCH_KEY)
-        if not send_alert(Alert(AlertSeverity.CRITICAL, message, PROTOCOL, dispatch_id=dispatch_id)):
-            raise RuntimeError("Telegram skipped the iUSD oracle alert")
-        _clear_dispatch_id(_ORACLE_DISPATCH_KEY)
-    elif not breached:
+        if last:
+            remind_if_due(_ORACLE_KEY, Alert(AlertSeverity.CRITICAL, message, PROTOCOL))
+        else:
+            dispatch_id = _reuse_dispatch_id(_ORACLE_DISPATCH_KEY)
+            if not send_alert(Alert(AlertSeverity.CRITICAL, message, PROTOCOL, dispatch_id=dispatch_id)):
+                raise RuntimeError("Telegram skipped the iUSD oracle alert")
+            _clear_dispatch_id(_ORACLE_DISPATCH_KEY)
+            mark_alert_sent(_ORACLE_KEY)
+    else:
         _clear_dispatch_id(_ORACLE_DISPATCH_KEY)
     write_last_value_with_timestamp_to_file(cache_filename, _ORACLE_KEY, 1 if breached else 0)
 

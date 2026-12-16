@@ -24,6 +24,9 @@ Severity guide:
 
 Override defaults with ``silent=True/False``.
 
+A check that alerts once per breach must repeat HIGH and CRITICAL alerts while the
+breach lasts. See ``utils.alert_reminder``.
+
 Hooks (optional):
     On import, ``utils.alert`` registers ``utils.dispatch.dispatch_emergency_withdrawal``
     if no hook is set yet (lazy import at end of module avoids cycles with ``dispatch``).

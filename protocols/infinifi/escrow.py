@@ -25,6 +25,7 @@ from protocols.infinifi.indexed import fetch_indexed_rows, indexed_logs
 from protocols.infinifi.junior import EscrowBook, read_books
 from protocols.infinifi.risk_stream import INFINIFI_RISK_STREAM
 from utils.alert import Alert, AlertSeverity, send_alert
+from utils.alert_reminder import mark_alert_sent, remind_if_due
 from utils.cache import (
     DAILY_CACHE_STALE_AFTER_SECONDS,
     HOURLY_CACHE_STALE_AFTER_SECONDS,
@@ -582,7 +583,7 @@ def _feed_price(client: Web3Client, check: IssuerCheck, block_number: int) -> De
 
 
 def check_issuer_prices(client: Web3Client, block_number: int) -> None:
-    """Alert when an escrow book diverges from its issuer price.
+    """Alert when an escrow book diverges from its issuer price, repeating every 24 hours.
 
     Args:
         client: Ethereum RPC client.
@@ -610,11 +611,13 @@ def check_issuer_prices(client: Web3Client, block_number: int) -> None:
         # Daily cache uses a 36h freshness window, so a missed day re-arms the alert.
         last = int(get_fresh_last_value_for_key_from_file(cache_filename, key, DAILY_CACHE_STALE_AFTER_SECONDS))
         latched = breached
-        if breached and last == 0:
-            # A skipped alert leaves the latch open, so the next run sends it again.
-            latched = send_alert(
-                Alert(AlertSeverity.HIGH, price_message(check, book, fair, gap), PROTOCOL, dispatch=False)
-            )
+        if breached:
+            alert = Alert(AlertSeverity.HIGH, price_message(check, book, fair, gap), PROTOCOL, dispatch=False)
+            if last:
+                remind_if_due(key, alert)
+            elif latched := send_alert(alert):
+                # A skipped alert leaves the latch open, so the next run sends it again.
+                mark_alert_sent(key)
         write_last_value_with_timestamp_to_file(cache_filename, key, 1 if latched else 0)
 
 

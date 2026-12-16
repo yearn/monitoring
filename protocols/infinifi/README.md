@@ -78,7 +78,8 @@ are reported beside the book and are not part of the ratio.
 - **Single unwind**: HIGH alert, without emergency dispatch, when one
   `UnwindingStarted` in the last 7 days is at least $500,000 of iUSD.
 - **Wave**: HIGH alert, without emergency dispatch, when starts over the last
-  7 days exceed 10% of junior (locked plus unwinding). Same once-per-breach rule.
+  7 days exceed 10% of junior (locked plus unwinding). It repeats every 24 hours
+  while the wave lasts.
 
 The cursor and open positions are stored together. The hourly monitor reads
 lifecycle events only from Envio, which indexes them from block 26594127. It
@@ -115,7 +116,7 @@ These checks detect booked losses, inflated assets updates, and stale reporting.
 
 - **Share price**: CRITICAL alert on any decrease of siUSD `convertToAssets(1e18)`. The baseline does not expire, so a drop during a monitoring gap is still reported. Emergency dispatch waits for a 1bp drawdown from the peak since the last dispatch, the same rule as the 3Jane PPS monitor. A smaller decrease still alerts.
 - **Loss events**: CRITICAL notification on nonzero `LossesApplied` (LockingController), `CriticalLoss` (UnwindingModule), and `VaultLoss` (siUSD). Emergency dispatch uses the finalized share-price and oracle checks. The hourly fallback records a cursor on its first run.
-- **iUSD oracle**: CRITICAL alert when the active iUSD oracle's `price()` is below 1e18. Yield sharing writes that price down only after the safety buffer, junior, and siUSD have absorbed the loss. The alert fires once per breach and re-arms after recovery or a monitoring gap over 3 hours. If `Accounting.oracle(iUSD)` is no longer the oracle the indexer watches, a one-time MEDIUM alert asks for the yearn-envio config edit. Live below-par alerts stay off until then.
+- **iUSD oracle**: CRITICAL alert when the active iUSD oracle's `price()` is below 1e18. Yield sharing writes that price down only after the safety buffer, junior, and siUSD have absorbed the loss. The alert repeats every 6 hours while the breach lasts and re-arms after recovery or a monitoring gap over 3 hours. If `Accounting.oracle(iUSD)` is no longer the oracle the indexer watches, a one-time MEDIUM alert asks for the yearn-envio config edit. Live below-par alerts stay off until then.
 
 The loss-event scan reads Envio rows and decodes each event from its transaction receipt, not from `eth_getLogs`.
 
@@ -158,6 +159,8 @@ It compares cached `totalSupply` deltas and alerts when the increase is above:
 Skipped share-price, 10% coverage, below-par oracle, backing, and redemption-pressure alerts retry with one emergency event ID, so a missed Telegram send does not open a second withdrawal after the destination cooldown. A skipped seven-day liquidity alert keeps its streak and retries on the next qualifying reading. It does not dispatch.
 
 Hourly delta baselines expire after 3 hours and initialize from the next valid observation. The 10% coverage breach and the iUSD oracle breach re-arm after that same gap. The seven-day liquidity streak restarts when the latest reading is more than 3 hours old, so downtime does not count as time below 5% of TVL. The siUSD share-price baseline does not expire. A redemption-pressure breach clears after a successful on-chain reading within the limit.
+
+While a breach lasts, HIGH alerts repeat every 24 hours and CRITICAL alerts every 6 hours. Reminders never trigger the emergency dispatch. Single unwinds, custody events, and losses are one-time events and do not repeat.
 
 ### Emergency dispatch
 

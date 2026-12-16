@@ -4,6 +4,7 @@ from web3 import Web3
 
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity, send_alert
+from utils.alert_reminder import mark_alert_sent, remind_if_due
 from utils.cache import (
     HOURLY_CACHE_STALE_AFTER_SECONDS,
     cache_filename,
@@ -47,8 +48,12 @@ def send_breach_alert_once(cache_key, alert_message, severity=AlertSeverity.HIGH
     last_state = int(
         get_fresh_last_value_for_key_from_file(cache_filename, cache_key, HOURLY_CACHE_STALE_AFTER_SECONDS)
     )
+    alert = Alert(severity, alert_message, PROTOCOL)
     if last_state == 0:
-        send_alert(Alert(severity, alert_message, PROTOCOL))
+        send_alert(alert)
+        mark_alert_sent(cache_key)
+    else:
+        remind_if_due(cache_key, alert)
     write_last_value_with_timestamp_to_file(cache_filename, cache_key, 1)
 
 
