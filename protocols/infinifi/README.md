@@ -204,6 +204,13 @@ sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
   uses its configured symbol, six decimals, and a $1 valuation. Valuations for
   covered position tokens use the existing on-chain issuer feeds.
   Unlimited approvals and movements with unavailable valuations also alert at HIGH.
+- **Custody group**: with `TELEGRAM_CHAT_ID_INFINIFI_CUSTODY` (or
+  `TELEGRAM_TOPIC_ID_INFINIFI_CUSTODY`) set, router custody alerts, `TokensSent` and
+  `TokensWithdrawn`, and position-token balance decreases go to that group instead
+  of the InfiniFi channel. Whitelist changes, stale books, and issuer-price gaps stay
+  in the InfiniFi channel. Unset the variables to send everything to the InfiniFi
+  channel again. Setup and the switch are in the
+  [runbook](../../deploy/runbook.md#infinifi-custody-alerts-group).
   The alert shows the token amount and symbol, with a link to the token address, and does not include a dollar figure.
   Emergency dispatch is disabled for custody events.
 

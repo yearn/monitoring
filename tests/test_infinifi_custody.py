@@ -16,7 +16,7 @@ from protocols.infinifi.escrow import (
 )
 from protocols.infinifi.live_risk import build_risk_alert
 from protocols.infinifi.redemptions import queue_message
-from utils.alert import AlertSeverity
+from utils.alert import Alert, AlertSeverity
 
 ESCROW = "0x7912Eaff92B2f5Bc64Cdd21C76d79FFC12eA855E"
 NOW = 1_700_000_000
@@ -175,6 +175,73 @@ def test_router_custody_threshold(outflows: list[int], approval: int, alerts: bo
         assert alert.severity == AlertSeverity.HIGH
         if approval == escrow.MAX_ALLOWANCE:
             assert "Approved unlimited USDC" in alert.message
+
+
+def _custody_alerts(monkeypatch: pytest.MonkeyPatch) -> dict[str, Alert]:
+    """Build one alert of each custody kind with whatever channel variables are set."""
+    monkeypatch.setattr(escrow, "router_movements", lambda *_args: ["Sent 600,000 USDC"])
+    monkeypatch.setattr(escrow, "USD_STABLE_SYMBOLS", frozenset({"USDC"}))
+    client = MagicMock()
+    token = client.get_contract.return_value.functions
+    token.symbol.return_value.call.return_value = "USDC"
+    token.decimals.return_value.call.return_value = 6
+    base = {"blockNumber": 100, "transactionHash": b"\x01" * 32}
+    cash_args = {"_timestamp": NOW, "_farm": CORE, "_receiver": GATEWAY, "_amount": 5_000_000}
+    logs = {
+        "router": {**base, "event": "CallSuccess"},
+        "cash": {**base, "event": "TokensWithdrawn", "args": cash_args},
+        "whitelist": {**base, "event": "WhitelistUpdated", "args": {"enabled": True, "target": GATEWAY}},
+    }
+    alerts: dict[str, Alert] = {}
+    for name, log in logs.items():
+        alert = escrow.build_custody_alert(client, ESCROW, log, {"logs": []})
+        assert alert is not None
+        alerts[name] = alert
+    return alerts
+
+
+def test_custody_movements_stay_in_the_infinifi_channel_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    # An empty channel makes send_alert use the protocol channel.
+    assert escrow.custody_channel() == ""
+    assert {name: alert.channel for name, alert in _custody_alerts(monkeypatch).items()} == {
+        "router": "",
+        "cash": "",
+        "whitelist": "",
+    }
+
+
+@pytest.mark.parametrize("variable", ["TELEGRAM_CHAT_ID_INFINIFI_CUSTODY", "TELEGRAM_TOPIC_ID_INFINIFI_CUSTODY"])
+def test_custody_movements_move_to_the_custody_group_when_configured(
+    monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    monkeypatch.setenv(variable, "-100123")
+    alerts = _custody_alerts(monkeypatch)
+    assert alerts["router"].channel == alerts["cash"].channel == "infinifi_custody"
+    # A whitelist change alters what the router may call, so it stays in the main group.
+    assert alerts["whitelist"].channel == ""
+    assert {alert.protocol for alert in alerts.values()} == {"infinifi"}
+    assert all(alert.dispatch is False for alert in alerts.values())
+
+
+def test_position_token_decrease_uses_the_custody_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID_INFINIFI_CUSTODY", "-100123")
+    monkeypatch.setattr(escrow, "ROUTER_POSITIONS", escrow.ROUTER_POSITIONS[:1])
+    monkeypatch.setattr(escrow, "get_last_value_for_key_from_file", lambda *_args: "10")
+    monkeypatch.setattr(escrow, "write_last_value_with_timestamp_to_file", lambda *_args: None)
+    sent: list = []
+    monkeypatch.setattr(escrow, "require_delivery", sent.append)
+    client = MagicMock()
+    token = client.get_contract.return_value.functions
+    token.balanceOf.return_value.call.return_value = 4 * 10**18
+    token.decimals.return_value.call.return_value = 18
+    token.symbol.return_value.call.return_value = "mGLO"
+
+    escrow.check_router_balances(client, 100, [])
+
+    (alert,) = sent
+    assert alert.channel == "infinifi_custody"
+    assert alert.severity == AlertSeverity.HIGH
+    assert "Position Token Decrease" in alert.message
 
 
 @pytest.mark.parametrize("symbol_error", [BadFunctionCallOutput(), OverflowError()])

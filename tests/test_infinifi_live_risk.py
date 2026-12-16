@@ -126,6 +126,28 @@ def test_router_custody_title_has_no_emoji_in_telegram(monkeypatch: pytest.Monke
     assert telegram.call_args.kwargs["severity"] == "HIGH"
 
 
+def test_live_custody_alert_goes_to_the_custody_group_when_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Production delivery keeps the channel the escrow monitor chose."""
+    monkeypatch.setenv("TELEGRAM_CHAT_ID_INFINIFI_CUSTODY", "-100123")
+    client = MagicMock()
+    client.eth.get_transaction_receipt.return_value = {"blockHash": bytes.fromhex(f"{100:064x}"), "logs": []}
+    monkeypatch.setattr("protocols.infinifi.live_risk.ChainManager.get_client", lambda _chain: client)
+    log = {"event": "CallSuccess", "blockNumber": 100, "transactionHash": b"\x01" * 32}
+    monkeypatch.setattr("protocols.infinifi.live_risk.indexed_log", lambda *_args: log)
+    monkeypatch.setattr("protocols.infinifi.escrow.router_movements", lambda *_args: ["Sent 600,000 USDC"])
+    telegram = MagicMock(return_value=True)
+    monkeypatch.setattr("utils.alert.send_telegram_message", telegram)
+
+    alert = build_risk_alert(_event(100, 4, "CallSuccess"))
+
+    assert alert is not None
+    assert _publish(alert, "production")
+    assert telegram.call_args.args[1] == "infinifi_custody"
+    assert telegram.call_args.kwargs["channel"] == "infinifi_custody"
+    # History stays under the protocol, so the public page still lists the alert.
+    assert telegram.call_args.kwargs["origin_protocol"] == "infinifi"
+
+
 def test_waterfall_ignores_zero_vault_loss_and_checks_emitter() -> None:
     """The two receipt logs that matter produce one set of nonzero, verified details."""
     client = MagicMock()
