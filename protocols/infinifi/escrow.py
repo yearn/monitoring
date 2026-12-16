@@ -37,7 +37,7 @@ from utils.cache import (
 from utils.chains import Chain
 from utils.config import Config
 from utils.logger import get_logger
-from utils.telegram import channel_configured, escape_markdown, send_error_message
+from utils.telegram import escape_markdown, send_error_message
 from utils.web3_wrapper import ChainManager, Web3Client
 
 PROTOCOL = "infinifi"
@@ -46,9 +46,6 @@ logger = get_logger(f"{PROTOCOL}.escrow")
 STALE_SECONDS = 48 * 60 * 60
 ROUTER_CUSTODY_THRESHOLD_USD = Config.get_env_int("INFINIFI_ROUTER_CUSTODY_THRESHOLD_USD", 100_000)
 USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
-# Optional Telegram destination for routine custody movement alerts. Set
-# TELEGRAM_CHAT_ID_INFINIFI_CUSTODY or TELEGRAM_TOPIC_ID_INFINIFI_CUSTODY to use it.
-CUSTODY_CHANNEL = "infinifi_custody"
 MAX_ALLOWANCE = 2**256 - 1
 
 # Position tokens the team Safe can move through router externalCall.
@@ -290,21 +287,6 @@ def _checksum(value: str) -> str:
     return to_checksum_address(value)
 
 
-def custody_channel() -> str:
-    """Return where routine custody movement alerts are delivered.
-
-    Router transfers and approvals, escrow cash events, and position-token balance
-    decreases go to the custody group while one is configured. Without it they go to
-    the InfiniFi channel, like every other InfiniFi alert. Alert history stays under
-    ``infinifi`` either way.
-
-    Returns:
-        ``CUSTODY_CHANNEL`` when it has a topic or chat id, otherwise an empty string,
-        which makes ``send_alert`` use the protocol channel.
-    """
-    return CUSTODY_CHANNEL if channel_configured(CUSTODY_CHANNEL) else ""
-
-
 def check_router_balances(client: Web3Client, block_number: int, books: list[EscrowBook]) -> None:
     """Track known position tokens on each registered router.
 
@@ -333,7 +315,7 @@ def check_router_balances(client: Web3Client, block_number: int, books: list[Esc
             previous = get_last_value_for_key_from_file(cache_filename, f"{PROTOCOL}_escrow_balance_{escrow.lower()}")
         message = balance_drop_message(name, escrow, symbol, Decimal(str(previous or 0)), current)
         if message is not None:
-            require_delivery(Alert(AlertSeverity.HIGH, message, PROTOCOL, channel=custody_channel(), dispatch=False))
+            require_delivery(Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False))
         write_last_value_with_timestamp_to_file(cache_filename, key, str(current))
 
 
@@ -471,11 +453,7 @@ def router_movements(client: Web3Client, escrow: str, log: dict, receipt: dict) 
 
 
 def build_custody_alert(client: Web3Client, escrow: str, log: dict, receipt: dict | None = None) -> Alert | None:
-    """Render a verified cash, router movement, or whitelist event.
-
-    Cash and router movements are routed to ``custody_channel()``. A whitelist change
-    alters what the router may call, so it always goes to the InfiniFi channel.
-    """
+    """Render a verified cash, router movement, or whitelist event."""
     name = log["event"]
     block = int(log["blockNumber"])
     if name == "CallSuccess":
@@ -490,14 +468,7 @@ def build_custody_alert(client: Web3Client, escrow: str, log: dict, receipt: dic
             + "\n".join(movements)
             + f"\nTransaction: {tx_link(transaction_hash(log))}"
         )
-        return Alert(
-            AlertSeverity.HIGH,
-            message,
-            PROTOCOL,
-            channel=custody_channel(),
-            dispatch=False,
-            include_severity_emoji=False,
-        )
+        return Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False, include_severity_emoji=False)
     if name == "WhitelistUpdated":
         args = log["args"]
         action = "enabled" if args["enabled"] else "disabled"
@@ -506,20 +477,16 @@ def build_custody_alert(client: Web3Client, escrow: str, log: dict, receipt: dic
             f"Router {address_link(escrow)} {action} {address_link(args['target'])}.\n"
             f"Transaction: {tx_link(transaction_hash(log))}"
         )
-        return Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False)
-    asset = client.get_contract(escrow, _ESCROW_ABI).functions.assetToken().call(block_identifier=block)
-    token = client.get_contract(asset, _ERC20_ABI).functions
-    symbol = str(token.symbol().call(block_identifier=block))
-    if symbol not in USD_STABLE_SYMBOLS:
-        raise ValueError(f"Escrow {escrow} asset {symbol} is not a known USD stable")
-    decimals = int(token.decimals().call(block_identifier=block))
-    return Alert(
-        AlertSeverity.MEDIUM,
-        cash_message(escrow, log, decimals),
-        PROTOCOL,
-        channel=custody_channel(),
-        dispatch=False,
-    )
+        severity = AlertSeverity.HIGH
+    else:
+        asset = client.get_contract(escrow, _ESCROW_ABI).functions.assetToken().call(block_identifier=block)
+        token = client.get_contract(asset, _ERC20_ABI).functions
+        symbol = str(token.symbol().call(block_identifier=block))
+        if symbol not in USD_STABLE_SYMBOLS:
+            raise ValueError(f"Escrow {escrow} asset {symbol} is not a known USD stable")
+        decimals = int(token.decimals().call(block_identifier=block))
+        message, severity = cash_message(escrow, log, decimals), AlertSeverity.MEDIUM
+    return Alert(severity, message, PROTOCOL, dispatch=False)
 
 
 def funding_cutoff_block(client: Web3Client, block_number: int, cutoff: int) -> int:

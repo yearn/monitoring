@@ -424,42 +424,6 @@ which can repeat messages that already went out. A live Telegram response lost
 after acceptance can also cause a retry. Preserve the inbox and cache files
 for either transition.
 
-### InfiniFi custody alerts group
-
-Routine custody movement alerts can go to their own Telegram group, so the main
-InfiniFi group is left with losses, liquidity, roles, and pauses. The group takes
-three alerts, from both the hourly jobs and the live subscriber:
-
-- router transfers and approvals ("Escrow Router Custody");
-- escrow cash events (`TokensSent`, `TokensWithdrawn`);
-- position-token balance decreases.
-
-Whitelist changes, stale books, and issuer-price gaps stay in the main group.
-Severities, alert history, and the public protocol page do not change. Shadow
-delivery still goes to the errors chat.
-
-To move them to the custody group:
-
-1. Create the group and add the default monitoring bot to it.
-2. Set `TELEGRAM_CHAT_ID_INFINIFI_CUSTODY=<chat id>` in `/etc/monitoring/.env`
-   (or `TELEGRAM_TOPIC_ID_INFINIFI_CUSTODY` for a topic in the shared topics group).
-3. Restart the subscriber and the scheduled runner so both read the new value:
-
-   ```sh
-   sudo systemctl restart monitoring monitoring-timelock-subscriber
-   ```
-
-To switch them to production, which is the main InfiniFi group, remove both
-variables from `/etc/monitoring/.env` and restart the same two units. Do this once
-the alerts are worth reading there, for example after
-[#520](https://github.com/yearn/monitoring/issues/520). Nothing is replayed: the
-change only affects alerts sent after the restart.
-
-There is no fallback while the group is configured. If Telegram rejects a send,
-for example because the bot is not in the group, the hourly job reports the failure
-to the errors chat and retries on its next run, and the live consumer retries with
-backoff and shows the event as pending in `health`. The alert is delayed, not lost.
-
 
 ### Controlled recovery tests
 
