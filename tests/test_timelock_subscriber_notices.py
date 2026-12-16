@@ -16,6 +16,7 @@ from utils.subscriber.notices import NoticeConfig, PilotNotices
 from utils.subscriber.notifier import (
     ALERT_PROTOCOL,
     Notifier,
+    build_event_notifier,
     build_notifier,
     send_to_errors_chat,
 )
@@ -118,6 +119,24 @@ def test_send_to_errors_chat_is_labelled_and_internal() -> None:
         "hello", "timelock-subscriber", source="timelock_subscriber", alert_protocol=ALERT_PROTOCOL
     )
     assert ALERT_PROTOCOL == "yearn-internal"
+
+
+def test_build_event_notifier_routes_to_configured_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert build_event_notifier("infinifi") is None
+    monkeypatch.setenv("TELEGRAM_CHAT_ID_SUBSCRIBER_EVENTS", "-100123")
+    notifier = build_event_notifier("infinifi")
+    assert notifier is not None
+
+    with patch("utils.subscriber.notifier.send_telegram_message", return_value=True) as send:
+        notifier.send("hello")
+    send.assert_called_once_with(
+        "[infinifi-subscriber] hello",
+        "subscriber_events",
+        disable_notification=True,
+        plain_text=True,
+        source="infinifi_subscriber",
+        origin_protocol=ALERT_PROTOCOL,
+    )
 
 
 # ── notice policy ──────────────────────────────────────────────────────
@@ -247,16 +266,21 @@ def test_daily_summary_is_scheduled_and_survives_restart(inbox: EventInbox) -> N
 
 
 def test_worker_posts_each_event_once_and_ws_outage_notices(tmp_path: Path) -> None:
-    async def scenario() -> list[str]:
+    async def scenario() -> tuple[list[str], list[str]]:
         envio = FakeEnvio()
         envio.set_head(1, 1)
         envio.set_head(8453, 1)
         server = FakeWSServer(envio)
         await server.start()
         sent: list[str] = []
+        events: list[str] = []
         inbox = EventInbox(TIMELOCK_STREAM, str(tmp_path / "sub.db"))
         notices = PilotNotices(
-            Notifier(send=sent.append, min_interval=0), inbox, TIMELOCKS, NoticeConfig(ws_down_seconds=0.2)
+            Notifier(send=sent.append, min_interval=0),
+            inbox,
+            TIMELOCKS,
+            NoticeConfig(ws_down_seconds=0.2),
+            event_notifier=Notifier(send=events.append, min_interval=0),
         )
         config = WorkerConfig(
             # One timed reconcile at startup only, so the WebSocket always sees the event first.
@@ -278,7 +302,7 @@ def test_worker_posts_each_event_once_and_ws_outage_notices(tmp_path: Path) -> N
         try:
             await until(lambda: worker.ws_connected and worker.last_reconcile_at is not None)
             envio.add(make_event(1, 10, ts=int(time.time())))
-            await until(lambda: any("New timelock event" in t for t in sent))
+            await until(lambda: any("New timelock event" in t for t in events))
             # A later snapshot repeating the event must not post it again.
             envio.add(make_event(8453, 5, ts=int(time.time()), address="0x" + "99" * 20))
             await asyncio.sleep(0.2)
@@ -292,13 +316,15 @@ def test_worker_posts_each_event_once_and_ws_outage_notices(tmp_path: Path) -> N
             worker.stop()
             await asyncio.wait_for(task, 5)
             await server.stop()
-        return sent
+        return sent, events
 
-    sent = asyncio.run(scenario())
-    text = "\n\n".join(sent)
-    assert text.count("New timelock event") == 1
-    assert "via WS" in text and "WS miss" not in text
-    assert text.count("WebSocket down") == 1 and text.count("WebSocket reconnected") == 1
+    sent, events = asyncio.run(scenario())
+    event_text = "\n\n".join(events)
+    diagnostics = "\n\n".join(sent)
+    assert event_text.count("New timelock event") == 1
+    assert "via WS" in event_text and "WebSocket down" not in event_text
+    assert "New timelock event" not in diagnostics and "WS miss" not in diagnostics
+    assert diagnostics.count("WebSocket down") == 1 and diagnostics.count("WebSocket reconnected") == 1
 
 
 # ── startup baseline ───────────────────────────────────────────────────

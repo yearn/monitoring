@@ -1,4 +1,4 @@
-"""Decides which pilot notices to post to the errors chat, and when.
+"""Decides when to post subscriber events and operational diagnostics.
 
 The worker calls these hooks at the points where things happen; this class turns
 them into deduplicated notices on a ``Notifier``:
@@ -59,8 +59,11 @@ class PilotNotices:
         labels: Mapping[tuple[str, int], Any],
         config: NoticeConfig = NoticeConfig(),
         now: Callable[[], float] = time.time,
+        *,
+        event_notifier: Notifier | None = None,
     ) -> None:
         self.notifier = notifier
+        self.event_notifier = event_notifier or notifier
         self.inbox = inbox
         self.stream = inbox.stream
         self.labels = labels
@@ -111,10 +114,10 @@ class PilotNotices:
             for event_id in event_ids:
                 by_chain.setdefault(_chain_of(event_id), []).append(event_id)
             for chain_id, ids in sorted(by_chain.items()):
-                self.notifier.post(messages.format_event_burst(chain_id, source, ids, self.stream))
+                self.event_notifier.post(messages.format_event_burst(chain_id, source, ids, self.stream))
             return
         for row in await asyncio.to_thread(self.inbox.get_events, event_ids):
-            self.notifier.post(messages.format_new_event(row, self.labels, self.stream))
+            self.event_notifier.post(messages.format_new_event(row, self.labels, self.stream))
 
     def snapshot_changes(self, changed_ids: list[str] | tuple[str, ...]) -> None:
         """Post one notice per chain for rows a WebSocket snapshot showed changed or restored."""

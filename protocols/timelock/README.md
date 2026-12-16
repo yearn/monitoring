@@ -57,7 +57,7 @@ Supervision: a heartbeat every 30s stores worker status, flags any chain whose i
 
 ### Pilot notices
 
-With `TIMELOCK_SUBSCRIBER_NOTIFY=errors` (or `run --notify errors`), the worker posts plain-text diagnostics to the internal errors chat (`TELEGRAM_TOPIC_ID_ERRORS` or `TELEGRAM_CHAT_ID_ERRORS`), labelled `[timelock-subscriber]` and stored in alert history under `yearn-internal`. Each stream posts under its own label (`[timelock-subscriber]`, `[morpho-subscriber]`), and its texts name the stream ("New Morpho governance event"). They are for comparing the pilot with the scheduled alerts, not alerts themselves. Notices stay off unless an errors chat is configured: `send_error_message` would otherwise fall back to a protocol group.
+With `TIMELOCK_SUBSCRIBER_NOTIFY=errors` (or `run --notify errors`), the worker posts plain-text diagnostics to the internal errors chat (`TELEGRAM_TOPIC_ID_ERRORS` or `TELEGRAM_CHAT_ID_ERRORS`), labelled `[timelock-subscriber]` and stored in alert history under `yearn-internal`. Each stream posts under its own label (`[timelock-subscriber]`, `[morpho-subscriber]`), and its texts name the stream ("New Morpho governance event"). They are for comparing the pilot with the scheduled alerts, not alerts themselves. An errors chat must be configured to enable notices. Set `TELEGRAM_CHAT_ID_SUBSCRIBER_EVENTS` to route first-seen event notices and burst summaries from every stream to a separate Telegram group. Operational notices still go to the errors chat. Add the default monitoring bot to the event group when setting it up.
 
 | Notice | When |
 |---|---|

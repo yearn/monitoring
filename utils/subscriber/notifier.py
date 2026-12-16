@@ -7,17 +7,19 @@ burst. A failed send is logged and dropped. Ingestion never waits on Telegram.
 """
 
 import asyncio
+import os
 from collections.abc import Callable
 from functools import partial
 
 from utils.logger import get_logger
-from utils.telegram import MAX_MESSAGE_LENGTH, error_channel_configured, send_error_message
+from utils.telegram import MAX_MESSAGE_LENGTH, error_channel_configured, send_error_message, send_telegram_message
 
 _logger = get_logger("subscriber.notifier")
 
 # Alert-history key: internal-only, so pilot notices stay off public protocol pages.
 ALERT_PROTOCOL = "yearn-internal"
 NOTIFY_MODES = ("none", "errors")
+EVENT_CHANNEL = "subscriber_events"
 
 _SEPARATOR = "\n\n"
 # Room for the "[<stream>-subscriber] " prefix and Markdown escaping of the text.
@@ -27,13 +29,26 @@ SendFn = Callable[[str], None]
 
 
 def notice_label(stream_name: str) -> str:
-    """Return the errors-chat label for a stream's notices, e.g. ``[timelock-subscriber]``."""
+    """Return the Telegram label for a stream's notices, e.g. ``[timelock-subscriber]``."""
     return f"{stream_name}-subscriber"
 
 
 def send_to_errors_chat(text: str, label: str) -> None:
     """Send one plain-text notice to the internal errors chat under ``[label]``, silently."""
     send_error_message(text, label, source=label.replace("-", "_"), alert_protocol=ALERT_PROTOCOL)
+
+
+def send_to_event_chat(text: str, label: str) -> None:
+    """Send a labelled event notice silently and keep its history internal."""
+    if not send_telegram_message(
+        f"[{label}] {text}",
+        EVENT_CHANNEL,
+        disable_notification=True,
+        plain_text=True,
+        source=label.replace("-", "_"),
+        origin_protocol=ALERT_PROTOCOL,
+    ):
+        raise RuntimeError("Telegram skipped the subscriber event notice")
 
 
 class Notifier:
@@ -99,3 +114,10 @@ def build_notifier(mode: str, stream_name: str) -> Notifier | None:
         _logger.warning("subscriber notices set to errors but no errors chat is configured; notices disabled")
         return None
     return Notifier(send=partial(send_to_errors_chat, label=notice_label(stream_name)))
+
+
+def build_event_notifier(stream_name: str) -> Notifier | None:
+    """Create a separate sender when a subscriber event group is configured."""
+    if not os.getenv(f"TELEGRAM_CHAT_ID_{EVENT_CHANNEL.upper()}"):
+        return None
+    return Notifier(send=partial(send_to_event_chat, label=notice_label(stream_name)))
