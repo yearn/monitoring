@@ -1,25 +1,43 @@
-"""RWA escrow custody, report freshness, and issuer valuation checks."""
+"""RWA escrow report freshness, balance backstop, and issuer valuation checks.
 
-from dataclasses import dataclass, replace
+What a single router transaction did is worked out in
+:mod:`protocols.infinifi.custody`. This module runs the scheduled checks that sit
+behind it: the hourly position-token backstop, book-report freshness, and the
+daily comparison of each escrow book with its issuer price.
+"""
+
+from dataclasses import replace
 from datetime import UTC, datetime
-from decimal import Decimal, localcontext
+from decimal import Decimal
 
-from eth_utils import to_checksum_address
-from web3.exceptions import BadFunctionCallOutput, ContractLogicError, Web3Exception
-from web3.logs import DISCARD
+from web3.exceptions import BadFunctionCallOutput
 
 from protocols.infinifi.common import (
-    USD_STABLE_SYMBOLS,
     address_link,
-    event,
     indexed_event_start_block,
     live_event_cutover_block,
     require_delivery,
     token_amount,
     transaction_hash,
-    tx_link,
     usd,
-    view,
+)
+from protocols.infinifi.custody import (
+    CONSERVED_FLOOR_USD,
+    ERC20_ABI,
+    ESCROW_ABI,
+    ISSUER_CHECKS,
+    ROUTER_POSITIONS,
+    TRANSACTION_EVENTS,
+    UNPRICED_MIN_TOKENS,
+    IssuerCheck,
+    RouterToken,
+    build_custody_alert,
+    checksum,
+    custody_channel,
+    feed_price,
+    quantity,
+    read_token,
+    token_outflow,
 )
 from protocols.infinifi.indexed import fetch_indexed_rows, indexed_logs
 from protocols.infinifi.junior import EscrowBook, read_books
@@ -35,7 +53,6 @@ from utils.cache import (
     write_last_value_with_timestamp_to_file,
 )
 from utils.chains import Chain
-from utils.config import Config
 from utils.logger import get_logger
 from utils.telegram import escape_markdown, send_error_message
 from utils.web3_wrapper import ChainManager, Web3Client
@@ -44,140 +61,109 @@ PROTOCOL = "infinifi"
 logger = get_logger(f"{PROTOCOL}.escrow")
 
 STALE_SECONDS = 48 * 60 * 60
-ROUTER_CUSTODY_THRESHOLD_USD = Config.get_env_int("INFINIFI_ROUTER_CUSTODY_THRESHOLD_USD", 100_000)
-USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
-MAX_ALLOWANCE = 2**256 - 1
 
-# Position tokens the team Safe can move through router externalCall.
-ROUTER_POSITIONS: tuple[tuple[str, str, str], ...] = (
-    ("GDADF", "0x7912Eaff92B2f5Bc64Cdd21C76d79FFC12eA855E", "0x1dd91a111606382b77a917633ed90feaf25e0f76"),
-    ("mF-ONE", "0x88026cd3A7f9Ea4232db0Bc77dAEeeDe3e79C927", "0x238a700ed6165261cf8b2e544ba797bc11e466ba"),
-    ("New Silver 2", "0x6439eb9DADC7977BC1ADC027B10Fb1749AF869A5", "0xe4c72b4de5b0f9accea880ad0b1f944f85a9daa0"),
-    ("JetStream", "0x4a17ed3Fb3D8768B2A05Db6F1d1CFAE108c6Be44", "0x58ff64966a89d62ffaa1b58876dd91a8ee307740"),
-)
-
-_ERC20_ABI = [
-    view("balanceOf", ["uint256"], ["address"]),
-    view("decimals", ["uint8"]),
-    view("symbol", ["string"]),
-]
-_ESCROW_ABI = [
-    view("receiver", ["address"]),
-    view("totalAssets", ["uint256"]),
-    view("assetToken", ["address"]),
-    event(
-        "TokensSent",
-        [
-            ("_timestamp", "uint256", True),
-            ("_farm", "address", False),
-            ("_receiver", "address", False),
-            ("_amount", "uint256", False),
-        ],
-    ),
-    event(
-        "TokensWithdrawn",
-        [
-            ("_timestamp", "uint256", True),
-            ("_farm", "address", False),
-            ("_receiver", "address", False),
-            ("_amount", "uint256", False),
-        ],
-    ),
-    event(
-        "TotalAssetsUpdated",
-        [
-            ("_timestamp", "uint256", True),
-            ("_receiver", "address", False),
-            ("_old", "uint256", False),
-            ("_new", "uint256", False),
-        ],
-    ),
-    event("CallSuccess", [("timestamp", "uint256", True), ("target", "address", False), ("data", "bytes", False)]),
-    event(
-        "WhitelistUpdated",
-        [("timestamp", "uint256", True), ("target", "address", False), ("enabled", "bool", False)],
-    ),
-]
-
-_MOVEMENT_ABI = [
-    event("Transfer", [("from", "address", True), ("to", "address", True), ("value", "uint256", False)]),
-    event("Approval", [("owner", "address", True), ("spender", "address", True), ("value", "uint256", False)]),
-]
 _CUSTODY_STREAM = replace(
     INFINIFI_RISK_STREAM,
     address_field="contractAddress",
     fields="id blockNumber blockTimestamp logIndex eventName contractAddress",
 )
-_CASH_EVENTS = ("TokensSent", "TokensWithdrawn", "CallSuccess", "WhitelistUpdated")
-
-
-@dataclass(frozen=True)
-class IssuerCheck:
-    """One escrow whose book is compared with an issuer price."""
-
-    name: str
-    escrow: str
-    token: str
-    feed: str
-    scale: int
-    threshold: Decimal
-    one_sided: bool
-
-
-# GDADF is one-sided: only a book above the issuer price alerts. The others alert on either side.
-ISSUER_CHECKS: tuple[IssuerCheck, ...] = (
-    IssuerCheck(
-        "GDADF",
-        "0x7912Eaff92B2f5Bc64Cdd21C76d79FFC12eA855E",
-        "0x1dd91a111606382b77a917633ed90feaf25e0f76",
-        "0x98bd3a24d3998EF96b12d896045EaCA7955Ea963",
-        10**18,
-        Decimal("0.05"),
-        True,
-    ),
-    IssuerCheck(
-        "mF-ONE",
-        "0x88026cd3A7f9Ea4232db0Bc77dAEeeDe3e79C927",
-        "0x238a700ed6165261cf8b2e544ba797bc11e466ba",
-        "0xCF4e49f5e750Af8F2f9Aa1642B68E5839D9c1C00",
-        10**18,
-        Decimal("0.02"),
-        False,
-    ),
-    IssuerCheck(
-        "New Silver 2",
-        "0x6439eb9DADC7977BC1ADC027B10Fb1749AF869A5",
-        "0xe4c72b4de5b0f9accea880ad0b1f944f85a9daa0",
-        "0x83E2369A33104120746B589Cc90180ed776fFb91",
-        10**27,
-        Decimal("0.02"),
-        False,
-    ),
+_OUTFLOW_STREAM = replace(
+    INFINIFI_RISK_STREAM,
+    address_field="contractAddress",
+    fields="id blockNumber logIndex eventName contractAddress transactionHash",
 )
+_CASH_EVENTS = (*TRANSACTION_EVENTS, "WhitelistUpdated")
 
 
-def balance_drop_message(name: str, escrow: str, symbol: str, previous: Decimal, current: Decimal) -> str | None:
-    """Describe a fall in a router escrow's position-token balance.
+def reported_outflow(client: Web3Client, escrow: str, token: str, first: int, last: int) -> int:
+    """Sum the position-token outflows a router transaction already accounted for.
+
+    The hourly balance check is a backstop. A drop a router transaction caused has
+    its own summary, so this reads the router's transaction events in the window and
+    adds up what left through them. Whatever is left over moved some other way, such
+    as a ``transferFrom`` through an allowance granted in an earlier transaction.
+
+    Args:
+        client: Ethereum RPC client.
+        escrow: Router escrow address.
+        token: Position token being accounted for.
+        first: First block of the window, inclusive.
+        last: Last block of the window, inclusive.
+
+    Returns:
+        The raw units that left the router through its own transactions. Zero when
+        the window is empty or the index does not cover it.
+    """
+    first = max(first, indexed_event_start_block())
+    if first > last:
+        return 0
+    rows = fetch_indexed_rows({escrow}, first, last, _OUTFLOW_STREAM)
+    transactions = {
+        row["transactionHash"]
+        for row in rows
+        if row["eventName"] in TRANSACTION_EVENTS and row["contractAddress"].lower() == escrow.lower()
+    }
+    raw = 0
+    for transaction in sorted(transactions):
+        receipt = client.eth.get_transaction_receipt(transaction)
+        raw += token_outflow(client, escrow, token, receipt)
+    return raw
+
+
+def balance_drop_message(
+    name: str, escrow: str, token: RouterToken, previous: Decimal, current: Decimal, explained: Decimal
+) -> str | None:
+    """Describe a position-token balance drop that no router transaction explains.
 
     Args:
         name: Issuer label.
         escrow: Escrow address.
-        symbol: Position-token symbol.
+        token: The position token, for its symbol, link, and price.
         previous: Previous balance, in whole tokens.
         current: Current balance, in whole tokens.
+        explained: Net whole tokens that left through the router's own transactions,
+            which already have a custody summary of their own. Negative when those
+            transactions brought more in than they sent out.
 
     Returns:
-        Alert text when the balance fell. The first observation, where
-        ``previous`` is zero, is a baseline and stays quiet.
+        Alert text when an unexplained part of the movement is worth reporting. The
+        first observation, where ``previous`` is zero, is a baseline and stays quiet.
     """
-    if previous <= 0 or current >= previous:
+    if previous <= 0:
         return None
+    # What left by some other route. A router transaction that brought tokens in makes
+    # `explained` negative, so an outflow its inflow masks still surfaces here, and the
+    # balance can even have risen while tokens were drained.
+    unexplained = (previous - current) - explained
+    if unexplained <= 0:
+        return None
+    value = token.price * unexplained if token.price is not None else None
+    if value is not None:
+        if value < CONSERVED_FLOOR_USD:
+            return None
+        worth = f", about {usd(value)}"
+    else:
+        if unexplained < UNPRICED_MIN_TOKENS:
+            return None
+        worth = ""
+    if explained > 0:
+        covered = f"Router transactions in the window account for {quantity(explained)} {token.label()} leaving."
+    elif explained < 0:
+        covered = (
+            f"Router transactions in the window brought {quantity(-explained)} {token.label()} in, "
+            "which this outflow would otherwise have been netted against."
+        )
+    else:
+        covered = "No router transaction in the window accounts for it."
     return (
-        f"⚠️ *Infinifi {name} Position Token Decrease*\n\n"
-        f"{symbol} in the escrow fell from {previous:,.4f} to {current:,.4f}.\n"
+        f"*Infinifi {escape_markdown(name)}: unexplained position token outflow*\n\n"
+        f"{token.label()} in the escrow went from {quantity(previous)} to {quantity(current)}.\n"
+        f"Unexplained: {quantity(unexplained)} {token.label()}{worth}.\n"
+        f"{covered}\n"
+        f"Token: {token.footer()}\n"
         f"Escrow: {address_link(escrow)}\n\n"
-        "The team Safe can move this token through router externalCall without changing "
-        "the escrow's stored assets. A Midas redemption lowers the balance too, so check which it was."
+        "A drop with no router transaction behind it moved through an allowance granted earlier. "
+        "Check the token's transfers out of the escrow."
     )
 
 
@@ -199,32 +185,7 @@ def stale_message(escrow: str, updated_at: int | None, now: int, book_usd: Decim
     if updated_at is not None:
         when = datetime.fromtimestamp(updated_at, UTC).strftime("%d/%m/%Y %H:%M UTC")
         detail = f"last reported its book at {when} ({(now - updated_at) / 3600:.0f}h ago, threshold 48h)."
-    return f"⚠️ *Infinifi RWA Escrow Book Stale*\n\nEscrow {address_link(escrow)} {detail}\nBook: {usd(book_usd)}"
-
-
-def cash_message(escrow: str, log: dict, decimals: int) -> str:
-    """Describe a ``TokensSent`` or ``TokensWithdrawn`` event.
-
-    Args:
-        escrow: Escrow that emitted the event.
-        log: Decoded log.
-        decimals: Asset-token decimals. These events report the asset token.
-
-    Returns:
-        Alert text.
-    """
-    args = log["args"]
-    amount = token_amount(int(args["_amount"]), decimals)
-    kind = "sent out" if log["event"] == "TokensSent" else "withdrawn back"
-    when = datetime.fromtimestamp(int(args["_timestamp"]), UTC).strftime("%d/%m/%Y %H:%M UTC")
-    return (
-        f"⚠️ *Infinifi Escrow Tokens {log['event']}*\n\n"
-        f"{usd(amount)} {kind}.\n"
-        f"Escrow: {address_link(escrow)}\n"
-        f"Receiver: {address_link(args['_receiver'])}\n"
-        f"When: {when}\n"
-        f"Transaction: {tx_link(transaction_hash(log))}"
-    )
+    return f"*Infinifi RWA Escrow Book Stale*\n\nEscrow {address_link(escrow)} {detail}\nBook: {usd(book_usd)}"
 
 
 def price_gap(book: Decimal, fair: Decimal) -> Decimal | None:
@@ -273,7 +234,7 @@ def price_message(check: IssuerCheck, book: Decimal, fair: Decimal, gap: Decimal
     """
     direction = "above" if gap > 0 else "below"
     return (
-        f"⚠️ *Infinifi {check.name} Book Versus Issuer Price*\n\n"
+        f"*Infinifi {check.name} Book Versus Issuer Price*\n\n"
         f"The escrow book is {abs(gap):.2%} {direction} the issuer price, "
         f"past {check.threshold:.0%}.\n"
         f"Book: {usd(book)}\n"
@@ -283,16 +244,12 @@ def price_message(check: IssuerCheck, book: Decimal, fair: Decimal, gap: Decimal
     )
 
 
-def _checksum(value: str) -> str:
-    return to_checksum_address(value)
-
-
 def check_router_balances(client: Web3Client, block_number: int, books: list[EscrowBook]) -> None:
-    """Track known position tokens on each registered router.
+    """Back up the custody summaries with a scheduled position-token balance check.
 
-    The accounting asset is left to the cash-event alerts. A USDC decrease is a
-    normal deposit or withdrawal, and the position-token text would describe it
-    as a Midas redemption.
+    A drop a router transaction caused already has its own summary, so only the
+    part no transaction in the window explains is reported. The accounting asset is
+    left out: a USDC decrease is a normal deposit or withdrawal.
 
     Args:
         client: Ethereum RPC client.
@@ -300,23 +257,35 @@ def check_router_balances(client: Web3Client, block_number: int, books: list[Esc
         books: Funded escrow farms. Unused: USDC on a router is not a position token.
     """
     del books
-    positions = {(_checksum(escrow), _checksum(token)): name for name, escrow, token in ROUTER_POSITIONS}
+    positions = {(checksum(escrow), checksum(token)): name for name, escrow, token in ROUTER_POSITIONS}
     legacy_positions = set(positions)
 
     for (escrow, token), name in positions.items():
-        token_contract = client.get_contract(token, _ERC20_ABI).functions
-        raw = int(token_contract.balanceOf(escrow).call(block_identifier=block_number))
-        decimals = int(token_contract.decimals().call(block_identifier=block_number))
-        symbol = str(token_contract.symbol().call(block_identifier=block_number))
-        current = token_amount(raw, decimals)
+        metadata = read_token(client, token, block_number)
+        raw = int(client.get_contract(token, ERC20_ABI).functions.balanceOf(escrow).call(block_identifier=block_number))
+        current = metadata.amount(raw)
+        if current is None:
+            logger.warning("Cannot scale %s on router %s; balance check skipped", token, escrow)
+            continue
         key = f"{PROTOCOL}_escrow_balance_{escrow.lower()}_{token.lower()}"
+        block_key = f"{key}_block"
         previous = get_last_value_for_key_from_file(cache_filename, key)
         if previous == 0 and (escrow, token) in legacy_positions:
             previous = get_last_value_for_key_from_file(cache_filename, f"{PROTOCOL}_escrow_balance_{escrow.lower()}")
-        message = balance_drop_message(name, escrow, symbol, Decimal(str(previous or 0)), current)
+        since = int(get_last_value_for_key_from_file(cache_filename, block_key) or 0)
+        message = None
+        if previous and since:
+            # Without a block cursor there is no window to attribute the drop to, so the
+            # first run after this check was added records one and judges nothing.
+            raw_explained = reported_outflow(client, escrow, token, since + 1, block_number)
+            explained = metadata.amount(raw_explained) or Decimal(0)
+            message = balance_drop_message(name, escrow, metadata, Decimal(str(previous)), current, explained)
+        elif not since:
+            logger.info("Router %s has no block cursor for %s yet; drop check deferred", escrow, token)
         if message is not None:
-            require_delivery(Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False))
+            require_delivery(Alert(AlertSeverity.HIGH, message, PROTOCOL, channel=custody_channel(), dispatch=False))
         write_last_value_with_timestamp_to_file(cache_filename, key, str(current))
+        write_last_value_with_timestamp_to_file(cache_filename, block_key, block_number)
 
 
 def book_reports(
@@ -345,148 +314,9 @@ def book_reports(
     reports: dict[str, int] = {}
     for row in rows:
         if row["eventName"] == "TotalAssetsUpdated":
-            address = _checksum(row["contractAddress"])
+            address = checksum(row["contractAddress"])
             reports[address] = max(reports.get(address, 0), int(row["blockTimestamp"]))
     return reports, covered
-
-
-@dataclass(frozen=True)
-class RouterToken:
-    """Block-specific symbol, decimals, and estimated USD unit price for a token."""
-
-    symbol: str
-    decimals: int | None
-    price: Decimal | None
-
-
-_USDC_ROUTER_TOKEN = RouterToken(symbol="USDC", decimals=6, price=Decimal(1))
-
-
-def _read_router_token(client: Web3Client, token: str, block: int) -> RouterToken:
-    """Use known Ethereum USDC metadata or read a token's metadata at the event block."""
-    if token == USDC:
-        return _USDC_ROUTER_TOKEN
-
-    erc20 = client.get_contract(token, _ERC20_ABI).functions
-    # The symbol is display-only, and any contract can emit a matching log. An oversized
-    # string length raises OverflowError, which web3 does not wrap.
-    try:
-        symbol = erc20.symbol().call(block_identifier=block).strip()
-    except Web3Exception, UnicodeError, OverflowError:
-        symbol = ""
-    if not symbol.isprintable() or len(symbol) > 64:
-        symbol = ""
-
-    check = next((check for check in ISSUER_CHECKS if check.token.lower() == token.lower()), None)
-    if check is None:
-        # A token without a price always alerts, so failed decimals only cost display detail.
-        try:
-            return RouterToken(symbol, int(erc20.decimals().call(block_identifier=block)), None)
-        except Web3Exception:
-            return RouterToken(symbol, None, None)
-
-    # RPC errors propagate so the caller retries instead of alerting on a missing price.
-    try:
-        decimals = int(erc20.decimals().call(block_identifier=block))
-    except BadFunctionCallOutput, ContractLogicError:
-        return RouterToken(symbol, None, None)
-    try:
-        price = _feed_price(client, check, block)
-    except (BadFunctionCallOutput, ContractLogicError) as error:
-        logger.warning("Cannot value router token %s at block %s: %s", token, block, error)
-        return RouterToken(symbol, decimals, None)
-    return RouterToken(symbol, decimals, price if price > 0 else None)
-
-
-def router_movements(client: Web3Client, escrow: str, log: dict, receipt: dict) -> list[str]:
-    """Render all movements when total outflow or an individual approval crosses the USD threshold.
-
-    Unlimited approvals and movements with an unknown USD value also trigger the alert.
-    """
-    decoder = client.get_contract(escrow, _MOVEMENT_ABI)
-    block = int(log["blockNumber"])
-    tokens: dict[str, RouterToken] = {}
-    lines: list[str] = []
-    outflow_usd = Decimal(0)
-    alert_on_approval = False
-    has_unpriced_movement = False
-    for event_name, owner, counterparty in (("Transfer", "from", "to"), ("Approval", "owner", "spender")):
-        is_transfer = event_name == "Transfer"
-        for movement in getattr(decoder.events, event_name)().process_receipt(receipt, errors=DISCARD):
-            args = movement["args"]
-            raw = int(args["value"])
-            if _checksum(args[owner]) != escrow or not raw:
-                continue
-            recipient = _checksum(args[counterparty])
-            if is_transfer and recipient == escrow:
-                continue
-            # ERC-721 has identical topics, but its third indexed parameter cannot be decoded by this ABI.
-            token = _checksum(movement["address"])
-            if token not in tokens:
-                tokens[token] = _read_router_token(client, token, block)
-            metadata = tokens[token]
-            asset = address_link(token)
-            if metadata.symbol:
-                asset = f"{escape_markdown(metadata.symbol)} ({asset})"
-            verb = "Sent" if is_transfer else "Approved"
-            if not is_transfer and raw == MAX_ALLOWANCE:
-                alert_on_approval = True
-                lines.append(f"{verb} unlimited {asset} to {address_link(recipient)}")
-                continue
-
-            # Compare before rounding for display, including amounts just above the threshold.
-            with localcontext(prec=78):
-                amount = token_amount(raw, metadata.decimals) if metadata.decimals is not None else None
-                value = amount * metadata.price if amount is not None and metadata.price is not None else None
-                if value is not None and is_transfer:
-                    outflow_usd += value
-            if value is None:
-                has_unpriced_movement = True
-            elif not is_transfer and value > ROUTER_CUSTODY_THRESHOLD_USD:
-                alert_on_approval = True
-            quantity = f"{amount:,f}" if amount is not None else f"{raw:,} raw units"
-            lines.append(f"{verb} {quantity} {asset} to {address_link(recipient)}")
-
-    if outflow_usd > ROUTER_CUSTODY_THRESHOLD_USD or alert_on_approval or has_unpriced_movement:
-        return lines
-    return []
-
-
-def build_custody_alert(client: Web3Client, escrow: str, log: dict, receipt: dict | None = None) -> Alert | None:
-    """Render a verified cash, router movement, or whitelist event."""
-    name = log["event"]
-    block = int(log["blockNumber"])
-    if name == "CallSuccess":
-        if receipt is None:
-            receipt = client.eth.get_transaction_receipt(log["transactionHash"])
-        movements = router_movements(client, escrow, log, receipt)
-        if not movements:
-            return None
-        message = (
-            "*Infinifi Escrow Router Custody*\n\n"
-            f"Router: {address_link(escrow)}\n"
-            + "\n".join(movements)
-            + f"\nTransaction: {tx_link(transaction_hash(log))}"
-        )
-        return Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False, include_severity_emoji=False)
-    if name == "WhitelistUpdated":
-        args = log["args"]
-        action = "enabled" if args["enabled"] else "disabled"
-        message = (
-            "⚠️ *Infinifi Escrow Router Whitelist*\n\n"
-            f"Router {address_link(escrow)} {action} {address_link(args['target'])}.\n"
-            f"Transaction: {tx_link(transaction_hash(log))}"
-        )
-        severity = AlertSeverity.HIGH
-    else:
-        asset = client.get_contract(escrow, _ESCROW_ABI).functions.assetToken().call(block_identifier=block)
-        token = client.get_contract(asset, _ERC20_ABI).functions
-        symbol = str(token.symbol().call(block_identifier=block))
-        if symbol not in USD_STABLE_SYMBOLS:
-            raise ValueError(f"Escrow {escrow} asset {symbol} is not a known USD stable")
-        decimals = int(token.decimals().call(block_identifier=block))
-        message, severity = cash_message(escrow, log, decimals), AlertSeverity.MEDIUM
-    return Alert(severity, message, PROTOCOL, dispatch=False)
 
 
 def funding_cutoff_block(client: Web3Client, block_number: int, cutoff: int) -> int:
@@ -506,7 +336,7 @@ def funding_cutoff_block(client: Web3Client, block_number: int, cutoff: int) -> 
 
 def was_funded_at(client: Web3Client, escrow: str, block_number: int) -> bool:
     """Check whether the escrow already carried a book at the start of the freshness window."""
-    contract = client.get_contract(escrow, _ESCROW_ABI)
+    contract = client.get_contract(escrow, ESCROW_ABI)
     try:
         return int(contract.functions.totalAssets().call(block_identifier=block_number)) > 0
     except BadFunctionCallOutput:
@@ -549,37 +379,21 @@ def check_escrow_books(client: Web3Client, block_number: int, now: int, books: l
         if previous:
             logs = [
                 log
-                for log in indexed_logs(client, book.escrow, _ESCROW_ABI, previous + 1, scan_end)
+                for log in indexed_logs(client, book.escrow, ESCROW_ABI, previous + 1, scan_end)
                 if log["event"] in _CASH_EVENTS
             ]
-            seen_router_calls = set()
+            # Every transaction event describes the same transaction, so one of them
+            # carries the summary and the rest are dropped.
+            summarised = set()
             for log in logs:
-                tx = transaction_hash(log)
-                if log["event"] == "CallSuccess":
-                    if tx in seen_router_calls:
+                if log["event"] in TRANSACTION_EVENTS:
+                    tx = transaction_hash(log)
+                    if tx in summarised:
                         continue
-                    seen_router_calls.add(tx)
+                    summarised.add(tx)
                 if alert := build_custody_alert(client, book.escrow, log):
                     require_delivery(alert)
         write_last_value_with_timestamp_to_file(cache_filename, cursor_key, scan_end)
-
-
-def _feed_price(client: Web3Client, check: IssuerCheck, block_number: int) -> Decimal:
-    if check.scale == 10**27:
-        abi = [view("calcSeniorTokenPrice", ["uint256"])]
-        raw = int(
-            client.get_contract(_checksum(check.feed), abi)
-            .functions.calcSeniorTokenPrice()
-            .call(block_identifier=block_number)
-        )
-    else:
-        abi = [view("getDataInBase18", ["uint256"])]
-        raw = int(
-            client.get_contract(_checksum(check.feed), abi)
-            .functions.getDataInBase18()
-            .call(block_identifier=block_number)
-        )
-    return Decimal(raw) / Decimal(check.scale)
 
 
 def check_issuer_prices(client: Web3Client, block_number: int) -> None:
@@ -590,16 +404,16 @@ def check_issuer_prices(client: Web3Client, block_number: int) -> None:
         block_number: Block to read at.
     """
     for check in ISSUER_CHECKS:
-        escrow = _checksum(check.escrow)
-        escrow_contract = client.get_contract(escrow, _ESCROW_ABI).functions
+        escrow = checksum(check.escrow)
+        escrow_contract = client.get_contract(escrow, ESCROW_ABI).functions
         asset = escrow_contract.assetToken().call(block_identifier=block_number)
-        asset_token = client.get_contract(asset, _ERC20_ABI).functions
+        asset_token = client.get_contract(asset, ERC20_ABI).functions
         asset_decimals = int(asset_token.decimals().call(block_identifier=block_number))
         book = token_amount(int(escrow_contract.totalAssets().call(block_identifier=block_number)), asset_decimals)
-        position = client.get_contract(_checksum(check.token), _ERC20_ABI).functions
+        position = client.get_contract(checksum(check.token), ERC20_ABI).functions
         position_decimals = int(position.decimals().call(block_identifier=block_number))
         balance = token_amount(int(position.balanceOf(escrow).call(block_identifier=block_number)), position_decimals)
-        price = _feed_price(client, check, block_number)
+        price = feed_price(client, check, block_number)
         fair = balance * price
         gap = price_gap(book, fair)
         if gap is None:

@@ -189,23 +189,61 @@ sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
 
 `escrow.py` runs hourly.
 
-- **Router balances**: HIGH alert when a router loses its accounting asset or
-  one of the watched position tokens (mGLO, mF-ONE, NS2DRP, jsUSDC). The registry
-  supplies router discovery, including the Credi USDC escrow. Scheduled balances
-  also catch persistent withdrawals through existing token allowances.
+- **Router transactions** (`custody.py`): one summary per router per transaction,
+  whichever of `CallSuccess`, `TokensSent`, and `TokensWithdrawn` it emits. The
+  receipt is read once and turned into the router's net position change:
+
+  - Net ERC-20 flows per token, split between outside counterparties and the
+    router's own farm (resolved from the `FarmRegistry`). An outside leg has to
+    be matched by something coming back; a farm leg has to be matched by the
+    escrow book.
+  - USD values from the stable table (USDC, USDT, DAI, USDS, by address) and the
+    issuer feeds in `ISSUER_CHECKS`.
+  - `totalAssets()` at the block before and at the block of the transaction.
+  - The allowances still outstanding at the end of the block, so an approval the
+    same transaction spent is not reported. Anything worth under $1 is dust.
+  - A label for every address the router sent tokens to, from
+    `KNOWN_COUNTERPARTIES` plus the router's own farm.
+
+  Severity follows the outcome, not the size. LOW and silent when value is
+  conserved and every counterparty is known, so each redemption leaves a record.
+  HIGH when value left with nothing equivalent back (tolerance: the larger of
+  0.5% of the gross outside outflow and `INFINIFI_ROUTER_CONSERVED_FLOOR_USD`,
+  default $1,000; the farm leg is measured against its own share so it cannot
+  widen that slack), a recipient is unlabelled, an open approval is unlimited or to an
+  unlabelled spender, a redemption or subscription price is more than 1% worse
+  than the issuer price, farm cash and the book change disagree, or an unpriced
+  token moved at least one whole unit in either direction, judged leg by leg
+  rather than on the net, since an unpriced token that arrives and leaves in one
+  transaction contributes nothing to the dollar checks. A counterparty missing
+  from the table
+  pages as an unlabelled address until it is added, which is the safe direction
+  to fail. Emergency dispatch is disabled throughout.
+
+  While the wording is being verified these summaries go to their own chat,
+  `TELEGRAM_CHAT_ID_INFINIFI_CUSTODY` (or `TELEGRAM_TOPIC_ID_INFINIFI_CUSTODY` for a
+  topic in the shared topics group). With neither set they go to the protocol's own
+  group, and so does any alert the custody chat rejects, with a note in the errors
+  chat. Setup and the switch to the protocol group are in the
+  [runbook](../../deploy/runbook.md#infinifi-custody-chat).
+- **Whitelist changes**: HIGH, with their own alert, since they change what a
+  router may call rather than what it moved.
+- **Position-token backstop**: the hourly balance check reports only the part of
+  a movement that no router transaction in the window explains, valued at the
+  issuer price. A drop a router transaction caused already has its own summary.
+  What the router's own transactions moved is subtracted as a *signed* net, so a
+  transaction that brought tokens in cannot net off an outflow that never emitted
+  a router event; the balance can even have risen while tokens were drained. An
+  unexplained outflow — for example a `transferFrom` through an allowance granted
+  in an earlier transaction — is HIGH, with the dollar value and the balance left.
+  The accounting asset is left out: a USDC decrease is a normal deposit or
+  withdrawal. The window comes from Envio, which fails loudly rather than
+  under-reporting when the index is behind the block being read, so neither
+  cursor advances and the next run reads the same window again.
 - **Stale book**: MEDIUM alert when an escrow funded for at least 48 hours has
   no `TotalAssetsUpdated` report in that period. Deposits, withdrawals, and
   router calls do not refresh report age. Reports come from Envio. Until the
   index spans 48 hours, an escrow with no indexed report is not judged stale.
-- **Custody events**: `TokensSent` and `TokensWithdrawn` alert at MEDIUM.
-  Whitelist changes alert at HIGH. A router call alerts at HIGH when the router's
-  total outgoing ERC-20 transfers in the transaction or any individual approval
-  exceeds `INFINIFI_ROUTER_CUSTODY_THRESHOLD_USD` (default $100,000). Ethereum USDC
-  uses its configured symbol, six decimals, and a $1 valuation. Valuations for
-  covered position tokens use the existing on-chain issuer feeds.
-  Unlimited approvals and movements with unavailable valuations also alert at HIGH.
-  The alert shows the token amount and symbol, with a link to the token address, and does not include a dollar figure.
-  Emergency dispatch is disabled for custody events.
 
 `issuer_prices.py` runs daily. It values each escrow's position-token balance at the issuer feed and compares it with `totalAssets()`. GDADF alerts when the book is more than 5% above that value. mF-ONE and New Silver 2 alert when the two differ by more than 2% in either direction. HIGH, without emergency dispatch.
 

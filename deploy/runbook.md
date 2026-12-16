@@ -424,6 +424,43 @@ which can repeat messages that already went out. A live Telegram response lost
 after acceptance can also cause a retry. Preserve the inbox and cache files
 for either transition.
 
+### InfiniFi custody chat
+
+The router custody alerts can go to their own Telegram chat while their wording is
+being verified on real transactions. The chat takes three alerts, from both the
+hourly jobs and the live subscriber:
+
+- the per-transaction custody summary, LOW when the transaction is routine and
+  HIGH when it raises a concern;
+- router whitelist changes (HIGH);
+- the hourly position-token backstop (HIGH).
+
+Stale books and issuer-price gaps stay in the InfiniFi group. Severities, alert
+history, and the public protocol page do not change. Shadow delivery still goes to
+the errors chat.
+
+To use the custody chat:
+
+1. Create the chat and add the default monitoring bot to it.
+2. Set `TELEGRAM_CHAT_ID_INFINIFI_CUSTODY=<chat id>` in `/etc/monitoring/.env`
+   (or `TELEGRAM_TOPIC_ID_INFINIFI_CUSTODY` for a topic in the shared topics group).
+3. Restart the scheduled runner and the subscriber so both read the new value:
+
+   ```sh
+   sudo systemctl restart monitoring monitoring-timelock-subscriber
+   ```
+
+To switch the alerts to production, which is the InfiniFi group, remove both
+variables from `/etc/monitoring/.env` and restart the same two units. Do this once
+the summaries have read correctly for real redemptions, subscriptions, and cash
+returns. Nothing is replayed: the change only affects alerts sent after the restart.
+
+If Telegram rejects a send to the custody chat, for example because the bot is not
+in it, the alert goes to the InfiniFi group instead and the errors chat gets a note
+with the reason. A broken custody chat therefore never holds back an alert or the
+checks that run after it. A reorg correction is sent to whichever chat took the
+original alert.
+
 
 ### Controlled recovery tests
 
