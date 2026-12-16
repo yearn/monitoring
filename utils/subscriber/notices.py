@@ -11,6 +11,10 @@ them into deduplicated notices on a ``Notifier``:
 - HTTP reconciliation failing several cycles in a row, and recovering;
 - a daily report summary.
 
+New events and changed rows go to the event notifier, which is the errors chat
+unless a subscriber event group is configured. Everything else is an operational
+diagnostic and always goes to the errors chat.
+
 Hooks that read the inbox run their queries in a thread; posting never blocks.
 """
 
@@ -120,12 +124,16 @@ class PilotNotices:
             self.event_notifier.post(messages.format_new_event(row, self.labels, self.stream))
 
     def snapshot_changes(self, changed_ids: list[str] | tuple[str, ...]) -> None:
-        """Post one notice per chain for rows a WebSocket snapshot showed changed or restored."""
+        """Post one notice per chain for rows a WebSocket snapshot showed changed or restored.
+
+        Changes follow the event notices, so whoever saw an event announced also
+        sees that it was later rewritten.
+        """
         by_chain: dict[int, int] = {}
         for event_id in changed_ids:
             by_chain[_chain_of(event_id)] = by_chain.get(_chain_of(event_id), 0) + 1
         for chain_id, count in sorted(by_chain.items()):
-            self.notifier.post(
+            self.event_notifier.post(
                 messages.format_changes(chain_id, "ws", changed=count, restored=0, removed=0, stream=self.stream)
             )
 
@@ -140,7 +148,7 @@ class PilotNotices:
                 if ws_expected and missed:
                     self.notifier.post(messages.format_ws_miss(chain.chain_id, missed))
             if chain.changed or chain.restored or chain.removed:
-                self.notifier.post(
+                self.event_notifier.post(
                     messages.format_changes(
                         chain.chain_id, "http", chain.changed, chain.restored, chain.removed, self.stream
                     )

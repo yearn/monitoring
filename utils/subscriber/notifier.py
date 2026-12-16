@@ -7,12 +7,17 @@ burst. A failed send is logged and dropped. Ingestion never waits on Telegram.
 """
 
 import asyncio
-import os
 from collections.abc import Callable
 from functools import partial
 
 from utils.logger import get_logger
-from utils.telegram import MAX_MESSAGE_LENGTH, error_channel_configured, send_error_message, send_telegram_message
+from utils.telegram import (
+    MAX_MESSAGE_LENGTH,
+    channel_configured,
+    error_channel_configured,
+    send_error_message,
+    send_telegram_message,
+)
 
 _logger = get_logger("subscriber.notifier")
 
@@ -24,6 +29,8 @@ EVENT_CHANNEL = "subscriber_events"
 _SEPARATOR = "\n\n"
 # Room for the "[<stream>-subscriber] " prefix and Markdown escaping of the text.
 _MAX_BATCH_CHARS = MAX_MESSAGE_LENGTH // 2
+# Keeps a Telegram error readable when it is appended to a fallback notice.
+_MAX_REASON_CHARS = 200
 
 SendFn = Callable[[str], None]
 
@@ -39,16 +46,33 @@ def send_to_errors_chat(text: str, label: str) -> None:
 
 
 def send_to_event_chat(text: str, label: str) -> None:
-    """Send a labelled event notice silently and keep its history internal."""
-    if not send_telegram_message(
-        f"[{label}] {text}",
-        EVENT_CHANNEL,
-        disable_notification=True,
-        plain_text=True,
-        source=label.replace("-", "_"),
-        origin_protocol=ALERT_PROTOCOL,
-    ):
-        raise RuntimeError("Telegram skipped the subscriber event notice")
+    """Send a labelled event notice silently to the event group, keeping its history internal.
+
+    A notice the event group does not take goes to the errors chat with the reason,
+    which is where it went before the group existed. A wrong chat id or a bot that
+    was never added to the group must not lose event notices.
+
+    Args:
+        text: Notice text, without the label.
+        label: Stream label from ``notice_label``.
+    """
+    try:
+        delivered = send_telegram_message(
+            f"[{label}] {text}",
+            EVENT_CHANNEL,
+            disable_notification=True,
+            plain_text=True,
+            source=label.replace("-", "_"),
+            origin_protocol=ALERT_PROTOCOL,
+        )
+        reason = "send skipped, check its bot token and chat or topic id"
+    except Exception as error:  # noqa: BLE001 - any failure falls back instead of losing the notice
+        delivered = False
+        reason = str(error)[:_MAX_REASON_CHARS]
+    if delivered:
+        return
+    _logger.warning("subscriber event group did not take a notice (%s); using the errors chat", reason)
+    send_to_errors_chat(f"{text}{_SEPARATOR}(Event group unavailable: {reason})", label)
 
 
 class Notifier:
@@ -117,7 +141,14 @@ def build_notifier(mode: str, stream_name: str) -> Notifier | None:
 
 
 def build_event_notifier(stream_name: str) -> Notifier | None:
-    """Create a separate sender when a subscriber event group is configured."""
-    if not os.getenv(f"TELEGRAM_CHAT_ID_{EVENT_CHANNEL.upper()}"):
+    """Create a separate sender when a subscriber event group or topic is configured.
+
+    Args:
+        stream_name: Stream whose label prefixes each notice.
+
+    Returns:
+        A notifier for the event group, or None so event notices stay in the errors chat.
+    """
+    if not channel_configured(EVENT_CHANNEL):
         return None
     return Notifier(send=partial(send_to_event_chat, label=notice_label(stream_name)))

@@ -293,8 +293,11 @@ alerts through the subscriber.
 
 With `TIMELOCK_SUBSCRIBER_NOTIFY=errors`, the worker posts diagnostics to the
 internal errors chat. Set `TELEGRAM_CHAT_ID_SUBSCRIBER_EVENTS` to send first-seen
-Timelock, Morpho, and InfiniFi events and their burst summaries to a separate
-group. Add the configured Telegram bot to that group. Design notes are in
+Timelock, Morpho, and InfiniFi events, their burst summaries, and later changes to
+those events (reorgs) to a separate group. `TELEGRAM_TOPIC_ID_SUBSCRIBER_EVENTS`
+selects a topic in the shared topics group instead. Add the configured Telegram bot
+to that group. A notice the group does not take is posted to the errors chat with
+the reason, so a wrong id or a missing bot shows up there. Design notes are in
 [`protocols/timelock/README.md`](../protocols/timelock/README.md#continuous-subscriber-pilot).
 
 ```sh
@@ -438,11 +441,11 @@ Set in `/etc/monitoring/.env`, then restart the unit:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `EVENT_SUBSCRIBER_STREAMS` | `timelock` | Streams to follow: `timelock`, `morpho`, comma-separated |
+| `EVENT_SUBSCRIBER_STREAMS` | `timelock` | Streams to follow: `timelock`, `morpho`, `infinifi`, comma-separated |
 | `MORPHO_LIVE_DELIVERY` | `shadow` | Live Morpho governance decisions: `shadow` posts them to the internal errors chat (records only without one); `observe` records them only; `production` sends them to the Morpho channel |
 | `TIMELOCK_SUBSCRIBER_TRANSPORT` | `both` | `both`, `ws`, or `http` (every stream) |
 | `TIMELOCK_SUBSCRIBER_NOTIFY` | `none` | `errors` enables subscriber diagnostics and event notices (needs `TELEGRAM_TOPIC_ID_ERRORS` or `TELEGRAM_CHAT_ID_ERRORS`) |
-| `TELEGRAM_CHAT_ID_SUBSCRIBER_EVENTS` | errors chat | Telegram group for first-seen event notices and burst summaries from every subscriber stream |
+| `TELEGRAM_CHAT_ID_SUBSCRIBER_EVENTS` | errors chat | Telegram group for first-seen event notices, burst summaries, and change notices from every subscriber stream. `TELEGRAM_TOPIC_ID_SUBSCRIBER_EVENTS` selects a topic instead. Failed sends fall back to the errors chat |
 | `TIMELOCK_SUBSCRIBER_RECONCILE_SECONDS` | `60` | HTTP reconcile interval |
 | `TIMELOCK_SUBSCRIBER_STALL_SECONDS` | `900` | Indexed head age that counts as stalled |
 | `TIMELOCK_SUBSCRIBER_START_LOOKBACK_SECONDS` | `0` | History to backfill on a chain's first run |

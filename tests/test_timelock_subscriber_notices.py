@@ -19,6 +19,7 @@ from utils.subscriber.notifier import (
     build_event_notifier,
     build_notifier,
     send_to_errors_chat,
+    send_to_event_chat,
 )
 from utils.subscriber.reconcile import ChainReconcileResult, ReconcileConfig, ReconcileReport
 from utils.subscriber.stream import EventStream
@@ -139,6 +140,43 @@ def test_build_event_notifier_routes_to_configured_group(monkeypatch: pytest.Mon
     )
 
 
+def test_build_event_notifier_accepts_a_topic_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    # send_telegram_message routes to a topic before a chat id, so either one enables the group.
+    monkeypatch.setenv("TELEGRAM_TOPIC_ID_SUBSCRIBER_EVENTS", "42")
+    assert isinstance(build_event_notifier("timelock"), Notifier)
+
+
+def test_delivered_event_notice_stays_out_of_the_errors_chat() -> None:
+    with (
+        patch("utils.subscriber.notifier.send_telegram_message", return_value=True),
+        patch("utils.subscriber.notifier.send_error_message") as errors,
+    ):
+        send_to_event_chat("hello", "timelock-subscriber")
+    errors.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("outcome", "reason"),
+    [
+        (False, "send skipped, check its bot token and chat or topic id"),
+        (RuntimeError("Forbidden: bot is not a member of the supergroup chat"), "bot is not a member"),
+    ],
+)
+def test_event_notice_falls_back_to_the_errors_chat(outcome: bool | Exception, reason: str) -> None:
+    failure = outcome if isinstance(outcome, Exception) else None
+    with (
+        patch("utils.subscriber.notifier.send_telegram_message", return_value=outcome, side_effect=failure),
+        patch("utils.subscriber.notifier.send_error_message") as errors,
+    ):
+        send_to_event_chat("hello", "timelock-subscriber")
+    errors.assert_called_once()
+    text, label = errors.call_args.args
+    assert text.startswith("hello\n\n(Event group unavailable: ")
+    assert reason in text
+    assert label == "timelock-subscriber"
+    assert errors.call_args.kwargs == {"source": "timelock_subscriber", "alert_protocol": ALERT_PROTOCOL}
+
+
 # ── notice policy ──────────────────────────────────────────────────────
 
 
@@ -196,6 +234,24 @@ def test_reconcile_notices_skip_initialization_and_flag_ws_misses(notices: Pilot
     assert posted[0].startswith("🛰️ New timelock event via HTTP")
     assert posted[1].startswith("⚠️ WS miss: HTTP reconciliation found 1 event(s) on Mainnet")
     assert posted[2].startswith("🔀 Indexed timelock events changed on Mainnet (seen via HTTP): 1 changed, 2 removed")
+
+
+def test_change_notices_follow_events_to_the_event_group(inbox: EventInbox) -> None:
+    diagnostics, events = RecordingNotifier(), RecordingNotifier()
+    notices = PilotNotices(diagnostics, inbox, TIMELOCKS, now=lambda: 0.0, event_notifier=events)
+    inbox.observe([make_event(1, 10)], SOURCE_HTTP, 1_700_000_100.0)
+    notices.snapshot_changes(["1_10_0"])
+    report = ReconcileReport(
+        started_at=0,
+        chains=[ChainReconcileResult(chain_id=1, new=1, new_ids=["1_10_0"], changed=1, removed=2)],
+    )
+    asyncio.run(notices.reconcile(report, ws_expected=True))
+
+    # The group that saw the event announced also sees it rewritten, from either transport.
+    assert [text.split(" ", 1)[0] for text in events.posted] == ["🔀", "🛰️", "🔀"]
+    assert "seen via WS" in events.posted[0] and "seen via HTTP" in events.posted[2]
+    (diagnostic,) = diagnostics.posted
+    assert diagnostic.startswith("⚠️ WS miss")
 
 
 def test_reconcile_failure_streak_is_announced_once_and_recovery_after(notices: PilotNotices) -> None:
