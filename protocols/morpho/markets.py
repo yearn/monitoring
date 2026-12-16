@@ -7,6 +7,7 @@ This module checks Morpho markets for:
 3. Low liquidity
 """
 
+import math
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Dict, List
@@ -25,6 +26,7 @@ from protocols.morpho._shared import (
     require_configured_keys,
 )
 from protocols.morpho.config import (
+    MORPHO_BLUE_BY_CHAIN,
     VAULTS_V1_BY_CHAIN,
     VAULTS_V2_BY_CHAIN,
     YV_COLLATERAL_MARKETS_BY_ASSET,
@@ -42,6 +44,7 @@ from protocols.morpho.risk import (
     is_bad_debt_excessive,
     is_low_liquidity,
 )
+from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.chains import Chain
 from utils.logger import get_logger
@@ -57,11 +60,17 @@ YV_COLLATERAL_AT_RISK_POINTS = 50  # 2% increments for the stable-market shock
 YV_COLLATERAL_STABLE_PRICE_SHOCK = 0.02
 YV_COLLATERAL_VOLATILE_PRICE_SHOCK = 0.15
 YV_COLLATERAL_FALLBACK_PRICE_SHOCK = 0.10
+YV_COLLATERAL_MAX_REDEEM_LOSS_BPS = 1  # tolerate strategy rounding, not a real loss
+ABI_YEARN_V3_VAULT = load_abi("common-abi/YearnV3Vault.json")
 
 
 @dataclass
 class LiquidityGroup:
-    """Combined v1/v2 withdrawable liquidity for one YV-collateral underlying asset on a chain."""
+    """Combined v1/v2 withdrawable liquidity for one YV-collateral underlying asset on a chain.
+
+    ``combined_liquidity`` covers the Morpho vaults only. It misses idle and other strategies
+    of the Yearn collateral vault, so it is just the fallback for ``load_redeemable_collateral_usd``.
+    """
 
     asset_symbol: str
     asset_address: str  # lowercase
@@ -540,12 +549,55 @@ def get_markets_collateral_at_risk_usd(market_shocks: Dict[str, float], chain: C
     return collateral_at_risk_by_market
 
 
+def load_redeemable_collateral_usd(chain: Chain, markets: List[Dict[str, Any]]) -> Dict[str, float]:
+    """Read how much Yearn vault collateral held by Morpho can be redeemed right now.
+
+    ``maxRedeem`` counts the vault's own idle plus what its strategies can release,
+    which is what a liquidator can turn into the underlying asset. Shares are valued at
+    the market's collateral price, the same basis as collateral at risk.
+
+    Args:
+        chain: Chain the markets are on.
+        markets: GraphQL market items with a Yearn vault as collateral.
+
+    Returns:
+        Lowercase collateral vault address to redeemable USD. Empty when the read
+        fails, so callers fall back to the Morpho vault liquidity estimate.
+    """
+    if not markets:
+        return {}
+    morpho_address = MORPHO_BLUE_BY_CHAIN.get(chain)
+    if morpho_address is None:
+        raise MorphoMonitoringError(f"No Morpho Blue address configured for YV collateral markets on {chain.name}")
+
+    # One read per vault, even when it backs several markets.
+    market_by_vault = {market["collateralAsset"]["address"].lower(): market for market in markets}
+    try:
+        client = ChainManager.get_client(chain)
+        with client.batch_requests() as batch:
+            for vault_address in market_by_vault:
+                vault = client.get_contract(Web3.to_checksum_address(vault_address), ABI_YEARN_V3_VAULT)
+                batch.add(vault.functions.maxRedeem(morpho_address, YV_COLLATERAL_MAX_REDEEM_LOSS_BPS))
+            redeemable_shares = client.execute_batch(batch)
+        return {
+            vault_address: int(shares)
+            * float(market["state"]["collateralAssetsUsd"])
+            / int(market["state"]["collateralAssets"])
+            for (vault_address, market), shares in zip(market_by_vault.items(), redeemable_shares, strict=True)
+        }
+    except Exception:  # noqa: BLE001 - a failed read falls back to the Morpho vault estimate
+        logger.warning(
+            "Failed to read redeemable YV collateral on %s; using Morpho vault liquidity", chain.name, exc_info=True
+        )
+        return {}
+
+
 def check_yv_collateral_market_liquidity(
     chain: Chain,
     configured_markets: List[Dict[str, Any]],
     liquidity_by_asset: Dict[str, LiquidityGroup],
 ) -> None:
-    """Alert only when underlying liquidity cannot cover risky direct YV collateral liquidations."""
+    """Alert only when redeemable YV collateral cannot cover risky direct YV collateral liquidations."""
     markets = collect_yv_collateral_markets(chain, configured_markets, liquidity_by_asset)
     if not markets:
         return
@@ -556,7 +608,7 @@ def check_yv_collateral_market_liquidity(
     }
     collateral_at_risk_by_market = get_markets_collateral_at_risk_usd(market_shocks, chain)
 
-    checks_by_asset: Dict[str, Dict[str, Any]] = {}
+    checks_by_vault: Dict[str, Dict[str, Any]] = {}
     for market_id, (market, liquidity_group) in markets.items():
         price_shock = market_shocks[market_id]
         collateral_at_risk = collateral_at_risk_by_market.get(market_id)
@@ -572,10 +624,15 @@ def check_yv_collateral_market_liquidity(
             )
             continue
 
-        required_liquidity = collateral_at_risk * YV_COLLATERAL_LIQUIDATION_BUFFER
-        group_check = checks_by_asset.setdefault(
-            liquidity_group.asset_address,
+        # The buffer cannot require redeeming more than the market's whole collateral.
+        required_liquidity = min(
+            collateral_at_risk * YV_COLLATERAL_LIQUIDATION_BUFFER,
+            market["state"].get("collateralAssetsUsd") or math.inf,
+        )
+        group_check = checks_by_vault.setdefault(
+            market["collateralAsset"]["address"].lower(),
             {
+                "market": market,
                 "liquidity_group": liquidity_group,
                 "total_collateral_at_risk": 0.0,
                 "total_required_liquidity": 0.0,
@@ -590,23 +647,34 @@ def check_yv_collateral_market_liquidity(
             f"({price_shock:.0%} shock, LLTV {parse_lltv(market.get('lltv')):.1%})"
         )
 
-    for group_check in checks_by_asset.values():
+    redeemable_by_vault = load_redeemable_collateral_usd(chain, [check["market"] for check in checks_by_vault.values()])
+    for vault_address, group_check in checks_by_vault.items():
         liquidity_group = group_check["liquidity_group"]
-        combined_liquidity = liquidity_group.combined_liquidity
-        required_liquidity = group_check["total_required_liquidity"]
-        coverage = combined_liquidity / required_liquidity
         asset_symbol = liquidity_group.asset_symbol
+        collateral_symbol = group_check["market"]["collateralAsset"]["symbol"]
+        if vault_address in redeemable_by_vault:
+            available_liquidity = redeemable_by_vault[vault_address]
+            liquidity_source = f"redeemable from {collateral_symbol}"
+        else:
+            available_liquidity = liquidity_group.combined_liquidity
+            liquidity_source = f"Morpho vaults only, {collateral_symbol} read failed"
+        required_liquidity = group_check["total_required_liquidity"]
+        coverage = available_liquidity / required_liquidity
 
         logger.info(
-            "YV collateral liquidity check for %s on %s: $%s liquidity, $%s collateral at risk, %sx coverage",
+            "YV collateral liquidity check for %s on %s: $%s liquidity (%s), $%s collateral at risk, %sx coverage",
             asset_symbol,
             chain.name,
-            f"{combined_liquidity:,.2f}",
+            f"{available_liquidity:,.2f}",
+            liquidity_source,
             f"{group_check['total_collateral_at_risk']:,.2f}",
             f"{coverage:.2f}",
         )
 
-        if combined_liquidity >= required_liquidity:
+        # maxRedeem can round one share below a fully redeemable balance.
+        if available_liquidity >= required_liquidity or math.isclose(
+            available_liquidity, required_liquidity, rel_tol=1e-6
+        ):
             continue
 
         vault_list = ", ".join(liquidity_group.vault_names)
@@ -614,7 +682,7 @@ def check_yv_collateral_market_liquidity(
         message = (
             f"⚠️ Insufficient {asset_symbol} unwind liquidity for YV collateral markets on {chain.name}\n"
             f"🏦 Vaults: {vault_list}\n"
-            f"💰 Withdrawable {asset_symbol}: ${combined_liquidity:,.2f}\n"
+            f"💰 Withdrawable {asset_symbol}: ${available_liquidity:,.2f} ({liquidity_source})\n"
             f"🔥 Total collateral at risk: ${group_check['total_collateral_at_risk']:,.2f}\n"
             f"📊 Required with buffer: ${required_liquidity:,.2f} ({coverage:.2f}x coverage)\n"
             f"💹 Markets:\n{market_lines}\n"
@@ -768,7 +836,7 @@ _VAULTS_QUERY = """
                     symbol
                     chain { id }
                 }
-                state { borrowAssetsUsd }
+                state { borrowAssetsUsd collateralAssets collateralAssetsUsd }
             }
         }
     }

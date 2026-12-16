@@ -412,6 +412,18 @@ def _channel_configured(channel: str) -> bool:
     return bool(os.getenv(f"TELEGRAM_TOPIC_ID_{channel.upper()}") or os.getenv(f"TELEGRAM_CHAT_ID_{channel.upper()}"))
 
 
+def channel_configured(channel: str) -> bool:
+    """Return True if ``channel`` has its own topic or chat id.
+
+    ``send_telegram_message`` routes to a topic first and to a chat id otherwise, so a
+    caller choosing between a dedicated channel and a fallback must check both.
+
+    Args:
+        channel: Channel key, as passed to ``send_telegram_message``.
+    """
+    return _channel_configured(channel)
+
+
 def error_channel_configured() -> bool:
     """Return True if the dedicated errors chat or topic is configured.
 

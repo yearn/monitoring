@@ -1,4 +1,4 @@
-"""Decides which pilot notices to post to the errors chat, and when.
+"""Decides when to post subscriber events and operational diagnostics.
 
 The worker calls these hooks at the points where things happen; this class turns
 them into deduplicated notices on a ``Notifier``:
@@ -10,6 +10,12 @@ them into deduplicated notices on a ``Notifier``:
 - a chain's indexed head stalling, and recovering;
 - HTTP reconciliation failing several cycles in a row, and recovering;
 - a daily report summary.
+
+New events and changed rows go to the event notifier, which is the errors chat
+unless a subscriber event group is configured. WebSocket outages, stalled heads,
+and reconcile failure streaks are indexer problems and go to the health notifier,
+which is the errors chat unless the Envio chat is configured. WS misses and the
+daily summary always go to the errors chat.
 
 Hooks that read the inbox run their queries in a thread; posting never blocks.
 """
@@ -59,8 +65,13 @@ class PilotNotices:
         labels: Mapping[tuple[str, int], Any],
         config: NoticeConfig = NoticeConfig(),
         now: Callable[[], float] = time.time,
+        *,
+        event_notifier: Notifier | None = None,
+        health_notifier: Notifier | None = None,
     ) -> None:
         self.notifier = notifier
+        self.event_notifier = event_notifier or notifier
+        self.health_notifier = health_notifier or notifier
         self.inbox = inbox
         self.stream = inbox.stream
         self.labels = labels
@@ -72,6 +83,19 @@ class PilotNotices:
         self.reconcile_failure_notified = False
         self.now = now
         self.baseline: float | None = None
+
+    def notifiers(self) -> list[tuple[str, Notifier]]:
+        """Return each distinct notifier once, with the name of the task that drains it."""
+        named = (
+            ("notifier", self.notifier),
+            ("event_notifier", self.event_notifier),
+            ("health_notifier", self.health_notifier),
+        )
+        distinct: list[tuple[str, Notifier]] = []
+        for name, notifier in named:
+            if all(notifier is not seen for _name, seen in distinct):
+                distinct.append((name, notifier))
+        return distinct
 
     # ── events ────────────────────────────────────────────────────────
 
@@ -111,18 +135,22 @@ class PilotNotices:
             for event_id in event_ids:
                 by_chain.setdefault(_chain_of(event_id), []).append(event_id)
             for chain_id, ids in sorted(by_chain.items()):
-                self.notifier.post(messages.format_event_burst(chain_id, source, ids, self.stream))
+                self.event_notifier.post(messages.format_event_burst(chain_id, source, ids, self.stream))
             return
         for row in await asyncio.to_thread(self.inbox.get_events, event_ids):
-            self.notifier.post(messages.format_new_event(row, self.labels, self.stream))
+            self.event_notifier.post(messages.format_new_event(row, self.labels, self.stream))
 
     def snapshot_changes(self, changed_ids: list[str] | tuple[str, ...]) -> None:
-        """Post one notice per chain for rows a WebSocket snapshot showed changed or restored."""
+        """Post one notice per chain for rows a WebSocket snapshot showed changed or restored.
+
+        Changes follow the event notices, so whoever saw an event announced also
+        sees that it was later rewritten.
+        """
         by_chain: dict[int, int] = {}
         for event_id in changed_ids:
             by_chain[_chain_of(event_id)] = by_chain.get(_chain_of(event_id), 0) + 1
         for chain_id, count in sorted(by_chain.items()):
-            self.notifier.post(
+            self.event_notifier.post(
                 messages.format_changes(chain_id, "ws", changed=count, restored=0, removed=0, stream=self.stream)
             )
 
@@ -137,7 +165,7 @@ class PilotNotices:
                 if ws_expected and missed:
                     self.notifier.post(messages.format_ws_miss(chain.chain_id, missed))
             if chain.changed or chain.restored or chain.removed:
-                self.notifier.post(
+                self.event_notifier.post(
                     messages.format_changes(
                         chain.chain_id, "http", chain.changed, chain.restored, chain.removed, self.stream
                     )
@@ -145,14 +173,14 @@ class PilotNotices:
 
         if report.ok:
             if self.reconcile_failure_notified:
-                self.notifier.post(messages.format_reconcile_recovered(self.reconcile_failures))
+                self.health_notifier.post(messages.format_reconcile_recovered(self.reconcile_failures))
             self.reconcile_failures = 0
             self.reconcile_failure_notified = False
             return
         self.reconcile_failures += 1
         if self.reconcile_failures >= self.config.reconcile_failures and not self.reconcile_failure_notified:
             error = report.error or "; ".join(f"chain {c.chain_id}: {c.error}" for c in report.chains if c.error)
-            self.notifier.post(messages.format_reconcile_failing(self.reconcile_failures, error))
+            self.health_notifier.post(messages.format_reconcile_failing(self.reconcile_failures, error))
             self.reconcile_failure_notified = True
 
     # ── WebSocket ─────────────────────────────────────────────────────
@@ -166,7 +194,7 @@ class PilotNotices:
     def ws_connected(self, now: float) -> None:
         """End an outage; post the recovery if its start was announced."""
         if self.ws_down_notified and self.ws_down_since is not None:
-            self.notifier.post(messages.format_ws_up(now - self.ws_down_since))
+            self.health_notifier.post(messages.format_ws_up(now - self.ws_down_since))
         self.ws_down_since = None
         self.ws_down_notified = False
 
@@ -175,7 +203,7 @@ class PilotNotices:
         if self.ws_down_since is None or self.ws_down_notified:
             return
         if now - self.ws_down_since >= self.config.ws_down_seconds:
-            self.notifier.post(messages.format_ws_down(now - self.ws_down_since, self.ws_last_error))
+            self.health_notifier.post(messages.format_ws_down(now - self.ws_down_since, self.ws_last_error))
             self.ws_down_notified = True
 
     # ── heartbeat ─────────────────────────────────────────────────────
@@ -183,9 +211,9 @@ class PilotNotices:
     def stall_changed(self, chain_id: int, stalled: bool, head: int, age: float) -> None:
         """Announce a chain's indexed head stalling or advancing again."""
         if stalled:
-            self.notifier.post(messages.format_stalled(chain_id, head, age))
+            self.health_notifier.post(messages.format_stalled(chain_id, head, age))
         else:
-            self.notifier.post(messages.format_unstalled(chain_id))
+            self.health_notifier.post(messages.format_unstalled(chain_id))
 
     async def maybe_daily_summary(self, now: float) -> None:
         """Post the report summary once per ``summary_interval``, surviving restarts."""

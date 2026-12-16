@@ -2,6 +2,7 @@
 
 import os
 import unittest
+from collections.abc import Mapping
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +17,7 @@ from protocols.morpho._shared import (
     get_vault_url,
 )
 from protocols.morpho.config import (
+    MORPHO_BLUE_BY_CHAIN,
     YV_COLLATERAL_MARKETS_BY_ASSET,
     VaultConfig,
     get_collateral_vaults_by_asset,
@@ -30,6 +32,7 @@ from protocols.morpho.markets import (
     fetch_configured_vaults,
     get_markets_collateral_at_risk_usd,
     get_yv_collateral_liquidity_by_asset,
+    load_redeemable_collateral_usd,
     load_v1_withdraw_queues,
 )
 from protocols.morpho.markets_v2 import (
@@ -295,16 +298,28 @@ class TestMorphoCollateralLiquidity(unittest.TestCase):
 
         self.assertEqual(result, {market_id: (market, liquidity_group)})
 
-    def _run_underfunded_unwind_check(self) -> Any:
-        """Run the YV unwind check on a market whose liquidity cannot cover it."""
+    YV_VAULT = "0x" + "99" * 20
+
+    def _run_unwind_check(
+        self,
+        redeemable: Mapping[str, float],
+        *,
+        at_risk_usd: float = 516_853.61,
+        collateral_usd: float = 2_000_000,
+    ) -> MagicMock:
+        """Run the YV unwind check with $425,077.48 withdrawable from the Morpho vaults."""
         market_id = "0x6691cdcadd5d23ac68d2c1cf54dc97ab8242d2a888230de411094480252c2ed3"
         asset_address = "0x203a662b0bd271a6ed5a60edfbd04bfce608fd36"
         market = {
             "marketId": market_id,
-            "collateralAsset": {"symbol": "yvvbUSDT", "chain": {"id": Chain.KATANA.chain_id}},
+            "collateralAsset": {
+                "address": self.YV_VAULT,
+                "symbol": "yvvbUSDT",
+                "chain": {"id": Chain.KATANA.chain_id},
+            },
             "loanAsset": {"symbol": "vbUSDC"},
             "lltv": str(int(0.86 * 1e18)),
-            "state": {"borrowAssetsUsd": 1_000_000},
+            "state": {"borrowAssetsUsd": 1_000_000, "collateralAssetsUsd": collateral_usd},
         }
         liquidity_by_asset = {
             asset_address: LiquidityGroup(
@@ -319,14 +334,71 @@ class TestMorphoCollateralLiquidity(unittest.TestCase):
         with (
             patch(
                 "protocols.morpho.markets.get_markets_collateral_at_risk_usd",
-                return_value={market_id: 516_853.61},
+                return_value={market_id: at_risk_usd},
             ),
+            patch("protocols.morpho.markets.load_redeemable_collateral_usd", return_value=redeemable),
             patch("protocols.morpho.markets.send_alert") as send,
         ):
             check_yv_collateral_market_liquidity(Chain.KATANA, [market], liquidity_by_asset)
+        return send
 
+    def _run_underfunded_unwind_check(self) -> Any:
+        """Return the alert for a market whose redeemable collateral cannot cover it."""
+        send = self._run_unwind_check({self.YV_VAULT: 300_000})
         send.assert_called_once()
         return send.call_args.args[0]
+
+    def test_redeemable_collateral_overrides_low_morpho_vault_liquidity(self) -> None:
+        self._run_unwind_check({self.YV_VAULT: 700_000}).assert_not_called()
+
+    def test_low_redeemable_collateral_alerts_despite_morpho_vault_liquidity(self) -> None:
+        send = self._run_unwind_check({self.YV_VAULT: 100_000}, at_risk_usd=200_000)
+
+        send.assert_called_once()
+        self.assertIn("$100,000.00 (redeemable from yvvbUSDT)", send.call_args.args[0].message)
+
+    def test_unwind_check_falls_back_to_morpho_vault_liquidity(self) -> None:
+        self._run_unwind_check({}, at_risk_usd=200_000).assert_not_called()
+
+        send = self._run_unwind_check({})
+        send.assert_called_once()
+        self.assertIn("$425,077.48 (Morpho vaults only, yvvbUSDT read failed)", send.call_args.args[0].message)
+
+    def test_unwind_requirement_is_capped_at_market_collateral(self) -> None:
+        # $90k at risk needs $112.5k with the buffer, but Morpho only holds $100k.
+        # A fully redeemable balance can read one share low.
+        fully_redeemable = {self.YV_VAULT: 100_000 * (1 - 1e-9)}
+        self._run_unwind_check(fully_redeemable, at_risk_usd=90_000, collateral_usd=100_000).assert_not_called()
+
+        partly_redeemable = {self.YV_VAULT: 99_000}
+        self._run_unwind_check(partly_redeemable, at_risk_usd=90_000, collateral_usd=100_000).assert_called_once()
+
+    def _redeemable_market(self) -> dict[str, Any]:
+        return {
+            "collateralAsset": {"address": self.YV_VAULT},
+            "state": {"collateralAssets": str(200 * 10**18), "collateralAssetsUsd": 300_000},
+        }
+
+    def test_redeemable_shares_are_valued_at_the_market_collateral_price(self) -> None:
+        client = MagicMock()
+        client.execute_batch.return_value = [80 * 10**18]
+        with patch("protocols.morpho.markets.ChainManager.get_client", return_value=client):
+            redeemable = load_redeemable_collateral_usd(Chain.KATANA, [self._redeemable_market()])
+
+        self.assertEqual(redeemable.keys(), {self.YV_VAULT})
+        self.assertAlmostEqual(redeemable[self.YV_VAULT], 120_000)
+        max_redeem = client.get_contract.return_value.functions.maxRedeem
+        self.assertEqual(max_redeem.call_args.args[0], MORPHO_BLUE_BY_CHAIN[Chain.KATANA])
+
+    def test_redeemable_read_failure_returns_empty_for_fallback(self) -> None:
+        client = MagicMock()
+        client.execute_batch.side_effect = ValueError("rpc unavailable")
+        with patch("protocols.morpho.markets.ChainManager.get_client", return_value=client):
+            self.assertEqual(load_redeemable_collateral_usd(Chain.KATANA, [self._redeemable_market()]), {})
+
+    def test_redeemable_read_requires_a_configured_morpho_address(self) -> None:
+        with self.assertRaisesRegex(MorphoMonitoringError, "No Morpho Blue address"):
+            load_redeemable_collateral_usd(Chain.BASE, [self._redeemable_market()])
 
     def test_unwind_alert_goes_to_curation_chat(self) -> None:
         with patch.dict(os.environ, {"TELEGRAM_CHAT_ID_CURATION": "curation_chat_id"}):

@@ -286,13 +286,23 @@ directly.
 ## Timelock event subscriber (pilot)
 
 `monitoring-timelock-subscriber` is the continuous timelock event worker from
-[#438](https://github.com/yearn/monitoring/issues/438). It runs alongside the
-`timelock-alerts` task (every 30 minutes), which still sends every timelock alert. The pilot
-sends no alerts: it records what it observes in one SQLite inbox per stream
-(`/srv/cache/timelock_subscriber.db`, and `/srv/cache/morpho_subscriber.db` once
-the `morpho` stream is enabled) and journald. With `TIMELOCK_SUBSCRIBER_NOTIFY=errors` it also posts diagnostic
-notices (new events, WebSocket outages, stalls, failures, a daily summary) to the
-internal errors chat; see the timelock README for the list. Stopping it has no effect on alerting. Design notes are in
+[#438](https://github.com/yearn/monitoring/issues/438). It stores events in a SQLite
+inbox per stream and logs to journald. The scheduled `timelock-alerts` task sends
+timelock alerts every 30 minutes. Morpho and InfiniFi can deliver production
+alerts through the subscriber.
+
+With `TIMELOCK_SUBSCRIBER_NOTIFY=errors`, the worker posts diagnostics to the
+internal errors chat. Set `TELEGRAM_CHAT_ID_SUBSCRIBER_EVENTS` to send first-seen
+Timelock, Morpho, and InfiniFi events, their burst summaries, and later changes to
+those events (reorgs) to a separate group. `TELEGRAM_TOPIC_ID_SUBSCRIBER_EVENTS`
+selects a topic in the shared topics group instead. Add the configured Telegram bot
+to that group. A notice the group does not take is posted to the errors chat with
+the reason, so a wrong id or a missing bot shows up there.
+
+With `TELEGRAM_CHAT_ID_ENVIO` set, the worker's indexer-health notices (WebSocket
+down and reconnected, a stalled indexed head, reconciliation failing and recovered)
+go to the Envio chat, next to the scheduled jobs' Envio failures. WS misses and the
+daily summary stay in the errors chat. Design notes are in
 [`protocols/timelock/README.md`](../protocols/timelock/README.md#continuous-subscriber-pilot).
 
 ```sh
@@ -473,10 +483,12 @@ Set in `/etc/monitoring/.env`, then restart the unit:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `EVENT_SUBSCRIBER_STREAMS` | `timelock` | Streams to follow: `timelock`, `morpho`, comma-separated |
+| `EVENT_SUBSCRIBER_STREAMS` | `timelock` | Streams to follow: `timelock`, `morpho`, `infinifi`, comma-separated |
 | `MORPHO_LIVE_DELIVERY` | `shadow` | Live Morpho governance decisions: `shadow` posts them to the internal errors chat (records only without one); `observe` records them only; `production` sends them to the Morpho channel |
 | `TIMELOCK_SUBSCRIBER_TRANSPORT` | `both` | `both`, `ws`, or `http` (every stream) |
-| `TIMELOCK_SUBSCRIBER_NOTIFY` | `none` | `errors` posts pilot notices to the internal errors chat (needs `TELEGRAM_TOPIC_ID_ERRORS` or `TELEGRAM_CHAT_ID_ERRORS`) |
+| `TIMELOCK_SUBSCRIBER_NOTIFY` | `none` | `errors` enables subscriber diagnostics and event notices (needs `TELEGRAM_TOPIC_ID_ERRORS` or `TELEGRAM_CHAT_ID_ERRORS`) |
+| `TELEGRAM_CHAT_ID_ENVIO` | errors chat | Chat for indexer-health notices from every subscriber stream: WebSocket outages, stalled heads, and reconcile failure streaks. Shared with the scheduled jobs' Envio failures |
+| `TELEGRAM_CHAT_ID_SUBSCRIBER_EVENTS` | errors chat | Telegram group for first-seen event notices, burst summaries, and change notices from every subscriber stream. `TELEGRAM_TOPIC_ID_SUBSCRIBER_EVENTS` selects a topic instead. Failed sends fall back to the errors chat |
 | `TIMELOCK_SUBSCRIBER_RECONCILE_SECONDS` | `60` | HTTP reconcile interval |
 | `TIMELOCK_SUBSCRIBER_STALL_SECONDS` | `900` | Indexed head age that counts as stalled |
 | `TIMELOCK_SUBSCRIBER_START_LOOKBACK_SECONDS` | `0` | History to backfill on a chain's first run |

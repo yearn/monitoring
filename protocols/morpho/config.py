@@ -88,6 +88,13 @@ VAULTS_V2_BY_CHAIN: dict[Chain, tuple[VaultConfig, ...]] = {
 }
 
 
+# Morpho Blue singleton on each chain with YV-collateral markets. It holds the collateral
+# shares, so it is the owner used to read how much of them can be redeemed.
+MORPHO_BLUE_BY_CHAIN: dict[Chain, str] = {
+    Chain.KATANA: "0xD50F2DffFd62f94Ee4AEd9ca05C61d0753268aBc",
+}
+
+
 YV_COLLATERAL_MARKETS_BY_ASSET: dict[Chain, dict[str, tuple[str, ...]]] = {
     Chain.KATANA: {
         KATANA_USDC: ("0x6691cdcadd5d23ac68d2c1cf54dc97ab8242d2a888230de411094480252c2ed3",),
