@@ -39,7 +39,7 @@ def test_position_token_decrease_reports_what_no_transaction_explains() -> None:
     """A drop a router transaction caused already has a custody summary of its own."""
     text = _drop("10000", "9000")
     assert text is not None
-    assert "fell from 10,000 to 9,000" in text
+    assert "went from 10,000 to 9,000" in text
     assert "Unexplained: 1,000 mGLO, about $2,000.00." in text
     assert "No router transaction in the window accounts for it." in text
     # The text no longer blames a Midas redemption for any token's drop.
@@ -48,11 +48,29 @@ def test_position_token_decrease_reports_what_no_transaction_explains() -> None:
     partial = _drop("10000", "9000", explained="400")
     assert partial is not None
     assert "Unexplained: 600 mGLO, about $1,200.00." in partial
-    assert "Router transactions in the window account for 400 mGLO." in partial
+    assert "Router transactions in the window account for 400 mGLO leaving." in partial
 
     # Fully explained, and a remainder worth less than the floor, both stay quiet.
     assert _drop("10000", "9000", explained="1000") is None
     assert _drop("10000", "9000", explained="999.8") is None
+
+
+def test_tokens_a_router_transaction_brought_in_cannot_mask_a_drain() -> None:
+    """A negative net widens the unexplained part instead of cancelling it."""
+    # The router gained 900 in its own transaction while an older allowance drained 1,000,
+    # so the balance only fell by 100. Netting those off would hide $2,000 leaving.
+    text = _drop("10000", "9900", explained="-900")
+    assert text is not None
+    assert "Unexplained: 1,000 mGLO, about $2,000.00." in text
+    assert "brought 900 mGLO in" in text
+
+    # The inflow can even leave the balance higher while tokens were drained.
+    rose = _drop("10000", "10800", explained="-2000")
+    assert rose is not None
+    assert "Unexplained: 1,200 mGLO, about $2,400.00." in rose
+
+    # Below the floor it still stays quiet: 200 mGLO is $400.
+    assert _drop("10000", "10800", explained="-1000") is None
 
 
 def test_stale_book_boundary() -> None:
@@ -327,6 +345,7 @@ def test_router_balance_backstop_subtracts_the_summarised_outflow(monkeypatch: p
     # The whole drop is accounted for by router transactions since block 150.
     state[f"infinifi_escrow_balance_{router.lower()}_{token.lower()}"] = "10000"
     monkeypatch.setattr(escrow, "reported_outflow", lambda *_: 1_000 * 10**18)
+
     escrow.check_router_balances(client, 200, [])
     deliver.assert_not_called()
     assert state[f"infinifi_escrow_balance_{router.lower()}_{token.lower()}_block"] == 200
@@ -339,3 +358,40 @@ def test_router_balance_backstop_subtracts_the_summarised_outflow(monkeypatch: p
     alert = deliver.call_args.args[0]
     assert alert.severity == AlertSeverity.HIGH
     assert "Unexplained: 1,000 mGLO, about $2,000.00." in alert.message
+
+
+def test_a_lagging_index_defers_the_backstop_instead_of_paging(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A drop the index has not caught up with must not read as unexplained."""
+    from protocols.infinifi import escrow
+    from utils.subscriber.envio import EnvioQueryError
+
+    position = custody.ROUTER_POSITIONS[0]
+    monkeypatch.setattr(escrow, "ROUTER_POSITIONS", (position,))
+    token = custody.checksum(position[2])
+    router = custody.checksum(position[1])
+    state: dict[str, object] = {
+        f"infinifi_escrow_balance_{router.lower()}_{token.lower()}": "10000",
+        f"infinifi_escrow_balance_{router.lower()}_{token.lower()}_block": 100,
+    }
+    monkeypatch.setattr(escrow, "get_last_value_for_key_from_file", lambda _f, key: state.get(key, 0))
+    monkeypatch.setattr(
+        escrow, "write_last_value_with_timestamp_to_file", lambda _f, key, value: state.__setitem__(key, value)
+    )
+    monkeypatch.setattr(escrow, "read_token", lambda *_: RouterToken(token, "mGLO", 18, Decimal(2)))
+    client = MagicMock()
+    client.get_contract.return_value.functions.balanceOf.return_value.call.return_value = 9_000 * 10**18
+    deliver = MagicMock()
+    monkeypatch.setattr(escrow, "require_delivery", deliver)
+
+    def lagging(*_args: object) -> int:
+        raise EnvioQueryError("InfiniFi events have not been indexed through block 200")
+
+    monkeypatch.setattr(escrow, "reported_outflow", lagging)
+
+    with pytest.raises(EnvioQueryError):
+        escrow.check_router_balances(client, 200, [])
+
+    # Nothing is sent, and neither cursor moves, so the next run reads the same window again.
+    deliver.assert_not_called()
+    assert state[f"infinifi_escrow_balance_{router.lower()}_{token.lower()}"] == "10000"
+    assert state[f"infinifi_escrow_balance_{router.lower()}_{token.lower()}_block"] == 100

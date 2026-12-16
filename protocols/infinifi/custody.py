@@ -410,11 +410,19 @@ class RouterSummary:
 
 
 def _unpriced_concern(flow: TokenFlow) -> bool:
-    """Return whether an unvalued flow is larger than dust."""
-    if flow.token.price is not None or not flow.net_raw:
+    """Return whether an unvalued flow moved more than dust.
+
+    Judged on the larger leg rather than the net. An unpriced token that arrives from
+    the farm and leaves to an outside venue in the same transaction nets to zero, and
+    contributes nothing to the dollar checks either, so the net would hide it.
+    """
+    if flow.token.price is not None:
         return False
-    amount = flow.token.amount(flow.net_raw)
-    return amount is None or abs(amount) >= UNPRICED_MIN_TOKENS
+    moved = max(abs(flow.outside_raw), abs(flow.farm_raw))
+    if not moved:
+        return False
+    amount = flow.token.amount(moved)
+    return amount is None or amount >= UNPRICED_MIN_TOKENS
 
 
 def read_token(client: Web3Client, token: str, block: int) -> RouterToken:
@@ -640,10 +648,13 @@ def summarize(client: Web3Client, escrow: str, block: int, receipt: dict, transa
 
 
 def token_outflow(client: Web3Client, escrow: str, token: str, receipt: dict) -> int:
-    """Return the raw amount of one token that left the router in a transaction.
+    """Return the raw net amount of one token that left the router in a transaction.
 
-    Netted against anything of the same token that came back, and floored at zero,
-    so the hourly balance backstop can subtract what a router transaction explains.
+    Signed, and deliberately not floored at zero: a transaction that brought tokens
+    in raises the router's balance, so flooring it would let that inflow cancel an
+    outflow the hourly backstop is meant to catch. The backstop subtracts this from
+    the observed balance change, so a negative value widens the unexplained part
+    rather than shrinking it.
 
     Args:
         client: Ethereum RPC client, used only for its log decoder.
@@ -652,7 +663,7 @@ def token_outflow(client: Web3Client, escrow: str, token: str, receipt: dict) ->
         receipt: The transaction's receipt.
 
     Returns:
-        The net outflow in raw units, or zero when the router gained the token.
+        The net outflow in raw units. Negative when the router gained the token.
     """
     escrow, token = checksum(escrow), checksum(token)
     decoder = client.get_contract(escrow, MOVEMENT_ABI)
@@ -668,7 +679,7 @@ def token_outflow(client: Web3Client, escrow: str, token: str, receipt: dict) ->
             net += int(args["value"])
         elif recipient == escrow:
             net -= int(args["value"])
-    return max(net, 0)
+    return net
 
 
 def _outstanding(
@@ -725,10 +736,20 @@ def concerns(summary: RouterSummary) -> list[str]:
             f"{usd(summary.farm_usd)} of cash against a book change of {usd(summary.book_change)}."
         )
     for flow in summary.unpriced:
-        amount = flow.token.amount(flow.net_raw)
-        size = quantity(amount) if amount is not None else f"{flow.net_raw:,} raw units"
-        found.append(f"{flow.token.label()} has no price, and {size} moved.")
+        found.append(f"{flow.token.label()} has no price. It moved {_unpriced_size(flow)}.")
     return found
+
+
+def _unpriced_size(flow: TokenFlow) -> str:
+    """Describe what an unvalued token did, leg by leg, since it cannot be summed."""
+    legs = []
+    for raw, where in ((flow.outside_raw, "with outside counterparties"), (flow.farm_raw, "with the farm")):
+        if not raw:
+            continue
+        amount = flow.token.amount(raw)
+        size = quantity(abs(amount)) if amount is not None else f"{abs(raw):,} raw units"
+        legs.append(f"{size} {'in' if raw > 0 else 'out'} {where}")
+    return " and ".join(legs)
 
 
 def _approval_amount(approval: OutstandingApproval) -> str:

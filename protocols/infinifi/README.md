@@ -213,7 +213,10 @@ sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
   widen that slack), a recipient is unlabelled, an open approval is unlimited or to an
   unlabelled spender, a redemption or subscription price is more than 1% worse
   than the issuer price, farm cash and the book change disagree, or an unpriced
-  token moved at least one whole unit. A counterparty missing from the table
+  token moved at least one whole unit in either direction, judged leg by leg
+  rather than on the net, since an unpriced token that arrives and leaves in one
+  transaction contributes nothing to the dollar checks. A counterparty missing
+  from the table
   pages as an unlabelled address until it is added, which is the safe direction
   to fail. Emergency dispatch is disabled throughout.
 
@@ -223,12 +226,17 @@ sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
 - **Whitelist changes**: HIGH, with their own alert, since they change what a
   router may call rather than what it moved.
 - **Position-token backstop**: the hourly balance check reports only the part of
-  a drop that no router transaction in the window explains, valued at the issuer
-  price. A drop a router transaction caused already has its own summary. An
-  unexplained drop — for example a `transferFrom` through an allowance granted in
-  an earlier transaction — is HIGH, with the dollar value and the balance left.
+  a movement that no router transaction in the window explains, valued at the
+  issuer price. A drop a router transaction caused already has its own summary.
+  What the router's own transactions moved is subtracted as a *signed* net, so a
+  transaction that brought tokens in cannot net off an outflow that never emitted
+  a router event; the balance can even have risen while tokens were drained. An
+  unexplained outflow — for example a `transferFrom` through an allowance granted
+  in an earlier transaction — is HIGH, with the dollar value and the balance left.
   The accounting asset is left out: a USDC decrease is a normal deposit or
-  withdrawal.
+  withdrawal. The window comes from Envio, which fails loudly rather than
+  under-reporting when the index is behind the block being read, so neither
+  cursor advances and the next run reads the same window again.
 - **Stale book**: MEDIUM alert when an escrow funded for at least 48 hours has
   no `TotalAssetsUpdated` report in that period. Deposits, withdrawals, and
   router calls do not refresh report age. Reports come from Envio. Until the

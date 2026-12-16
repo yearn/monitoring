@@ -425,5 +425,30 @@ def test_the_outflow_of_one_token_is_netted_against_what_came_back() -> None:
     client = _rpc(chain)
 
     assert custody.token_outflow(client, ROUTER, NS2DRP, {"logs": []}) == 600 * 10**18
-    # The router only gained DAI, so nothing of it left.
-    assert custody.token_outflow(client, ROUTER, DAI, {"logs": []}) == 0
+    # A token the router only gained reports a negative outflow rather than zero. Flooring
+    # it at zero would let the inflow cancel an outflow the backstop has to catch.
+    assert custody.token_outflow(client, ROUTER, DAI, {"logs": []}) == -900 * 10**18
+
+
+def test_an_unpriced_token_that_nets_to_zero_still_pages() -> None:
+    """JetStream has no issuer feed, so neither dollar check can see it move."""
+    unpriced = custody.checksum("0x58ff64966a89d62ffaa1b58876dd91a8ee307740")
+    chain = _cash_return_chain()
+    chain.metadata[unpriced] = ("jsUSDC", 18)
+    chain.approvals = []
+    chain.allowances = {}
+    # The same amount arrives from the farm and leaves to a known venue, so the net is zero
+    # and, with no price, it adds nothing to the outside or farm dollar totals either.
+    chain.transfers = [
+        (unpriced, FARM, ROUTER, 1_000 * 10**18),
+        (unpriced, ROUTER, PSM, 1_000 * 10**18),
+    ]
+    chain.book = {CASH_BLOCK - 1: 4_288_572_728_380, CASH_BLOCK: 4_288_572_728_380}
+
+    alert = _alert(chain, _log("CallSuccess", CASH_BLOCK))
+
+    assert alert is not None
+    assert alert.severity == AlertSeverity.HIGH
+    assert "jsUSDC has no price." in alert.message
+    assert "1,000 out with outside counterparties" in alert.message
+    assert "1,000 in with the farm" in alert.message

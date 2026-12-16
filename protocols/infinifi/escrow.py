@@ -121,17 +121,20 @@ def balance_drop_message(
         token: The position token, for its symbol, link, and price.
         previous: Previous balance, in whole tokens.
         current: Current balance, in whole tokens.
-        explained: Whole tokens that left through the router's own transactions,
-            which already have a custody summary of their own.
+        explained: Net whole tokens that left through the router's own transactions,
+            which already have a custody summary of their own. Negative when those
+            transactions brought more in than they sent out.
 
     Returns:
-        Alert text when an unexplained part of the drop is worth reporting. The
+        Alert text when an unexplained part of the movement is worth reporting. The
         first observation, where ``previous`` is zero, is a baseline and stays quiet.
     """
-    if previous <= 0 or current >= previous:
+    if previous <= 0:
         return None
-    drop = previous - current
-    unexplained = drop - explained
+    # What left by some other route. A router transaction that brought tokens in makes
+    # `explained` negative, so an outflow its inflow masks still surfaces here, and the
+    # balance can even have risen while tokens were drained.
+    unexplained = (previous - current) - explained
     if unexplained <= 0:
         return None
     value = token.price * unexplained if token.price is not None else None
@@ -143,14 +146,18 @@ def balance_drop_message(
         if unexplained < UNPRICED_MIN_TOKENS:
             return None
         worth = ""
-    covered = (
-        f"Router transactions in the window account for {quantity(explained)} {token.label()}."
-        if explained
-        else "No router transaction in the window accounts for it."
-    )
+    if explained > 0:
+        covered = f"Router transactions in the window account for {quantity(explained)} {token.label()} leaving."
+    elif explained < 0:
+        covered = (
+            f"Router transactions in the window brought {quantity(-explained)} {token.label()} in, "
+            "which this outflow would otherwise have been netted against."
+        )
+    else:
+        covered = "No router transaction in the window accounts for it."
     return (
         f"*Infinifi {escape_markdown(name)}: unexplained position token outflow*\n\n"
-        f"{token.label()} in the escrow fell from {quantity(previous)} to {quantity(current)}.\n"
+        f"{token.label()} in the escrow went from {quantity(previous)} to {quantity(current)}.\n"
         f"Unexplained: {quantity(unexplained)} {token.label()}{worth}.\n"
         f"{covered}\n"
         f"Token: {token.footer()}\n"
