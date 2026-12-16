@@ -49,7 +49,7 @@ from utils.logger import get_logger
 from utils.subscriber.envio import SharedChainHeads, http_poster
 from utils.subscriber.inbox import EventInbox
 from utils.subscriber.notices import PilotNotices
-from utils.subscriber.notifier import NOTIFY_MODES, build_notifier
+from utils.subscriber.notifier import NOTIFY_MODES, build_event_notifier, build_health_notifier, build_notifier
 from utils.subscriber.reconcile import ReconcileConfig, reconcile_all
 from utils.subscriber.report import build_report, format_report, report_to_json
 from utils.subscriber.stream import EventStream, StreamScope
@@ -129,7 +129,20 @@ def cmd_run(args: argparse.Namespace) -> None:
     for stream, scope in _selected(args):
         inbox = EventInbox(stream)
         notifier = build_notifier(args.notify, stream.name)
-        notices = PilotNotices(notifier, inbox, scope.labels) if notifier is not None else None
+        notices = None
+        notice_destination = "off"
+        if notifier is not None:
+            event_notifier = build_event_notifier(stream.name)
+            health_notifier = build_health_notifier(stream.name)
+            notices = PilotNotices(
+                notifier, inbox, scope.labels, event_notifier=event_notifier, health_notifier=health_notifier
+            )
+            destinations = [
+                name
+                for name, used in (("event group", event_notifier), ("Envio chat", health_notifier))
+                if used is not None
+            ]
+            notice_destination = " and ".join([*destinations, "errors chat"])
         consumer = None
         if stream is MORPHO_GOVERNANCE_STREAM:
             check_daily_governance_cache()
@@ -145,7 +158,7 @@ def cmd_run(args: argparse.Namespace) -> None:
             len(scope.addresses),
             config.transport,
             config.reconcile_interval,
-            "errors chat" if notices else "off",
+            notice_destination,
             consumer.mode if isinstance(consumer, LiveRiskConsumer) else consumer.config.mode if consumer else "off",
         )
     asyncio.run(run_workers(workers, watchdog_interval=config.heartbeat_interval))
@@ -261,7 +274,7 @@ def main() -> None:
         "--notify",
         choices=NOTIFY_MODES,
         default=os.getenv("TIMELOCK_SUBSCRIBER_NOTIFY", "none"),
-        help="Post pilot notices to the internal errors chat (errors) or not at all (none, default).",
+        help="Enable internal diagnostics and subscriber event notices (errors), or turn them off (none, default).",
     )
     run.add_argument(
         "--morpho-delivery",

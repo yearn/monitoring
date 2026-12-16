@@ -16,8 +16,12 @@ from utils.subscriber.notices import NoticeConfig, PilotNotices
 from utils.subscriber.notifier import (
     ALERT_PROTOCOL,
     Notifier,
+    build_event_notifier,
+    build_health_notifier,
     build_notifier,
+    send_to_envio_chat,
     send_to_errors_chat,
+    send_to_event_chat,
 )
 from utils.subscriber.reconcile import ChainReconcileResult, ReconcileConfig, ReconcileReport
 from utils.subscriber.stream import EventStream
@@ -120,6 +124,86 @@ def test_send_to_errors_chat_is_labelled_and_internal() -> None:
     assert ALERT_PROTOCOL == "yearn-internal"
 
 
+def test_build_event_notifier_routes_to_configured_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert build_event_notifier("infinifi") is None
+    monkeypatch.setenv("TELEGRAM_CHAT_ID_SUBSCRIBER_EVENTS", "-100123")
+    notifier = build_event_notifier("infinifi")
+    assert notifier is not None
+
+    with patch("utils.subscriber.notifier.send_telegram_message", return_value=True) as send:
+        notifier.send("hello")
+    send.assert_called_once_with(
+        "[infinifi-subscriber] hello",
+        "subscriber_events",
+        disable_notification=True,
+        plain_text=True,
+        source="infinifi_subscriber",
+        origin_protocol=ALERT_PROTOCOL,
+    )
+
+
+def test_build_event_notifier_accepts_a_topic_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    # send_telegram_message routes to a topic before a chat id, so either one enables the group.
+    monkeypatch.setenv("TELEGRAM_TOPIC_ID_SUBSCRIBER_EVENTS", "42")
+    assert isinstance(build_event_notifier("timelock"), Notifier)
+
+
+def test_delivered_event_notice_stays_out_of_the_errors_chat() -> None:
+    with (
+        patch("utils.subscriber.notifier.send_telegram_message", return_value=True),
+        patch("utils.subscriber.notifier.send_error_message") as errors,
+    ):
+        send_to_event_chat("hello", "timelock-subscriber")
+    errors.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("outcome", "reason"),
+    [
+        (False, "send skipped, check its bot token and chat or topic id"),
+        (RuntimeError("Forbidden: bot is not a member of the supergroup chat"), "bot is not a member"),
+    ],
+)
+def test_event_notice_falls_back_to_the_errors_chat(outcome: bool | Exception, reason: str) -> None:
+    failure = outcome if isinstance(outcome, Exception) else None
+    with (
+        patch("utils.subscriber.notifier.send_telegram_message", return_value=outcome, side_effect=failure),
+        patch("utils.subscriber.notifier.send_error_message") as errors,
+    ):
+        send_to_event_chat("hello", "timelock-subscriber")
+    errors.assert_called_once()
+    text, label = errors.call_args.args
+    assert text.startswith("hello\n\n(Event group unavailable: ")
+    assert reason in text
+    assert label == "timelock-subscriber"
+    assert errors.call_args.kwargs == {"source": "timelock_subscriber", "alert_protocol": ALERT_PROTOCOL}
+
+
+def test_build_health_notifier_needs_the_envio_chat(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert build_health_notifier("timelock") is None
+    monkeypatch.setenv("TELEGRAM_CHAT_ID_ENVIO", "-100123")
+    notifier = build_health_notifier("timelock")
+    assert notifier is not None
+
+    with patch("utils.subscriber.notifier.send_envio_error_message") as send:
+        notifier.send("WebSocket down")
+    send.assert_called_once_with(
+        "WebSocket down", "timelock-subscriber", source="timelock_subscriber", alert_protocol=ALERT_PROTOCOL
+    )
+
+
+def test_health_notice_falls_back_to_the_errors_chat() -> None:
+    with (
+        patch("utils.subscriber.notifier.send_envio_error_message", side_effect=RuntimeError("chat not found")),
+        patch("utils.subscriber.notifier.send_error_message") as errors,
+    ):
+        send_to_envio_chat("WebSocket down", "timelock-subscriber")
+    errors.assert_called_once()
+    text, label = errors.call_args.args
+    assert text == "WebSocket down\n\n(Envio chat unavailable: chat not found)"
+    assert label == "timelock-subscriber"
+
+
 # ── notice policy ──────────────────────────────────────────────────────
 
 
@@ -177,6 +261,53 @@ def test_reconcile_notices_skip_initialization_and_flag_ws_misses(notices: Pilot
     assert posted[0].startswith("🛰️ New timelock event via HTTP")
     assert posted[1].startswith("⚠️ WS miss: HTTP reconciliation found 1 event(s) on Mainnet")
     assert posted[2].startswith("🔀 Indexed timelock events changed on Mainnet (seen via HTTP): 1 changed, 2 removed")
+
+
+def test_change_notices_follow_events_to_the_event_group(inbox: EventInbox) -> None:
+    diagnostics, events = RecordingNotifier(), RecordingNotifier()
+    notices = PilotNotices(diagnostics, inbox, TIMELOCKS, now=lambda: 0.0, event_notifier=events)
+    inbox.observe([make_event(1, 10)], SOURCE_HTTP, 1_700_000_100.0)
+    notices.snapshot_changes(["1_10_0"])
+    report = ReconcileReport(
+        started_at=0,
+        chains=[ChainReconcileResult(chain_id=1, new=1, new_ids=["1_10_0"], changed=1, removed=2)],
+    )
+    asyncio.run(notices.reconcile(report, ws_expected=True))
+
+    # The group that saw the event announced also sees it rewritten, from either transport.
+    assert [text.split(" ", 1)[0] for text in events.posted] == ["🔀", "🛰️", "🔀"]
+    assert "seen via WS" in events.posted[0] and "seen via HTTP" in events.posted[2]
+    (diagnostic,) = diagnostics.posted
+    assert diagnostic.startswith("⚠️ WS miss")
+
+
+def test_indexer_health_notices_go_to_the_health_notifier(inbox: EventInbox) -> None:
+    diagnostics, health = RecordingNotifier(), RecordingNotifier()
+    notices = PilotNotices(
+        diagnostics, inbox, TIMELOCKS, NoticeConfig(reconcile_failures=1), now=lambda: 0.0, health_notifier=health
+    )
+    notices.ws_disconnected(0.0, "closed")
+    notices.check_ws(400.0)
+    notices.ws_connected(500.0)
+    notices.stall_changed(1, True, 100, 1000.0)
+    notices.stall_changed(1, False, 101, 0.0)
+    asyncio.run(notices.reconcile(ReconcileReport(started_at=0, error="GraphQL request failed: 500"), True))
+    asyncio.run(notices.reconcile(ReconcileReport(started_at=0, chains=[]), True))
+
+    assert [text.split(" ", 1)[0] for text in health.posted] == ["🔌", "✅", "🐢", "✅", "❌", "✅"]
+    # A WS miss says the subscription dropped one event, not that the indexer is down.
+    inbox.observe([make_event(1, 10)], SOURCE_HTTP, 1_700_000_100.0)
+    report = ReconcileReport(started_at=0, chains=[ChainReconcileResult(chain_id=1, new=1, new_ids=["1_10_0"])])
+    asyncio.run(notices.reconcile(report, ws_expected=True))
+    assert len(health.posted) == 6
+    assert [text.split(" ", 1)[0] for text in diagnostics.posted] == ["🛰️", "⚠️"]
+
+
+def test_each_distinct_notifier_gets_one_sender_task(inbox: EventInbox) -> None:
+    errors, events, health = RecordingNotifier(), RecordingNotifier(), RecordingNotifier()
+    assert PilotNotices(errors, inbox, TIMELOCKS).notifiers() == [("notifier", errors)]
+    separate = PilotNotices(errors, inbox, TIMELOCKS, event_notifier=events, health_notifier=health)
+    assert separate.notifiers() == [("notifier", errors), ("event_notifier", events), ("health_notifier", health)]
 
 
 def test_reconcile_failure_streak_is_announced_once_and_recovery_after(notices: PilotNotices) -> None:
@@ -247,16 +378,21 @@ def test_daily_summary_is_scheduled_and_survives_restart(inbox: EventInbox) -> N
 
 
 def test_worker_posts_each_event_once_and_ws_outage_notices(tmp_path: Path) -> None:
-    async def scenario() -> list[str]:
+    async def scenario() -> tuple[list[str], list[str]]:
         envio = FakeEnvio()
         envio.set_head(1, 1)
         envio.set_head(8453, 1)
         server = FakeWSServer(envio)
         await server.start()
         sent: list[str] = []
+        events: list[str] = []
         inbox = EventInbox(TIMELOCK_STREAM, str(tmp_path / "sub.db"))
         notices = PilotNotices(
-            Notifier(send=sent.append, min_interval=0), inbox, TIMELOCKS, NoticeConfig(ws_down_seconds=0.2)
+            Notifier(send=sent.append, min_interval=0),
+            inbox,
+            TIMELOCKS,
+            NoticeConfig(ws_down_seconds=0.2),
+            event_notifier=Notifier(send=events.append, min_interval=0),
         )
         config = WorkerConfig(
             # One timed reconcile at startup only, so the WebSocket always sees the event first.
@@ -278,7 +414,7 @@ def test_worker_posts_each_event_once_and_ws_outage_notices(tmp_path: Path) -> N
         try:
             await until(lambda: worker.ws_connected and worker.last_reconcile_at is not None)
             envio.add(make_event(1, 10, ts=int(time.time())))
-            await until(lambda: any("New timelock event" in t for t in sent))
+            await until(lambda: any("New timelock event" in t for t in events))
             # A later snapshot repeating the event must not post it again.
             envio.add(make_event(8453, 5, ts=int(time.time()), address="0x" + "99" * 20))
             await asyncio.sleep(0.2)
@@ -292,13 +428,15 @@ def test_worker_posts_each_event_once_and_ws_outage_notices(tmp_path: Path) -> N
             worker.stop()
             await asyncio.wait_for(task, 5)
             await server.stop()
-        return sent
+        return sent, events
 
-    sent = asyncio.run(scenario())
-    text = "\n\n".join(sent)
-    assert text.count("New timelock event") == 1
-    assert "via WS" in text and "WS miss" not in text
-    assert text.count("WebSocket down") == 1 and text.count("WebSocket reconnected") == 1
+    sent, events = asyncio.run(scenario())
+    event_text = "\n\n".join(events)
+    diagnostics = "\n\n".join(sent)
+    assert event_text.count("New timelock event") == 1
+    assert "via WS" in event_text and "WebSocket down" not in event_text
+    assert "New timelock event" not in diagnostics and "WS miss" not in diagnostics
+    assert diagnostics.count("WebSocket down") == 1 and diagnostics.count("WebSocket reconnected") == 1
 
 
 # ── startup baseline ───────────────────────────────────────────────────

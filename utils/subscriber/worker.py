@@ -166,7 +166,8 @@ class Worker:
         helpers: list[asyncio.Task[None]] = []
         if self.notices is not None:
             # Not in self._tasks: a dead notifier must not trip the watchdog.
-            helpers.append(asyncio.create_task(self.notices.notifier.run(), name="notifier"))
+            for name, notifier in self.notices.notifiers():
+                helpers.append(asyncio.create_task(notifier.run(), name=name))
             if self.config.transport in ("both", "ws"):
                 self.notices.ws_disconnected(self.started_at, "not connected yet")
         if self.supervised:
