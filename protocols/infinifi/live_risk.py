@@ -11,7 +11,7 @@ from typing import Any
 from eth_utils import keccak, to_checksum_address
 from web3.logs import DISCARD
 
-from protocols.infinifi import access, escrow, junior, l2_vaults, losses
+from protocols.infinifi import access, custody, junior, l2_vaults, losses
 from protocols.infinifi.common import (
     ACCOUNTING,
     CORE,
@@ -60,13 +60,16 @@ CREATE TABLE IF NOT EXISTS infinifi_live_decisions (
 )
 """
 
-# Only loss waterfall legs share a transaction-level alert. CallSuccess stays
-# per router so one router's cash movement does not close another's decision.
+# Loss waterfall legs share a transaction-level alert. Every router event that
+# describes a transaction shares one too, keyed per router so one router's movement
+# does not close another's decision, and so a redemption that emits CallSuccess and
+# TokensWithdrawn together yields a single summary instead of three pages.
 _WATERFALL_EVENTS = frozenset({"LossesApplied", "CriticalLoss", "VaultLoss", "PriceSet"})
 _WATERFALL_SQL = ", ".join(f"'{name}'" for name in sorted(_WATERFALL_EVENTS))
+_ROUTER_SQL = ", ".join(f"'{name}'" for name in sorted(custody.TRANSACTION_EVENTS))
 _EVENT_GROUP = (
     f"CASE WHEN e.event_name IN ({_WATERFALL_SQL}) "
-    "THEN 'waterfall' WHEN e.event_name = 'CallSuccess' "
+    f"THEN 'waterfall' WHEN e.event_name IN ({_ROUTER_SQL}) "
     "THEN 'router:' || lower(json_extract(e.payload_json, '$.contractAddress')) ELSE e.event_id END"
 )
 _ACCESS_EVENTS = {
@@ -78,7 +81,7 @@ _ACCESS_EVENTS = {
 }
 _ALERT_EVENTS = (
     frozenset(_ACCESS_EVENTS)
-    | frozenset(escrow._CASH_EVENTS)
+    | frozenset(custody.CASH_EVENTS)
     | _WATERFALL_EVENTS
     | {"PortalUpdate", "UnwindingStarted"}
 )
@@ -171,9 +174,9 @@ def build_risk_alert(event: dict[str, Any]) -> Alert | None:
         if alert := access.build_access_alert(client, address, log):
             return Alert(alert.severity, f"{alert.message}\n\n{_INCLUSION_NOTE}", "infinifi", dispatch=False)
         return None
-    if name in escrow._CASH_EVENTS:
-        log = indexed_log(client, receipt, event, escrow._ESCROW_ABI)
-        if alert := escrow.build_custody_alert(client, address, log, receipt):
+    if name in custody.CASH_EVENTS:
+        log = indexed_log(client, receipt, event, custody.ESCROW_ABI)
+        if alert := custody.build_custody_alert(client, address, log, receipt):
             return replace(alert, message=f"{alert.message}\n\n{_INCLUSION_NOTE}", dispatch=False)
         return None
     if name == "UnwindingStarted":

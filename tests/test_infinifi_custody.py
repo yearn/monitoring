@@ -2,11 +2,11 @@ from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
-from web3.exceptions import BadFunctionCallOutput, Web3RPCError
 
-from protocols.infinifi import access, escrow
+from protocols.infinifi import access, custody
 from protocols.infinifi.access import role_hash, role_label, role_severity
 from protocols.infinifi.common import CORE, GATEWAY, SIUSD
+from protocols.infinifi.custody import RouterToken
 from protocols.infinifi.escrow import (
     STALE_SECONDS,
     balance_drop_message,
@@ -22,13 +22,37 @@ ESCROW = "0x7912Eaff92B2f5Bc64Cdd21C76d79FFC12eA855E"
 NOW = 1_700_000_000
 
 
+MGLO = RouterToken(custody.ISSUER_CHECKS[0].token, "mGLO", 18, Decimal(2))
+
+
+def _drop(previous: str, current: str, explained: str = "0") -> str | None:
+    return balance_drop_message("GDADF", ESCROW, MGLO, Decimal(previous), Decimal(current), Decimal(explained))
+
+
 def test_position_token_decrease_needs_a_baseline() -> None:
-    assert balance_drop_message("GDADF", ESCROW, "mGLO", Decimal(0), Decimal(10)) is None
-    assert balance_drop_message("GDADF", ESCROW, "mGLO", Decimal(10), Decimal(10)) is None
-    text = balance_drop_message("GDADF", ESCROW, "mGLO", Decimal(10), Decimal("9.5"))
+    """The first observation is a baseline, and a flat or rising balance says nothing."""
+    assert _drop("0", "10") is None
+    assert _drop("10", "10") is None
+
+
+def test_position_token_decrease_reports_what_no_transaction_explains() -> None:
+    """A drop a router transaction caused already has a custody summary of its own."""
+    text = _drop("10000", "9000")
     assert text is not None
-    assert "9.5000" in text
-    assert "Midas redemption" in text
+    assert "fell from 10,000 to 9,000" in text
+    assert "Unexplained: 1,000 mGLO, about $2,000.00." in text
+    assert "No router transaction in the window accounts for it." in text
+    # The text no longer blames a Midas redemption for any token's drop.
+    assert "Midas" not in text
+
+    partial = _drop("10000", "9000", explained="400")
+    assert partial is not None
+    assert "Unexplained: 600 mGLO, about $1,200.00." in partial
+    assert "Router transactions in the window account for 400 mGLO." in partial
+
+    # Fully explained, and a remainder worth less than the floor, both stay quiet.
+    assert _drop("10000", "9000", explained="1000") is None
+    assert _drop("10000", "9000", explained="999.8") is None
 
 
 def test_stale_book_boundary() -> None:
@@ -144,105 +168,6 @@ def test_retired_events_in_the_inbox_do_not_trigger_rpc_or_alerts(event_name: st
     assert build_risk_alert({"eventName": event_name}) is None
 
 
-@pytest.mark.parametrize(
-    ("outflows", "approval", "alerts"),
-    [
-        ([100_000_000], 100_000_000, False),
-        ([60_000_000_000], 60_000_000_000, False),
-        ([60_000_000_000, 60_000_000_000], 0, True),
-        ([], 150_000_000_000, True),
-        ([], escrow.MAX_ALLOWANCE, True),
-    ],
-)
-def test_router_custody_threshold(outflows: list[int], approval: int, alerts: bool) -> None:
-    """Apply the USD threshold to USDC without fetching token metadata."""
-    client = MagicMock()
-    decoder = client.get_contract.return_value.events
-    decoder.Transfer.return_value.process_receipt.return_value = [
-        {"address": escrow.USDC, "args": {"from": ESCROW, "to": GATEWAY, "value": amount}} for amount in outflows
-    ]
-    decoder.Approval.return_value.process_receipt.return_value = [
-        {"address": escrow.USDC, "args": {"owner": ESCROW, "spender": CORE, "value": approval}}
-    ]
-
-    log = {"event": "CallSuccess", "blockNumber": 100, "transactionHash": b"\x01" * 32}
-    alert = escrow.build_custody_alert(client, ESCROW, log, {"logs": []})
-
-    assert (alert is not None) == alerts
-    client.get_contract.assert_called_once_with(ESCROW, escrow._MOVEMENT_ABI)
-    if alert:
-        assert f"USDC ([{escrow.USDC}]" in alert.message
-        assert alert.severity == AlertSeverity.HIGH
-        if approval == escrow.MAX_ALLOWANCE:
-            assert "Approved unlimited USDC" in alert.message
-
-
-@pytest.mark.parametrize("symbol_error", [BadFunctionCallOutput(), OverflowError()])
-def test_router_custody_alerts_when_value_is_unavailable(symbol_error: Exception) -> None:
-    """A missing symbol or decimals cannot hide a custody movement."""
-    client = MagicMock()
-    decoder = client.get_contract.return_value.events
-    erc20 = client.get_contract.return_value.functions
-    erc20.decimals.return_value.call.side_effect = BadFunctionCallOutput()
-    erc20.symbol.return_value.call.side_effect = symbol_error
-    decoder.Transfer.return_value.process_receipt.return_value = [
-        {"address": SIUSD, "args": {"from": ESCROW, "to": GATEWAY, "value": 10}}
-    ]
-    decoder.Approval.return_value.process_receipt.return_value = []
-
-    log = {"event": "CallSuccess", "blockNumber": 100, "transactionHash": b"\x01" * 32}
-    alert = escrow.build_custody_alert(client, ESCROW, log, {"logs": []})
-
-    assert alert is not None
-    assert f"Sent 10 raw units [{SIUSD}]" in alert.message
-    assert "USD value unavailable" not in alert.message
-
-
-@pytest.mark.parametrize(("amount", "alerts"), [(25_000, False), (75_000, True)])
-def test_router_custody_values_position_token_at_issuer_price(amount: int, alerts: bool) -> None:
-    """An existing issuer feed determines the USD value of a position token."""
-    client = MagicMock()
-    decoder = client.get_contract.return_value.events
-    erc20 = client.get_contract.return_value.functions
-    erc20.decimals.return_value.call.return_value = 18
-    erc20.symbol.return_value.call.return_value = "mGLO"
-    erc20.getDataInBase18.return_value.call.return_value = 2 * 10**18
-    decoder.Transfer.return_value.process_receipt.return_value = [
-        {"address": escrow.ISSUER_CHECKS[0].token, "args": {"from": ESCROW, "to": GATEWAY, "value": amount * 10**18}}
-    ]
-    decoder.Approval.return_value.process_receipt.return_value = []
-
-    log = {"event": "CallSuccess", "blockNumber": 100, "transactionHash": b"\x01" * 32}
-    alert = escrow.build_custody_alert(client, ESCROW, log, {"logs": []})
-
-    erc20.decimals.return_value.call.assert_called_once_with(block_identifier=100)
-    erc20.symbol.return_value.call.assert_called_once_with(block_identifier=100)
-    erc20.getDataInBase18.return_value.call.assert_called_once_with(block_identifier=100)
-    assert (alert is not None) == alerts
-    if alert:
-        assert "75,000 mGLO" in alert.message
-        assert "$" not in alert.message
-
-
-@pytest.mark.parametrize("failing_read", ["decimals", "getDataInBase18"])
-def test_router_custody_retries_priced_token_after_rpc_error(failing_read: str) -> None:
-    """An RPC failure reaches the retry loop instead of alerting without a price."""
-    client = MagicMock()
-    decoder = client.get_contract.return_value.events
-    erc20 = client.get_contract.return_value.functions
-    erc20.symbol.return_value.call.return_value = "mGLO"
-    erc20.decimals.return_value.call.return_value = 18
-    getattr(erc20, failing_read).return_value.call.side_effect = Web3RPCError("header not found")
-    decoder.Transfer.return_value.process_receipt.return_value = [
-        {"address": escrow.ISSUER_CHECKS[0].token, "args": {"from": ESCROW, "to": GATEWAY, "value": 10**18}}
-    ]
-    decoder.Approval.return_value.process_receipt.return_value = []
-
-    log = {"event": "CallSuccess", "blockNumber": 100, "transactionHash": b"\x01" * 32}
-    with pytest.raises(Web3RPCError):
-        escrow.build_custody_alert(client, ESCROW, log, {"logs": []})
-
-
 def test_newly_funded_escrow_has_time_to_report(monkeypatch: pytest.MonkeyPatch) -> None:
     from protocols.infinifi import escrow
     from protocols.infinifi.junior import EscrowBook
@@ -319,7 +244,14 @@ def test_escrow_cash_scan_reads_envio_and_skips_book_reports(monkeypatch: pytest
     monkeypatch.setattr(
         escrow, "write_last_value_with_timestamp_to_file", lambda _f, key, value: state.__setitem__(key, value)
     )
-    logs = [{"event": "TotalAssetsUpdated"}, {"event": "TokensSent", "transactionHash": b"\x01" * 32}]
+    logs = [
+        {"event": "TotalAssetsUpdated"},
+        # One redemption emits several router events; they share one summary.
+        {"event": "CallSuccess", "transactionHash": b"\x01" * 32},
+        {"event": "TokensWithdrawn", "transactionHash": b"\x01" * 32},
+        {"event": "TokensSent", "transactionHash": b"\x02" * 32},
+        {"event": "WhitelistUpdated", "transactionHash": b"\x02" * 32},
+    ]
     indexed = MagicMock(return_value=logs)
     monkeypatch.setattr(escrow, "indexed_logs", indexed)
     built = MagicMock(return_value=None)
@@ -328,8 +260,14 @@ def test_escrow_cash_scan_reads_envio_and_skips_book_reports(monkeypatch: pytest
 
     escrow.check_escrow_books(client, 200, NOW, [EscrowBook(CORE, ESCROW, Decimal(10))])
 
-    indexed.assert_called_once_with(client, ESCROW, escrow._ESCROW_ABI, 151, 200)
-    assert [call.args[2]["event"] for call in built.call_args_list] == ["TokensSent"]
+    indexed.assert_called_once_with(client, ESCROW, custody.ESCROW_ABI, 151, 200)
+    # Book reports are skipped, the second event of transaction 0x01 is dropped, and a
+    # whitelist change keeps its own alert even when it shares a transaction.
+    assert [call.args[2]["event"] for call in built.call_args_list] == [
+        "CallSuccess",
+        "TokensSent",
+        "WhitelistUpdated",
+    ]
     assert state[f"infinifi_escrow_events_{ESCROW.lower()}"] == 200
 
 
@@ -337,9 +275,9 @@ def test_skipped_issuer_price_alert_is_sent_again(monkeypatch: pytest.MonkeyPatc
     from protocols.infinifi import escrow
 
     state: dict[str, object] = {}
-    monkeypatch.setattr(escrow, "ISSUER_CHECKS", escrow.ISSUER_CHECKS[:1])
+    monkeypatch.setattr(escrow, "ISSUER_CHECKS", custody.ISSUER_CHECKS[:1])
     monkeypatch.setattr(escrow, "price_gap", lambda *_: Decimal("0.5"))
-    monkeypatch.setattr(escrow, "_feed_price", lambda *_: Decimal(1))
+    monkeypatch.setattr(escrow, "feed_price", lambda *_: Decimal(1))
     monkeypatch.setattr(escrow, "get_fresh_last_value_for_key_from_file", lambda _f, key, _age: state.get(key, 0))
     monkeypatch.setattr(
         escrow, "write_last_value_with_timestamp_to_file", lambda _f, key, value: state.__setitem__(key, value)
@@ -355,3 +293,49 @@ def test_skipped_issuer_price_alert_is_sent_again(monkeypatch: pytest.MonkeyPatc
     escrow.check_issuer_prices(client, 101)
     escrow.check_issuer_prices(client, 102)
     assert len(sent) == 1
+
+
+def test_router_balance_backstop_subtracts_the_summarised_outflow(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The scheduled check only reports what the custody summaries did not cover."""
+    from protocols.infinifi import escrow
+
+    position = custody.ROUTER_POSITIONS[0]
+    monkeypatch.setattr(escrow, "ROUTER_POSITIONS", (position,))
+    token = custody.checksum(position[2])
+    router = custody.checksum(position[1])
+    state: dict[str, object] = {
+        f"infinifi_escrow_balance_{router.lower()}_{token.lower()}": "10000",
+        f"infinifi_escrow_balance_{router.lower()}_{token.lower()}_block": 100,
+    }
+    monkeypatch.setattr(escrow, "get_last_value_for_key_from_file", lambda _f, key: state.get(key, 0))
+    monkeypatch.setattr(
+        escrow, "write_last_value_with_timestamp_to_file", lambda _f, key, value: state.__setitem__(key, value)
+    )
+    monkeypatch.setattr(escrow, "read_token", lambda *_: RouterToken(token, "mGLO", 18, Decimal(2)))
+    client = MagicMock()
+    client.get_contract.return_value.functions.balanceOf.return_value.call.return_value = 9_000 * 10**18
+    deliver = MagicMock()
+    monkeypatch.setattr(escrow, "require_delivery", deliver)
+
+    # Without a cursor there is no window to attribute the drop to, so the run only records one.
+    del state[f"infinifi_escrow_balance_{router.lower()}_{token.lower()}_block"]
+    monkeypatch.setattr(escrow, "reported_outflow", lambda *_: 0)
+    escrow.check_router_balances(client, 150, [])
+    deliver.assert_not_called()
+    assert state[f"infinifi_escrow_balance_{router.lower()}_{token.lower()}_block"] == 150
+
+    # The whole drop is accounted for by router transactions since block 150.
+    state[f"infinifi_escrow_balance_{router.lower()}_{token.lower()}"] = "10000"
+    monkeypatch.setattr(escrow, "reported_outflow", lambda *_: 1_000 * 10**18)
+    escrow.check_router_balances(client, 200, [])
+    deliver.assert_not_called()
+    assert state[f"infinifi_escrow_balance_{router.lower()}_{token.lower()}_block"] == 200
+
+    # None of it is, so the backstop reports the whole drop.
+    state[f"infinifi_escrow_balance_{router.lower()}_{token.lower()}"] = "10000"
+    monkeypatch.setattr(escrow, "reported_outflow", lambda *_: 0)
+    escrow.check_router_balances(client, 300, [])
+    deliver.assert_called_once()
+    alert = deliver.call_args.args[0]
+    assert alert.severity == AlertSeverity.HIGH
+    assert "Unexplained: 1,000 mGLO, about $2,000.00." in alert.message

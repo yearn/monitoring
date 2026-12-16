@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from protocols.infinifi import live_risk
 from protocols.infinifi.common import SIUSD, WAD
 from protocols.infinifi.live_risk import LiveRiskConsumer, _publish, _waterfall_messages, build_risk_alert
 from protocols.infinifi.risk_stream import INFINIFI_RISK_STREAM, infinifi_risk_scope
@@ -102,15 +103,27 @@ def test_siusd_pause_is_not_replayed_as_the_loss_waterfall(monkeypatch) -> None:
     client.get_contract.assert_not_called()
 
 
-def test_router_custody_title_has_no_emoji_in_telegram(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep the live custody notification high severity with a plain title."""
+@pytest.mark.parametrize(
+    ("concerns", "severity", "silent"),
+    [([], "LOW", True), (["Tokens went to an unlabelled address."], "HIGH", False)],
+)
+def test_router_custody_severity_follows_the_outcome(
+    monkeypatch: pytest.MonkeyPatch, concerns: list[str], severity: str, silent: bool
+) -> None:
+    """A conserved move is a silent record; an unexplained one pages. Neither doubles its emoji."""
     event = _event(100, 4, "CallSuccess")
     client = MagicMock()
     client.eth.get_transaction_receipt.return_value = {"blockHash": bytes.fromhex(f"{100:064x}"), "logs": []}
     monkeypatch.setattr("protocols.infinifi.live_risk.ChainManager.get_client", lambda _chain: client)
     log = {"event": "CallSuccess", "blockNumber": 100, "transactionHash": b"\x01" * 32}
     monkeypatch.setattr("protocols.infinifi.live_risk.indexed_log", lambda *_args: log)
-    monkeypatch.setattr("protocols.infinifi.escrow.router_movements", lambda *_args: ["Sent 600,000 USDC"])
+    summary = MagicMock()
+    summary.moved = True
+    monkeypatch.setattr("protocols.infinifi.custody.summarize", lambda *_args: summary)
+    monkeypatch.setattr("protocols.infinifi.custody.concerns", lambda _summary: concerns)
+    monkeypatch.setattr(
+        "protocols.infinifi.custody.summary_message", lambda *_args: "*Infinifi New Silver 2: x*\n\nbody"
+    )
     telegram = MagicMock(return_value=True)
     monkeypatch.setattr("utils.alert.send_telegram_message", telegram)
 
@@ -118,12 +131,21 @@ def test_router_custody_title_has_no_emoji_in_telegram(monkeypatch: pytest.Monke
 
     assert alert is not None
     assert _publish(alert, "production")
-    message, channel, silent, _plain_text = telegram.call_args.args
-    assert message.splitlines()[0] == "*Infinifi Escrow Router Custody*"
+    message, channel, sent_silent, _plain_text = telegram.call_args.args
+    emoji = "ℹ️" if severity == "LOW" else "🚨"
+    assert message.splitlines()[0] == f"{emoji} *Infinifi New Silver 2: x*"
+    assert "⚠️" not in message
     assert message.endswith("Observed at block inclusion. Finality pending.")
     assert channel == "infinifi"
-    assert silent is False
-    assert telegram.call_args.kwargs["severity"] == "HIGH"
+    assert sent_silent is silent
+    assert telegram.call_args.kwargs["severity"] == severity
+
+
+def test_router_events_share_one_decision_per_transaction() -> None:
+    """CallSuccess, TokensSent, and TokensWithdrawn group together so one summary goes out."""
+    for name in ("CallSuccess", "TokensSent", "TokensWithdrawn"):
+        assert f"'{name}'" in live_risk._EVENT_GROUP
+    assert "'WhitelistUpdated'" not in live_risk._EVENT_GROUP
 
 
 def test_waterfall_ignores_zero_vault_loss_and_checks_emitter() -> None:

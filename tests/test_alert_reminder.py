@@ -210,7 +210,7 @@ def test_issuer_price_gap_reminds_on_every_daily_run_despite_jitter(harness: Har
     client = MagicMock()
     client.get_contract.return_value.functions = functions
     harness.monkeypatch.setattr(escrow, "ISSUER_CHECKS", escrow.ISSUER_CHECKS[:1])
-    harness.monkeypatch.setattr(escrow, "_feed_price", lambda *_args: Decimal(1))
+    harness.monkeypatch.setattr(escrow, "feed_price", lambda *_args: Decimal(1))
 
     harness.run_hourly(lambda _now: escrow.check_issuer_prices(client, 1), hours=72, step=24 * HOUR - 20)
 
