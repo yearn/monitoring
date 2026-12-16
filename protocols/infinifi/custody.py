@@ -26,7 +26,6 @@ issuer venue missing from :data:`KNOWN_COUNTERPARTIES` pages as an unknown
 address until it is added, which is the safe direction to fail.
 """
 
-import os
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 
@@ -49,7 +48,7 @@ from protocols.infinifi.common import (
 from utils.alert import Alert, AlertSeverity
 from utils.config import Config
 from utils.logger import get_logger
-from utils.telegram import escape_markdown, resolve_channel
+from utils.telegram import channel_configured, escape_markdown
 from utils.web3_wrapper import Web3Client
 
 PROTOCOL = "infinifi"
@@ -215,9 +214,7 @@ def custody_channel() -> str:
     ``TELEGRAM_TOPIC_ID_INFINIFI_CUSTODY`` or ``TELEGRAM_CHAT_ID_INFINIFI_CUSTODY``
     selects the custody chat.
     """
-    if os.getenv(f"TELEGRAM_TOPIC_ID_{CUSTODY_CHANNEL.upper()}"):
-        return CUSTODY_CHANNEL
-    return resolve_channel(CUSTODY_CHANNEL, PROTOCOL)
+    return CUSTODY_CHANNEL if channel_configured(CUSTODY_CHANNEL) else PROTOCOL
 
 
 def feed_price(client: Web3Client, check: IssuerCheck, block_number: int) -> Decimal:
