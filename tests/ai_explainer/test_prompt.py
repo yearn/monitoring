@@ -8,6 +8,7 @@ from utils.erc20_metadata import ERC20Metadata
 from utils.llm.ai_explainer import (
     MAX_PROMPT_CALLDATA_CHARS,
     MAX_PROMPT_SIMULATIONS,
+    SUMMARY_REFINE_TASK,
     SYSTEM_INSTRUCTIONS,
     _build_prompt,
     _collect_source_contexts,
@@ -90,6 +91,13 @@ class TestBuildPromptWithSourceContext(unittest.TestCase):
         self.assertIn("only records a governance vote (any implementation) is LOW", SYSTEM_INSTRUCTIONS)
         self.assertIn("_executesIfDecided", SYSTEM_INSTRUCTIONS)
         self.assertIn("delegating voting power is not a vote", SYSTEM_INSTRUCTIONS)
+
+    def test_critique_accepts_the_units_the_system_rules_allow(self) -> None:
+        """The critic must not revise away an `assets` amount the system rules told the model to normalize."""
+        self.assertIn("ERC-4626 parameter named exactly `assets`", SYSTEM_INSTRUCTIONS)
+        self.assertIn("or the Related Tokens section above?", SUMMARY_REFINE_TASK)
+        self.assertIn("the `asset()` token for an ERC-4626 `assets` argument", SUMMARY_REFINE_TASK)
+        self.assertIn("Related Tokens (in the cases item 4 allows)", SUMMARY_REFINE_TASK)
 
     def test_context_note_appears_in_prompt(self) -> None:
         calls = [DecodedCall(function_name="swapOwner", signature="swapOwner(address,address,address)")]

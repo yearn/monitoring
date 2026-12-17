@@ -290,6 +290,35 @@ class TestAmountAnnotation(unittest.TestCase):
         entry = CallEntry(target=REGISTRY, call=call, amount_token=self.ASSET)
         self.assertNotIn("≈", format_call_flow(_add_farms_ctx(entries=[entry])))
 
+    def test_vault_assets_param_uses_asset_token(self) -> None:
+        """USD3.releaseRingFence(_assets) reads in USDC, the vault's asset()."""
+        call = DecodedCall(
+            function_name="releaseRingFence",
+            signature="releaseRingFence(uint256)",
+            params=[("uint256", 6_738_000_000_000)],
+        )
+        entry = CallEntry(target=REGISTRY, call=call, param_names=["_assets"], asset_token=self.ASSET)
+        self.assertIn("(≈ 6,738,000 USDC)", format_call_flow(_add_farms_ctx(entries=[entry])))
+
+    def test_vault_shares_and_amount_ignore_asset_token(self) -> None:
+        call = DecodedCall(
+            function_name="redeem",
+            signature="redeem(uint256,uint256,uint256)",
+            params=[("uint256", 5_000_000), ("uint256", 7_000_000), ("uint256", 9_000_000)],
+        )
+        entry = CallEntry(
+            target=REGISTRY, call=call, param_names=["shares", "amount", "assets"], asset_token=self.ASSET
+        )
+        flow = format_call_flow(_add_farms_ctx(entries=[entry]))
+        self.assertEqual(flow.count("≈"), 1)
+        self.assertIn("`9,000,000` (≈ 9 USDC)", flow)
+
+    def test_asset_token_needs_the_asset_getter(self) -> None:
+        """A token from another getter never scales an ``assets`` argument."""
+        call = DecodedCall(function_name="f", signature="f(uint256)", params=[("uint256", 10**18)])
+        entry = CallEntry(target=REGISTRY, call=call, param_names=["assets"], asset_token=self.JANE)
+        self.assertNotIn("≈", format_call_flow(_add_farms_ctx(entries=[entry])))
+
     def test_self_token_assets_param_annotated(self) -> None:
         call = DecodedCall(
             function_name="mint",

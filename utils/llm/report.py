@@ -133,6 +133,18 @@ def is_token_amount_param(
     return normalized in _AMOUNT_PARAM_NAMES
 
 
+def is_vault_assets_param(param_name: str | None, asset_token: RelatedToken | None) -> bool:
+    """True for an ERC-4626 ``assets`` argument on a target whose ``asset()`` is known.
+
+    ERC-4626 names underlying-token quantities ``assets`` and share quantities
+    ``shares``, so the name ties the value to ``asset()``. Only that exact name
+    qualifies: ``amount`` or ``value`` on a vault may mean either unit.
+    """
+    if asset_token is None or asset_token.getter != "asset" or not param_name:
+        return False
+    return param_name.lstrip("_").lower() == "assets"
+
+
 @dataclass(frozen=True)
 class CallEntry:
     """One call in the transaction, with the context needed to render it.
@@ -153,6 +165,9 @@ class CallEntry:
     # The single ERC20 this call's target is denominated in, when exactly one
     # resolved. Applied only to parameters that ``is_token_amount_param`` accepts.
     amount_token: RelatedToken | None = None
+    # The token the target's ``asset()`` returns, for ERC-4626 ``assets``
+    # arguments (see ``is_vault_assets_param``). Set even when other tokens resolve.
+    asset_token: RelatedToken | None = None
     raw_calldata: str = ""
     original_index: int | None = None
     # ``decoded``, ``unknown_selector``, or ``empty_calldata``.
@@ -478,6 +493,7 @@ def _format_params(
     token: "RelatedToken | None" = None,
     role_names: dict[str, str] | None = None,
     role_names_by_target: dict[str, dict[str, str]] | None = None,
+    asset_token: "RelatedToken | None" = None,
 ) -> list[str]:
     """Render a call's parameters as an indented markdown bullet list.
 
@@ -491,7 +507,12 @@ def _format_params(
     nested_calls = iter(unwrap_call_values(call.signature, tuple(value for _, value in call.params)))
     for i, (type_str, value) in enumerate(call.params):
         name = param_names[i] if param_names is not None and i < len(param_names) else None
-        hint_token = token if is_token_amount_param(call.signature, i, name, token) else None
+        if is_token_amount_param(call.signature, i, name, token):
+            hint_token = token
+        elif is_vault_assets_param(name, asset_token):
+            hint_token = asset_token
+        else:
+            hint_token = None
         if call.script_calls and type_str == "bytes":
             lines.extend(
                 _render_script_calls(
@@ -622,6 +643,7 @@ def format_call_flow(ctx: ReportContext) -> str:
                 token=entry.amount_token,
                 role_names=ctx.role_names_by_target.get(entry.target.lower(), entry.role_names),
                 role_names_by_target=ctx.role_names_by_target,
+                asset_token=entry.asset_token,
             )
             lines.extend(param_lines or ["   - _no inputs_"])
         if entry.simulation_note:

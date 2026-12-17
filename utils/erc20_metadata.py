@@ -15,6 +15,7 @@ from eth_utils import function_signature_to_4byte_selector, to_checksum_address
 
 from utils.abi import load_abi
 from utils.chains import Chain
+from utils.known_tokens import known_token
 from utils.logger import get_logger
 from utils.proxy import get_current_implementation, minimal_proxy_implementation
 from utils.web3_wrapper import ChainManager
@@ -53,6 +54,9 @@ def fetch_erc20_metadata(chain_id: int, address: str) -> ERC20Metadata | None:
     treated as a miss. ``name()`` is read in the same batch when the bytecode
     dispatches it; if that batch fails, the pair is retried without it so a
     non-standard name never costs the token its symbol and decimals.
+
+    Tokens listed in ``utils/known_tokens.json`` (USDC, USDT, WETH, ...) are
+    answered from that table without any RPC call.
     """
     if not address or len(address) != 42 or not address.startswith("0x"):
         return None
@@ -60,6 +64,12 @@ def fetch_erc20_metadata(chain_id: int, address: str) -> ERC20Metadata | None:
     cache_key = (chain_id, address.lower())
     if cache_key in _cache:
         return _cache[cache_key]
+
+    listed = known_token(chain_id, address)
+    if listed:
+        meta = ERC20Metadata(symbol=listed["symbol"], decimals=int(listed["decimals"]), name=listed.get("name"))
+        _cache[cache_key] = meta
+        return meta
 
     global _ERC20_ABI
     if _ERC20_ABI is None:

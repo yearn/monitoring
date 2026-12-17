@@ -10,6 +10,8 @@ from utils.erc20_metadata import ERC20Metadata, fetch_erc20_metadata, reset_cach
 _TOKEN_CODE = bytes.fromhex("608060405295d89b41313ce567")
 _NON_TOKEN_CODE = bytes.fromhex("6080604052")
 
+# Not in utils/known_tokens.json, so lookups take the RPC path these tests exercise.
+TOKEN = "0x1111111111111111111111111111111111111111"
 USDC = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
 
 
@@ -31,7 +33,7 @@ class TestFetchErc20Metadata(unittest.TestCase):
     @patch("utils.erc20_metadata.ChainManager")
     def test_returns_symbol_and_decimals(self, mock_cm: MagicMock) -> None:
         mock_cm.get_client.return_value = _client_with_code(_TOKEN_CODE)
-        meta = fetch_erc20_metadata(1, USDC)
+        meta = fetch_erc20_metadata(1, TOKEN)
         self.assertEqual(meta, ERC20Metadata(symbol="USDC", decimals=6))
 
     @patch("utils.erc20_metadata.ChainManager")
@@ -81,14 +83,14 @@ class TestFetchErc20Metadata(unittest.TestCase):
         client = _client_with_code(_TOKEN_CODE)
         client.batch_requests.side_effect = RuntimeError("execution reverted")
         mock_cm.get_client.return_value = client
-        self.assertIsNone(fetch_erc20_metadata(1, USDC))
+        self.assertIsNone(fetch_erc20_metadata(1, TOKEN))
 
     @patch("utils.erc20_metadata.ChainManager")
     def test_caches_repeat_lookups(self, mock_cm: MagicMock) -> None:
         client = _client_with_code(_TOKEN_CODE)
         mock_cm.get_client.return_value = client
-        fetch_erc20_metadata(1, USDC)
-        fetch_erc20_metadata(1, USDC)
+        fetch_erc20_metadata(1, TOKEN)
+        fetch_erc20_metadata(1, TOKEN)
         self.assertEqual(client.batch_requests.call_count, 1)
 
     @patch("utils.erc20_metadata.ChainManager")
@@ -120,7 +122,7 @@ class TestTokenName(unittest.TestCase):
         client = _client_with_code(_NAMED_TOKEN_CODE)
         client.execute_batch.return_value = ("yvWETH-2", 18, "WETH-2 yVault")
         mock_cm.get_client.return_value = client
-        meta = fetch_erc20_metadata(1, USDC)
+        meta = fetch_erc20_metadata(1, TOKEN)
         self.assertEqual(meta, ERC20Metadata(symbol="yvWETH-2", decimals=18, name="WETH-2 yVault"))
 
     @patch("utils.erc20_metadata.ChainManager")
@@ -129,13 +131,13 @@ class TestTokenName(unittest.TestCase):
         client = _client_with_code(_NAMED_TOKEN_CODE)
         client.execute_batch.side_effect = [ValueError("could not decode name"), ("MKR", 18)]
         mock_cm.get_client.return_value = client
-        self.assertEqual(fetch_erc20_metadata(1, USDC), ERC20Metadata(symbol="MKR", decimals=18))
+        self.assertEqual(fetch_erc20_metadata(1, TOKEN), ERC20Metadata(symbol="MKR", decimals=18))
 
     @patch("utils.erc20_metadata.ChainManager")
     def test_skips_name_when_not_dispatched(self, mock_cm: MagicMock) -> None:
         client = _client_with_code(_TOKEN_CODE)
         mock_cm.get_client.return_value = client
-        self.assertEqual(fetch_erc20_metadata(1, USDC), ERC20Metadata(symbol="USDC", decimals=6))
+        self.assertEqual(fetch_erc20_metadata(1, TOKEN), ERC20Metadata(symbol="USDC", decimals=6))
         self.assertEqual(client.execute_batch.call_count, 1)
 
 
@@ -164,3 +166,36 @@ class TestMinimalProxyClone(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestKnownTokens(unittest.TestCase):
+    """Listed tokens are answered from utils/known_tokens.json without RPC."""
+
+    def setUp(self) -> None:
+        reset_cache()
+
+    @patch("utils.erc20_metadata.ChainManager")
+    def test_listed_token_skips_rpc(self, mock_cm: MagicMock) -> None:
+        meta = fetch_erc20_metadata(1, USDC)
+        self.assertEqual(meta, ERC20Metadata(symbol="USDC", decimals=6, name="USD Coin"))
+        mock_cm.get_client.assert_not_called()
+
+    @patch("utils.erc20_metadata.ChainManager")
+    def test_listing_is_per_chain(self, mock_cm: MagicMock) -> None:
+        """Mainnet USDC's address on another chain is not assumed to be USDC."""
+        mock_cm.get_client.return_value = _client_with_code(b"")
+        self.assertIsNone(fetch_erc20_metadata(8453, USDC))
+        mock_cm.get_client.assert_called_once()
+
+    def test_table_entries_are_well_formed(self) -> None:
+        from eth_utils import to_checksum_address
+
+        from utils.known_tokens import _table
+
+        table = _table()
+        self.assertIn((1, USDC), table)
+        for (chain_id, address), entry in table.items():
+            self.assertGreater(chain_id, 0)
+            self.assertEqual(address, to_checksum_address(address).lower())
+            self.assertTrue(entry["symbol"])
+            self.assertIsInstance(entry["decimals"], int)
