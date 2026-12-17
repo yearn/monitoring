@@ -18,12 +18,13 @@ from eth_utils import function_signature_to_4byte_selector, to_checksum_address
 from utils.cache import cache_path
 from utils.calldata.decoder import MAX_BYTES_RECURSION_DEPTH, DecodedCall, decode_calldata, try_decode_inner_calldata
 from utils.calldata.role_names import normalize_role_hash, resolve_role_names
-from utils.calldata.wrappers import unwrap_call_values
+from utils.calldata.wrappers import InnerCall, unwrap_call_values
 from utils.erc20_metadata import ERC20Metadata, fetch_erc20_metadata
 from utils.formatting import format_decimal_amount, normalize_token_amount, parse_wei
 from utils.impl_diff import diff_implementations, format_impl_diff
 from utils.llm import get_llm_provider
 from utils.llm.base import LLMError, LLMProvider, LLMUsage
+from utils.llm.durations import duration_length, is_duration_param
 from utils.llm.protocol_context import expand_executed_calls, resolve_protocol_context
 from utils.llm.report import (
     SIBLING_OPERATIONS_HEADING,
@@ -188,6 +189,9 @@ Critical rules for parameter interpretation:
   funding: minting expands supply on claim, transferring draws down the stated balance.
   Compare a new allocation against the prior values the section lists before calling it large.
 - Never assign HIGH/CRITICAL risk on the basis of a guessed unit interpretation.
+- An argument annotated `[duration: 86,400 seconds = 1d]` is a duration in seconds: EVM
+  contracts measure time by block.timestamp. Report its length ("a 1-day delay") in the
+  TLDR and never call its unit unconfirmed or unknown.
 - Do not call a contract audited, battle-tested, low-fee, safe, or reputable, and do not
   characterize its fees or track record, unless a section of this prompt states it. A label
   names a contract; it is not evidence about its quality.
@@ -356,8 +360,9 @@ Check the TLDR above against this checklist. Each item is a yes/no question:
 3. Does it end with a risk tag in CAPS (LOW / MEDIUM / HIGH / CRITICAL)?
 4. Are all numeric magnitudes/units supported by the Token Flows section, the
    Protocol Context section, the Contract Source Context section, the Current
-   State section, or the Related Tokens section above? Related Tokens supports a
-   unit only where the system rules allow it: a sole token for a token-quantity
+   State section, the Related Tokens section, or a
+   `[duration: … seconds = …]` annotation above? Related Tokens supports a unit
+   only where the system rules allow it: a sole token for a token-quantity
    parameter, or the `asset()` token for an ERC-4626 `assets` argument. If a Token
    Flows section is present, do the amounts match its normalized values and "Total
    moved" exactly (no mis-scaling)? Or does it explicitly say the unit cannot be
@@ -1401,6 +1406,7 @@ def _format_decoded_calls(
     param_names_per_call: list[list[str] | None] | None = None,
     _depth: int = 0,
     _indent: str = "  ",
+    chain_id: int | None = None,
 ) -> str:
     """Format decoded calls into a readable string for the LLM prompt.
 
@@ -1417,8 +1423,14 @@ def _format_decoded_calls(
     ``bytes`` parameters that themselves contain a known function call (e.g.
     ``upgradeToAndCall``'s init payload, governor ``execute(target,data)``
     wrappers) are recursively decoded one level deep so the LLM sees the
-    nested call instead of opaque hex. ``_depth`` and ``_indent`` are
-    internal recursion-control parameters; callers should leave them alone.
+    nested call instead of opaque hex. ``bytes[]`` elements are decoded the
+    same way, one nested call each. With ``chain_id``, the payloads of a
+    recognized wrapper (TimelockController ``schedule``/``scheduleBatch``,
+    Compound ``queueTransaction``, …) are decoded against their own target's
+    verified ABI, which also names their ``bytes4`` arguments, exactly as the
+    report's Call Flow does. Without it only offline-known selectors decode.
+    ``_depth`` and ``_indent`` are internal recursion-control parameters;
+    callers should leave them alone.
     """
     labels = address_labels or {}
     parts: list[str] = []
@@ -1426,6 +1438,11 @@ def _format_decoded_calls(
     for i, call in enumerate(calls):
         names = (param_names_per_call or [None] * len(calls))[i] if _depth == 0 else None
         lines = [f"{_indent}Call {i + 1}: {call.signature}"] if _depth else [f"Call {i + 1}: {call.signature}"]
+        wrapped = (
+            unwrap_call_values(call.signature, tuple(value for _, value in call.params)) if chain_id is not None else []
+        )
+        # Consumed in parameter order, one per `bytes` payload, as the report's Call Flow does.
+        nested_calls = iter(wrapped)
         for j, (type_str, value) in enumerate(call.params):
             name = names[j] if names is not None and j < len(names) else None
             label = _param_label(type_str, name)
@@ -1438,19 +1455,61 @@ def _format_decoded_calls(
                     lines.append(f"{_indent}  {label}:")
                     lines.extend(f"{_indent}    - {_annotate_address(v, labels)}" for v in value)
             elif type_str == "bytes" and call.script_calls:
-                lines.append(_format_script_calls(call, label, labels, _depth, _indent))
+                lines.append(_format_script_calls(call, label, labels, _depth, _indent, chain_id))
             elif type_str == "bytes" and _depth < MAX_BYTES_RECURSION_DEPTH:
-                inner = try_decode_inner_calldata(value)
+                inner = _decode_prompt_payload(value, next(nested_calls, None), chain_id)
                 if inner:
                     lines.append(f"{_indent}  {label}: ↳")
-                    lines.append(_format_decoded_calls([inner], labels, _depth=_depth + 1, _indent=nested_indent))
+                    lines.append(
+                        _format_decoded_calls(
+                            [inner], labels, _depth=_depth + 1, _indent=nested_indent, chain_id=chain_id
+                        )
+                    )
                 else:
                     lines.append(f"{_indent}  {label}: {_render_prompt_value(value)}")
+            elif (
+                type_str == "bytes[]"
+                and isinstance(value, (list, tuple))
+                and value
+                and _depth < MAX_BYTES_RECURSION_DEPTH
+            ):
+                lines.append(f"{_indent}  {label}:")
+                for k, payload in enumerate(value):
+                    inner = _decode_prompt_payload(payload, next(nested_calls, None), chain_id)
+                    if inner is None:
+                        lines.append(f"{nested_indent}[{k}]: {_render_prompt_value(payload)}")
+                        continue
+                    lines.append(f"{nested_indent}[{k}]: ↳")
+                    lines.append(
+                        _format_decoded_calls(
+                            [inner], labels, _depth=_depth + 1, _indent=nested_indent + "  ", chain_id=chain_id
+                        )
+                    )
             else:
                 rendered = f"{_indent}  {label}: {_render_prompt_value(value)}"
-                lines.append(rendered + _prompt_selector_note(call, type_str, value, labels))
+                lines.append(
+                    rendered
+                    + _prompt_selector_note(call, type_str, value, labels)
+                    + _prompt_duration_note(call.signature, j, name, type_str, value)
+                )
         parts.append("\n".join(lines))
     return "\n\n".join(parts)
+
+
+def _decode_prompt_payload(value: object, wrapped: InnerCall | None, chain_id: int | None) -> DecodedCall | None:
+    """Decode a ``bytes`` argument that carries calldata, or None when it stays hex.
+
+    A wrapper's payload is decoded against its own target, like the report's
+    Call Flow; any other blob only when its selector is known offline, so a
+    signature or hash never triggers a network lookup.
+    """
+    try:
+        if wrapped is not None and chain_id is not None:
+            return decode_calldata(wrapped.data, chain_id=chain_id, target=wrapped.target)
+        return try_decode_inner_calldata(value)
+    except Exception as error:  # noqa: BLE001 - keep the raw payload when enrichment fails
+        logger.info("Nested prompt calldata decoding failed: %s", error)
+        return None
 
 
 def _prompt_selector_note(call: DecodedCall, type_str: str, value: object, labels: dict[str, str]) -> str:
@@ -1471,11 +1530,23 @@ def _prompt_selector_note(call: DecodedCall, type_str: str, value: object, label
     return f"  [selector: {'; '.join(notes)}]" if notes else ""
 
 
-def _format_script_calls(call: DecodedCall, label: str, labels: dict[str, str], depth: int, indent: str) -> str:
+def _prompt_duration_note(signature: str, index: int, name: str | None, type_str: str, value: object) -> str:
+    """State that a delay/period argument counts seconds and how long it is: ``[duration: 86,400 seconds = 1d]``."""
+    if not is_duration_param(signature, index, name, type_str):
+        return ""
+    length = duration_length(value)
+    return f"  [duration: {value:,} seconds = {length}]" if length else ""
+
+
+def _format_script_calls(
+    call: DecodedCall, label: str, labels: dict[str, str], depth: int, indent: str, chain_id: int | None = None
+) -> str:
     """Prompt lines for a Yearn Executor script, one entry per packed call.
 
     The script is packed (32-byte ``target | size`` header + calldata per call),
     not ABI-encoded, so it is split by code here; the LLM must never slice it.
+    ``chain_id`` reaches each script call so a wrapper inside the script (a
+    timelock ``schedule``) decodes its payloads against their targets.
     """
     count = len(call.script_calls)
     noun = "call" if count == 1 else "calls"
@@ -1484,7 +1555,9 @@ def _format_script_calls(call: DecodedCall, label: str, labels: dict[str, str], 
     for k, script_call in enumerate(call.script_calls, start=1):
         header = f"{nested_indent}Script call {k} → {_annotate_address(script_call.target, labels)}"
         if script_call.decoded is not None and depth < MAX_BYTES_RECURSION_DEPTH:
-            rendered = _format_decoded_calls([script_call.decoded], labels, _depth=depth + 1, _indent=nested_indent)
+            rendered = _format_decoded_calls(
+                [script_call.decoded], labels, _depth=depth + 1, _indent=nested_indent, chain_id=chain_id
+            )
             lines.append(rendered.replace(f"{nested_indent}Call 1:", f"{header}:", 1))
         elif script_call.decoded is not None:
             lines.append(f"{header}: {script_call.decoded.signature}")
@@ -1502,19 +1575,21 @@ def _format_prepared_calldata(
     items: list[_PreparedCall],
     address_labels: dict[str, str] | None = None,
     param_names_per_item: list[list[str] | None] | None = None,
+    chain_id: int | None = None,
 ) -> str:
     """Format every input call, including payloads that failed to decode.
 
     Decoded calls reuse ``_format_decoded_calls`` so nested bytes handling stays
     in one place; unknown and empty-calldata calls keep their original index,
-    target, value, and raw payload.
+    target, value, and raw payload. ``chain_id`` lets wrapper payloads decode
+    against their own targets.
     """
     labels = address_labels or {}
     parts: list[str] = []
     for i, item in enumerate(items):
         names = (param_names_per_item or [None] * len(items))[i]
         if item.decoded is not None:
-            rendered = _format_decoded_calls([item.decoded], labels, [names])
+            rendered = _format_decoded_calls([item.decoded], labels, [names], chain_id=chain_id)
             # _format_decoded_calls always numbers from 1; restore the original index.
             rendered = rendered.replace("Call 1:", f"Call {item.index}:", 1)
             extra: list[str] = []
@@ -1868,6 +1943,7 @@ def _build_prompt(
     decoded_section: str = "",
     simulation_section: str = "",
     total_calls: int = 0,
+    chain_id: int | None = None,
 ) -> str:
     """Build the user prompt for the LLM (per-transaction context only).
 
@@ -1897,7 +1973,9 @@ def _build_prompt(
     if description:
         parts.append(f"\n--- Stated Intent (proposal description) ---\n{description}")
 
-    calldata = decoded_section or _format_decoded_calls(decoded_calls, address_labels, param_names_per_call)
+    calldata = decoded_section or _format_decoded_calls(
+        decoded_calls, address_labels, param_names_per_call, chain_id=chain_id
+    )
     parts.append(f"\n--- Decoded Calldata ---\n{calldata}")
 
     if address_links:
@@ -2445,6 +2523,7 @@ def explain_transaction(
         related_tokens=format_related_tokens_block(related_tokens, address_labels),
         protocol_context=protocol_ctx.prompt,
         simulation_section=simulation_section,
+        chain_id=chain_id,
     )
     logger.info("Full AI context for %s:\n%s", target, prompt)
 
@@ -2846,7 +2925,7 @@ def explain_batch_transaction(
     )
     address_links = format_address_links_block(addresses, chain_id, address_labels)
     simulation_section = _format_batch_simulation_section(items, address_labels)
-    decoded_section = _format_prepared_calldata(items, address_labels, param_names_per_item)
+    decoded_section = _format_prepared_calldata(items, address_labels, param_names_per_item, chain_id)
 
     prompt = _build_prompt(
         target=targets,
@@ -2872,6 +2951,7 @@ def explain_batch_transaction(
         decoded_section=decoded_section,
         simulation_section=simulation_section,
         total_calls=len(items),
+        chain_id=chain_id,
     )
     logger.info("Full AI context for batch (%s calls):\n%s", len(calls), prompt)
 

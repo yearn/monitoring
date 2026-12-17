@@ -30,6 +30,7 @@ from utils.calldata.decoder import (
 from utils.calldata.role_names import normalize_role_hash
 from utils.calldata.wrappers import InnerCall, unwrap_call_values
 from utils.chains import EXPLORER_URLS, Chain
+from utils.llm.durations import duration_length, is_duration_param
 from utils.logger import get_logger
 from utils.related_tokens import RelatedToken
 
@@ -520,21 +521,23 @@ def _format_params(
                 )
             )
             continue
-        lines.extend(
-            _render_param(
-                _param_label(type_str, name),
-                type_str,
-                value,
-                chain_id,
-                labels,
-                indent,
-                depth,
-                hint_token,
-                role_names,
-                nested_calls,
-                role_names_by_target,
-            )
+        rendered = _render_param(
+            _param_label(type_str, name),
+            type_str,
+            value,
+            chain_id,
+            labels,
+            indent,
+            depth,
+            hint_token,
+            role_names,
+            nested_calls,
+            role_names_by_target,
         )
+        if is_duration_param(call.signature, i, name, type_str) and (length := duration_length(value)):
+            # A scalar uint renders as one line; say it counts seconds and how long that is.
+            rendered[-1] += f" seconds ({length})"
+        lines.extend(rendered)
         lines.extend(_selector_name_lines(call, type_str, value, chain_id, labels, indent))
     return lines
 

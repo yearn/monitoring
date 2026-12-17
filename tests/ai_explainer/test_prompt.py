@@ -95,7 +95,7 @@ class TestBuildPromptWithSourceContext(unittest.TestCase):
     def test_critique_accepts_the_units_the_system_rules_allow(self) -> None:
         """The critic must not revise away an `assets` amount the system rules told the model to normalize."""
         self.assertIn("ERC-4626 parameter named exactly `assets`", SYSTEM_INSTRUCTIONS)
-        self.assertIn("or the Related Tokens section above?", SUMMARY_REFINE_TASK)
+        self.assertIn("State section, the Related Tokens section, or a", SUMMARY_REFINE_TASK)
         self.assertIn("the `asset()` token for an ERC-4626 `assets` argument", SUMMARY_REFINE_TASK)
         self.assertIn("Related Tokens (in the cases item 4 allows)", SUMMARY_REFINE_TASK)
 
@@ -449,6 +449,88 @@ class TestNestedBytesDecoding(unittest.TestCase):
         with patch("utils.llm.ai_explainer.try_decode_inner_calldata", return_value=self_referential):
             result = _format_decoded_calls([self_referential])
         self.assertEqual(result.count("↳"), MAX_BYTES_RECURSION_DEPTH)
+
+
+class TestNestedBytesArrayDecoding(unittest.TestCase):
+    """`bytes[]` payloads (timelock `scheduleBatch`) reach the LLM decoded, not as hex."""
+
+    SCHEDULE_BATCH = "scheduleBatch(address[],uint256[],bytes[],bytes32,bytes32,uint256)"
+    TARGET = "0x7731129a10d51e18cDE607C5C115F26503D2c683"
+
+    def _batch(self, payloads: list[bytes]) -> DecodedCall:
+        return DecodedCall(
+            function_name="scheduleBatch",
+            signature=self.SCHEDULE_BATCH,
+            params=[
+                ("address[]", tuple(self.TARGET for _ in payloads)),
+                ("uint256[]", tuple(0 for _ in payloads)),
+                ("bytes[]", tuple(payloads)),
+                ("bytes32", b"\0" * 32),
+                ("bytes32", b"\0" * 32),
+                ("uint256", 86400),
+            ],
+        )
+
+    def test_each_payload_decoded_against_its_target(self) -> None:
+        from utils.llm.ai_explainer import _format_decoded_calls
+
+        grant = DecodedCall(
+            function_name="grantAccess",
+            signature="grantAccess(bytes4,address,address)",
+            params=[("bytes4", b"\x72\xf4\x6a\xaa"), ("address", self.TARGET), ("address", self.TARGET)],
+        )
+        undecodable = bytes.fromhex("deadbeef") + b"\0" * 32
+        with patch("utils.llm.ai_explainer.decode_calldata", side_effect=[grant, None]) as decode:
+            result = _format_decoded_calls([self._batch([b"\x01" * 36, undecodable])], chain_id=1)
+        self.assertEqual(decode.call_args_list[0].kwargs, {"chain_id": 1, "target": self.TARGET})
+        self.assertIn("bytes[]:\n      [0]: ↳\n        Call 1: grantAccess(bytes4,address,address)", result)
+        self.assertIn(f"[1]: 0x{undecodable.hex()}", result)
+
+    def test_without_chain_only_offline_selectors_decode(self) -> None:
+        from utils.llm.ai_explainer import _format_decoded_calls
+
+        pause = bytes.fromhex("8456cb59")  # pause(), known offline
+        with patch("utils.llm.ai_explainer.decode_calldata") as decode:
+            result = _format_decoded_calls([self._batch([pause])])
+            decode.assert_not_called()
+        self.assertIn("[0]: ↳", result)
+        self.assertIn("Call 1: pause()", result)
+
+    def test_decode_failure_keeps_raw_payload(self) -> None:
+        from utils.llm.ai_explainer import _format_decoded_calls
+
+        payload = b"\x02" * 36
+        with patch("utils.llm.ai_explainer.decode_calldata", side_effect=RuntimeError("rpc down")):
+            result = _format_decoded_calls([self._batch([payload])], chain_id=1)
+        self.assertIn(f"[0]: 0x{payload.hex()}", result)
+
+
+class TestDurationNotes(unittest.TestCase):
+    """Delay arguments reach the LLM with their unit, so it never hedges about seconds."""
+
+    def test_schedule_delay_annotated_in_seconds(self) -> None:
+        from utils.llm.ai_explainer import _format_decoded_calls
+
+        call = DecodedCall(
+            function_name="updateDelay",
+            signature="updateDelay(uint256)",
+            params=[("uint256", 86400)],
+        )
+        result = _format_decoded_calls([call], param_names_per_call=[["newDelay"]])
+        self.assertIn("uint256 newDelay: 86400  [duration: 86,400 seconds = 1d]", result)
+
+    def test_unrelated_uint_not_annotated(self) -> None:
+        from utils.llm.ai_explainer import _format_decoded_calls
+
+        call = DecodedCall(function_name="setFee", signature="setFee(uint256)", params=[("uint256", 86400)])
+        result = _format_decoded_calls([call], param_names_per_call=[["fee"]])
+        self.assertNotIn("[duration:", result)
+
+    def test_rules_and_critique_accept_the_annotation(self) -> None:
+        from utils.llm.ai_explainer import SUMMARY_REFINE_TASK
+
+        self.assertIn("`[duration: 86,400 seconds = 1d]` is a duration in seconds", SYSTEM_INSTRUCTIONS)
+        self.assertIn("`[duration: … seconds = …]` annotation", SUMMARY_REFINE_TASK)
 
 
 class TestPromptSizeGuards(unittest.TestCase):

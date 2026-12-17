@@ -751,3 +751,38 @@ class TestDigitGrouping(unittest.TestCase):
     def test_wide_uint_quantity_keeps_grouping(self) -> None:
         flow = self._flow("uint256", 5708604366258097914860884, "emissions")
         self.assertIn("`5,708,604,366,258,097,914,860,884`", flow)
+
+
+class TestDurationParams(unittest.TestCase):
+    """Delay/period arguments say they count seconds and how long that is."""
+
+    def _flow(self, call: DecodedCall, names: list[str] | None = None) -> str:
+        entry = CallEntry(target=TIMELOCK, call=call, param_names=names, original_index=1)
+        return format_call_flow(_add_farms_ctx(entries=[entry]))
+
+    def test_named_delay_converted(self) -> None:
+        call = DecodedCall(function_name="setCooldown", signature="setCooldown(uint256)", params=[("uint256", 172800)])
+        self.assertIn("- `uint256 cooldownDuration`: `172,800` seconds (2d)", self._flow(call, ["cooldownDuration"]))
+
+    def test_timelock_schedule_delay_converted_without_names(self) -> None:
+        call = DecodedCall(
+            function_name="scheduleBatch",
+            signature="scheduleBatch(address[],uint256[],bytes[],bytes32,bytes32,uint256)",
+            params=[
+                ("address[]", ()),
+                ("uint256[]", ()),
+                ("bytes[]", ()),
+                ("bytes32", b"\0" * 32),
+                ("bytes32", b"\0" * 32),
+                ("uint256", 86400),
+            ],
+        )
+        self.assertIn("- `uint256`: `86,400` seconds (1d)", self._flow(call))
+
+    def test_voting_delay_left_raw(self) -> None:
+        call = DecodedCall(
+            function_name="setVotingDelay", signature="setVotingDelay(uint48)", params=[("uint48", 7200)]
+        )
+        flow = self._flow(call, ["newVotingDelay"])
+        self.assertIn("- `uint48 newVotingDelay`: `7200`", flow)
+        self.assertNotIn("seconds", flow)
