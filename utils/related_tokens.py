@@ -79,9 +79,10 @@ def _address_getter_names(abi_entries: list[dict]) -> list[str]:
 def _call_address_getters(chain_id: int, target: str, names: list[str]) -> dict[str, str]:
     """Call each getter and return ``{name: returned_address}`` for the ones that succeed.
 
-    All getters go out in a single batch request; a batch failure falls back to
-    returning nothing rather than retrying call-by-call, since this is
-    enrichment and the alert must not stall on it.
+    All getters go out in a single batch request. One reverting getter makes
+    web3 raise for the whole batch; the caller treats that as no results rather
+    than retrying call-by-call, since this is enrichment and the alert must not
+    stall on it.
     """
     if not names:
         return {}
@@ -158,7 +159,11 @@ def resolve_related_tokens(chain_id: int, target: str) -> list[RelatedToken]:
 
         abi_entries = fetch_abi_entries(chain_id, target)
         names = _address_getter_names(abi_entries)[:MAX_GETTER_CALLS] if abi_entries else []
-        getter_results = _call_address_getters(chain_id, target, names)
+        try:
+            getter_results = _call_address_getters(chain_id, target, names)
+        except Exception as e:  # noqa: BLE001 - one reverting getter fails the whole batch
+            logger.info("Address getters failed for %s on chain %s: %s", target, chain_id, e)
+            getter_results = {}
         if ASSET_GETTER not in getter_results:
             asset = _call_asset(chain_id, target)
             if asset:

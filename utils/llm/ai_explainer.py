@@ -354,8 +354,10 @@ Check the TLDR above against this checklist. Each item is a yes/no question:
    revision. TLDRs longer than 10 sentences should be tightened.)
 3. Does it end with a risk tag in CAPS (LOW / MEDIUM / HIGH / CRITICAL)?
 4. Are all numeric magnitudes/units supported by the Token Flows section, the
-   Protocol Context section, the Contract Source Context section, or the Current
-   State section above? If a Token
+   Protocol Context section, the Contract Source Context section, the Current
+   State section, or the Related Tokens section above? Related Tokens supports a
+   unit only where the system rules allow it: a sole token for a token-quantity
+   parameter, or the `asset()` token for an ERC-4626 `assets` argument. If a Token
    Flows section is present, do the amounts match its normalized values and "Total
    moved" exactly (no mis-scaling)? Or does it explicitly say the unit cannot be
    confirmed?
@@ -368,8 +370,8 @@ Check the TLDR above against this checklist. Each item is a yes/no question:
 Hard rules for the revision (if you choose to revise):
 - Do NOT introduce a unit/scale assumption that wasn't supported by the context.
   If the context shows "raw values 1e15–8e15", do NOT rewrite as "<0.008 ETH".
-  You don't know the decimals unless the source context, Protocol Context, or state
-  reads tell you.
+  You don't know the decimals unless the source context, Protocol Context, state
+  reads, or Related Tokens (in the cases item 4 allows) tell you.
 - Do NOT escalate a justifiable LOW out of caution.
 - Do NOT remove an explicit hedge ("unit cannot be confirmed", "without source
   context", etc.).

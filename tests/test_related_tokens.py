@@ -111,6 +111,18 @@ class TestResolveRelatedTokens(unittest.TestCase):
             tokens = resolve_related_tokens(1, DISTRIBUTOR)
         self.assertEqual([t.getter for t in tokens], ["jane"])
 
+    def test_reverting_getter_batch_still_tries_asset(self) -> None:
+        """web3 raises for the whole batch when one getter reverts; asset() must still run."""
+        self.mock_call_asset.return_value = USDC
+        metadata = {USDC.lower(): ERC20Metadata(symbol="USDC", decimals=6)}
+        with (
+            patch.object(related_tokens, "fetch_abi_entries", return_value=[_fn("owner"), _fn("broken")]),
+            patch.object(related_tokens, "_call_address_getters", side_effect=ValueError("execution reverted")),
+            patch.object(related_tokens, "fetch_erc20_metadata", side_effect=lambda _c, a: metadata.get(a.lower())),
+        ):
+            tokens = resolve_related_tokens(1, USD3)
+        self.assertEqual([(t.getter, t.symbol) for t in tokens], [("asset", "USDC")])
+
     def test_asset_not_called_again_when_abi_getter_answered(self) -> None:
         metadata = {USDC.lower(): ERC20Metadata(symbol="USDC", decimals=6)}
         with (
