@@ -3,6 +3,7 @@ import time
 
 import requests
 from dotenv import load_dotenv
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from utils import store
 from utils.logger import get_logger
@@ -58,6 +59,13 @@ YEARN_WEB_CHANNEL = "yearn_web"
 # bursts during an incident hit the per-chat rate limit; one bounded retry keeps
 # the alert instead of dropping it.
 MAX_RETRY_AFTER_SECONDS = 30
+
+# Waits before each retry of a transient transport failure: a connection reset or
+# refused connection, a timeout, a response body cut off mid-read, or a Telegram
+# 5xx. Two retries, so one POST becomes
+# at most three. The Bot API has no idempotency key, so a retry after the request
+# reached Telegram can post the message twice; a duplicate alert beats a lost one.
+TRANSIENT_RETRY_DELAYS_SECONDS = (1, 3)
 
 
 def _replace_lone_surrogates(text: str) -> str:
@@ -125,6 +133,32 @@ def _retry_after_seconds(response: requests.Response | None) -> int | None:
     return int(retry_after) if isinstance(retry_after, (int, float)) else None
 
 
+def _is_transient(exc: requests.RequestException) -> bool:
+    """Return True for a failure a later attempt may not hit: transport errors and 5xx.
+
+    A reset while the response body is read raises ``ChunkedEncodingError``, which
+    is not a ``ConnectionError``, so it is listed on its own.
+    """
+    if isinstance(exc, (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError)):
+        return True
+    response = getattr(exc, "response", None)
+    return response is not None and response.status_code >= 500
+
+
+def _may_have_reached_telegram(exc: requests.RequestException) -> bool:
+    """Return True unless the failure proves the request was never sent.
+
+    A connect timeout, refused connection or DNS failure happens before any bytes go
+    out: requests wraps the last two as a ``ConnectionError`` around a
+    ``MaxRetryError`` whose reason is a ``NewConnectionError``. A reset, read timeout,
+    cut-off response body or 5xx can follow a request Telegram already accepted.
+    """
+    if isinstance(exc, requests.ConnectTimeout):
+        return False
+    cause = exc.args[0] if exc.args else None
+    return not (isinstance(cause, MaxRetryError) and isinstance(cause.reason, NewConnectionError))
+
+
 def _post_message(
     bot_token: str,
     chat_id: str,
@@ -132,11 +166,17 @@ def _post_message(
     plain_text: bool,
     disable_notification: bool,
     topic_id: str | None = None,
-) -> None:
+) -> str | None:
     """Send a single message to Telegram, raising TelegramError on failure.
 
     A 429 is retried once after Telegram's ``retry_after`` (capped at
-    ``MAX_RETRY_AFTER_SECONDS``).
+    ``MAX_RETRY_AFTER_SECONDS``). A transient failure (see ``_is_transient``) is
+    retried after each delay in ``TRANSIENT_RETRY_DELAYS_SECONDS``.
+
+    Returns:
+        None for a clean delivery. When a retry succeeded after a failure that may
+        have reached Telegram, a note saying the message may have been posted twice,
+        for the alert's delivery record.
     """
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     payload: dict[str, object] = {
@@ -149,16 +189,36 @@ def _post_message(
     if topic_id:
         payload["message_thread_id"] = int(topic_id)
 
-    for attempt in range(2):
+    rate_limit_retried = False
+    transient_failures: list[str] = []
+    possible_duplicate = False
+    attempts = 0
+    while True:
+        attempts += 1
         try:
             response = requests.post(url, json=payload, timeout=10)
             response.raise_for_status()
         except requests.RequestException as e:
             err_response = getattr(e, "response", None)
             retry_after = _retry_after_seconds(err_response)
-            if attempt == 0 and retry_after is not None and retry_after <= MAX_RETRY_AFTER_SECONDS:
+            if not rate_limit_retried and retry_after is not None and retry_after <= MAX_RETRY_AFTER_SECONDS:
+                rate_limit_retried = True
                 logger.warning("Telegram rate limited; retrying in %ds", retry_after)
                 time.sleep(retry_after)
+                continue
+            if _is_transient(e) and len(transient_failures) < len(TRANSIENT_RETRY_DELAYS_SECONDS):
+                delay = TRANSIENT_RETRY_DELAYS_SECONDS[len(transient_failures)]
+                # requests quotes the URL, which embeds the bot token.
+                failure = redact_secrets(f"{type(e).__name__}: {e}")
+                transient_failures.append(failure)
+                possible_duplicate = possible_duplicate or _may_have_reached_telegram(e)
+                logger.warning(
+                    "Transient Telegram failure (attempt %d): %s; retrying in %ds",
+                    len(transient_failures),
+                    failure,
+                    delay,
+                )
+                time.sleep(delay)
                 continue
             # Telegram's response body carries the real failure reason
             # (e.g. "can't parse entities", invalid message_thread_id). Surface it
@@ -169,14 +229,21 @@ def _post_message(
                     body = f" body={err_response.text}"
                 except Exception:
                     pass
+            tries = f" after {attempts} attempts" if attempts > 1 else ""
             # requests quotes the URL, which embeds the bot token.
-            raise TelegramError(redact_secrets(f"Failed to send telegram message: {e}{body}"))
+            raise TelegramError(redact_secrets(f"Failed to send telegram message{tries}: {e}{body}"))
 
         if response.status_code != 200:
             raise TelegramError(
                 redact_secrets(f"Failed to send telegram message: {response.status_code} - {response.text}")
             )
-        return
+        if not possible_duplicate:
+            return None
+        logger.warning("Telegram accepted a retry; an earlier attempt may also have been posted")
+        return (
+            f"Delivered on attempt {attempts}; an earlier attempt may also have been "
+            f"posted (possible duplicate). Earlier failures: {'; '.join(transient_failures)}"
+        )
 
 
 def _deliver(
@@ -197,22 +264,25 @@ def _deliver(
     would then re-send the whole batch every run forever, so it is retried once
     as plain text.
 
+    A delivery that needed a transient retry keeps the "may have been posted
+    twice" note in the alert's ``delivery_error``, so alert history shows it.
+
     Raises:
         TelegramError: If delivery fails.
     """
     try:
-        _post_message(bot_token, chat_id, message, plain_text, disable_notification, topic_id)
+        note = _post_message(bot_token, chat_id, message, plain_text, disable_notification, topic_id)
     except TelegramError as exc:
         if plain_text or not _is_parse_entities_error(exc):
             _update_alert_delivery_safe(alert_id, status="failed", error=str(exc))
             raise
         logger.warning("Markdown parse error from Telegram; retrying as plain text for %s", protocol)
         try:
-            _post_message(bot_token, chat_id, message, True, disable_notification, topic_id)
+            note = _post_message(bot_token, chat_id, message, True, disable_notification, topic_id)
         except TelegramError as retry_exc:
             _update_alert_delivery_safe(alert_id, status="failed", error=str(retry_exc))
             raise
-    _update_alert_delivery_safe(alert_id, status="delivered", delivered_at=store.utc_now_iso())
+    _update_alert_delivery_safe(alert_id, status="delivered", delivered_at=store.utc_now_iso(), error=note)
 
 
 def send_telegram_message(
