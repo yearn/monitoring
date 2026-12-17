@@ -17,6 +17,7 @@ from utils.cache import cache_filename, get_last_value_for_key_from_file, write_
 from utils.calldata.decoder import decode_calldata, format_call_lines
 from utils.chains import EXPLORER_URLS, Chain
 from utils.formatting import parse_wei
+from utils.http_client import envio_auth_headers
 from utils.llm.ai_explainer import Explanation, explain_batch_transaction, explain_transaction, format_explanation_line
 from utils.llm.credits import check_llm_credits
 from utils.llm.sibling_operations import SiblingOperation, format_sibling_operations
@@ -145,7 +146,7 @@ def gql_request(query: str, variables: dict) -> dict | None:
         )
     _logger.info("gql_request")
     payload = {"query": query, "variables": variables}
-    return http_json(ENVIO_GRAPHQL_URL, method="POST", body=payload)
+    return http_json(ENVIO_GRAPHQL_URL, method="POST", body=payload, headers=envio_auth_headers())
 
 
 def format_delay(seconds: int) -> str:

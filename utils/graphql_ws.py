@@ -17,6 +17,8 @@ from typing import Any
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.typing import Subprotocol
 
+from utils.http_client import envio_auth_headers
+
 SUBPROTOCOL = "graphql-transport-ws"
 
 
@@ -75,7 +77,13 @@ async def subscribe(
         TimeoutError: The ack or the next message did not arrive in time.
         websockets.exceptions.ConnectionClosed: The connection dropped.
     """
-    async with connect(url, subprotocols=[Subprotocol(SUBPROTOCOL)], open_timeout=ack_timeout) as ws:
+    # Envio checks the bearer token on the upgrade request; a connection_init payload is not enough.
+    async with connect(
+        url,
+        subprotocols=[Subprotocol(SUBPROTOCOL)],
+        additional_headers=envio_auth_headers(),
+        open_timeout=ack_timeout,
+    ) as ws:
         if ws.subprotocol != SUBPROTOCOL:
             raise GraphQLWSError(f"server negotiated subprotocol {ws.subprotocol!r}, expected {SUBPROTOCOL!r}")
         await ws.send(json.dumps({"type": "connection_init", "payload": {}}))

@@ -1,5 +1,6 @@
 """Simple HTTP helper for fetching JSON from APIs."""
 
+import os
 import time
 from typing import Any
 
@@ -9,6 +10,12 @@ from utils.config import Config
 from utils.logger import get_logger
 
 logger = get_logger("utils.http_client")
+
+
+def envio_auth_headers() -> dict[str, str]:
+    """Return the ``Authorization: Bearer`` header the hosted Envio indexer requires (empty if unset)."""
+    password = os.getenv("ENVIO_PASSWORD")
+    return {"Authorization": f"Bearer {password}"} if password else {}
 
 
 def request_with_retry(

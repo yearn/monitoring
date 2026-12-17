@@ -20,7 +20,7 @@ from protocols.yearn.small_parent_flows_config import IGNORED_TRANSACTION_SENDER
 from utils import store
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.chains import EXPLORER_URLS, Chain
-from utils.http_client import request_with_retry
+from utils.http_client import envio_auth_headers, request_with_retry
 from utils.logger import get_logger
 from utils.telegram import MAX_MESSAGE_LENGTH, YEARN_MAINTENANCE_CHANNEL, resolve_channel, send_envio_error_message
 
@@ -263,7 +263,7 @@ def http_json(url: str, body: dict) -> dict:
         url,
         timeout=ENVIO_REQUEST_TIMEOUT_SECONDS,
         json=body,
-        headers={"Accept": "application/json"},
+        headers={"Accept": "application/json", **envio_auth_headers()},
     )
     payload: object = response.json()
     if not isinstance(payload, dict):
