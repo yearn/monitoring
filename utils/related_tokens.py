@@ -17,7 +17,7 @@ exactly as it did before.
 
 from dataclasses import dataclass
 
-from eth_utils import to_checksum_address
+from eth_utils import function_signature_to_4byte_selector, to_checksum_address
 
 from utils.chains import Chain
 from utils.erc20_metadata import fetch_erc20_metadata
@@ -36,6 +36,12 @@ MAX_GETTER_CALLS = 8
 # Marker used when the target is itself the token, so callers can render the
 # provenance ("self" vs "jane()") without a separate flag.
 SELF_GETTER = "self"
+
+# ERC-4626 ``asset()``. Called directly, not looked up in the ABI: a Yearn V3
+# tokenized strategy (3Jane's USD3) forwards ``asset()`` from its implementation
+# to the shared TokenizedStrategy, so neither ABI we read lists it.
+ASSET_GETTER = "asset"
+_ASSET_SELECTOR = "0x" + function_signature_to_4byte_selector("asset()").hex()
 
 # Per-process cache: (chain_id, target_lower) -> resolved tokens.
 _cache: dict[tuple[int, str], list["RelatedToken"]] = {}
@@ -98,12 +104,33 @@ def _call_address_getters(chain_id: int, target: str, names: list[str]) -> dict[
     return {name: str(value) for name, value in zip(names, results) if isinstance(value, str)}
 
 
+def _call_asset(chain_id: int, target: str) -> str | None:
+    """Return the address ``target.asset()`` answers, or None when it doesn't.
+
+    A single plain ``eth_call``, kept out of the getter batch so a revert on a
+    contract that is not a vault cannot fail the getters that do resolve.
+    """
+    try:
+        client = ChainManager.get_client(Chain.from_chain_id(chain_id))
+        raw = bytes(client.eth.call({"to": to_checksum_address(target), "data": _ASSET_SELECTOR}))
+    except Exception:  # noqa: BLE001 - a revert means "not a vault"; no client means no answer
+        return None
+    # Exactly one ABI-encoded address: 12 zero bytes, then 20 address bytes.
+    if len(raw) != 32 or any(raw[:12]) or not any(raw[12:]):
+        return None
+    return to_checksum_address(raw[12:])
+
+
 def resolve_related_tokens(chain_id: int, target: str) -> list[RelatedToken]:
     """ERC20 tokens associated with ``target``, discovered from its own getters.
 
     Args:
         chain_id: Chain the contract lives on.
         target: Contract address to inspect.
+
+    ``asset()`` is also called directly when the ABI does not list it, so a
+    vault whose ``asset()`` is forwarded past its verified code still resolves
+    its underlying token.
 
     Returns:
         Resolved tokens (empty when the contract is unverified, exposes no
@@ -130,23 +157,27 @@ def resolve_related_tokens(chain_id: int, target: str) -> list[RelatedToken]:
             )
 
         abi_entries = fetch_abi_entries(chain_id, target)
-        if abi_entries:
-            names = _address_getter_names(abi_entries)[:MAX_GETTER_CALLS]
-            seen = {t.address.lower() for t in tokens}
-            for name, address in _call_address_getters(chain_id, target, names).items():
-                if not address or address.lower() in seen or int(address, 16) == 0:
-                    continue
-                seen.add(address.lower())
-                meta = fetch_erc20_metadata(chain_id, address)
-                if meta:
-                    tokens.append(
-                        RelatedToken(
-                            getter=name,
-                            address=to_checksum_address(address),
-                            symbol=meta.symbol,
-                            decimals=meta.decimals,
-                        )
+        names = _address_getter_names(abi_entries)[:MAX_GETTER_CALLS] if abi_entries else []
+        getter_results = _call_address_getters(chain_id, target, names)
+        if ASSET_GETTER not in getter_results:
+            asset = _call_asset(chain_id, target)
+            if asset:
+                getter_results[ASSET_GETTER] = asset
+        seen = {t.address.lower() for t in tokens}
+        for name, address in getter_results.items():
+            if not address or address.lower() in seen or int(address, 16) == 0:
+                continue
+            seen.add(address.lower())
+            meta = fetch_erc20_metadata(chain_id, address)
+            if meta:
+                tokens.append(
+                    RelatedToken(
+                        getter=name,
+                        address=to_checksum_address(address),
+                        symbol=meta.symbol,
+                        decimals=meta.decimals,
                     )
+                )
     except Exception as e:  # noqa: BLE001 - enrichment only; never block an alert
         logger.info("Related-token resolution failed for %s on chain %s: %s", target, chain_id, e)
 

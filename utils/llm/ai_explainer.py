@@ -46,7 +46,7 @@ from utils.proxy import (
     get_current_implementation,
 )
 from utils.redact import redact_secrets
-from utils.related_tokens import RelatedToken, format_related_tokens_block, resolve_related_tokens
+from utils.related_tokens import ASSET_GETTER, RelatedToken, format_related_tokens_block, resolve_related_tokens
 from utils.revert_decoder import decode_revert
 from utils.risk_anchors import RiskAnchor, format_anchors_block
 from utils.risk_anchors import lookup as lookup_risk_anchor
@@ -149,6 +149,10 @@ Critical rules for parameter interpretation:
   A sole related token does NOT mean every uint is a token amount — timestamps, IDs,
   rates, epochs, shares, and unnamed integers stay raw. Share quantities must not inherit
   an underlying asset's decimals.
+- An ERC-4626 parameter named exactly `assets` (or `_assets`) is denominated in the
+  target's `asset()` token from Related Tokens, even when several tokens resolve: normalize
+  it with that token's symbol and decimals and do not hedge. `amount`, `value` and `shares`
+  on a vault get no such reading.
 - If a unit is ambiguous and nothing above resolves it — no Token Flows row, no known
   movement-signature amount, no Related Tokens entry for the target, or several candidate
   tokens with different decimals — say so explicitly rather than guessing. Quote the raw
@@ -1747,6 +1751,16 @@ def _collect_related_tokens(
     return [(target, tokens) for target, tokens in zip(unique, results) if tokens]
 
 
+def _asset_token_by_target(per_target: list[tuple[str, list[RelatedToken]]]) -> dict[str, RelatedToken]:
+    """`{target_lower: token}` for targets whose ``asset()`` resolved to an ERC20.
+
+    Kept apart from ``_sole_token_by_target``: a Yearn V3 vault resolves its own
+    shares and its ``asset()``, and ERC-4626 ``assets`` arguments still have one
+    clear denomination.
+    """
+    return {target.lower(): token for target, tokens in per_target for token in tokens if token.getter == ASSET_GETTER}
+
+
 def _sole_token_by_target(per_target: list[tuple[str, list[RelatedToken]]]) -> dict[str, RelatedToken]:
     """`{target_lower: token}` for targets with exactly one token.
 
@@ -2430,6 +2444,7 @@ def explain_transaction(
                 param_names=param_names[0],
                 role_names=roles_by_target.get(target.lower(), {}),
                 amount_token=_sole_token_by_target(related_tokens).get(target.lower()),
+                asset_token=_asset_token_by_target(related_tokens).get(target.lower()),
                 raw_calldata=calldata,
                 original_index=1,
                 decode_status="decoded",
@@ -2553,6 +2568,7 @@ def _call_entry_from_item(
     param_names: list[str] | None,
     role_names: dict[str, str],
     amount_token: RelatedToken | None,
+    asset_token: RelatedToken | None = None,
 ) -> CallEntry:
     """Build a report entry that keeps unknown payloads visible."""
     return CallEntry(
@@ -2562,6 +2578,7 @@ def _call_entry_from_item(
         param_names=param_names,
         role_names=role_names,
         amount_token=amount_token,
+        asset_token=asset_token,
         raw_calldata=item.data,
         original_index=item.index,
         decode_status=_decode_status(item.data, item.decoded),
@@ -2837,6 +2854,7 @@ def explain_batch_transaction(
     logger.info("Full AI context for batch (%s calls):\n%s", len(calls), prompt)
 
     sole_tokens = _sole_token_by_target(related_tokens)
+    asset_tokens = _asset_token_by_target(related_tokens)
     report_ctx = ReportContext(
         entries=[
             _call_entry_from_item(
@@ -2844,6 +2862,7 @@ def explain_batch_transaction(
                 param_names=names_by_index.get(item.index),
                 role_names=roles_by_target.get(item.target.lower(), {}) if item.target else {},
                 amount_token=sole_tokens.get(item.target.lower()) if item.target else None,
+                asset_token=asset_tokens.get(item.target.lower()) if item.target else None,
             )
             for item in items
         ],
