@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from utils.calldata.decoder import MAX_BYTES_RECURSION_DEPTH, DecodedCall
 from utils.llm.report import (
+    SIBLING_OPERATIONS_HEADING,
     CallEntry,
     ReportContext,
     address_link,
@@ -512,6 +513,22 @@ class TestBuildReport(unittest.TestCase):
         report = build_report("Summary.", "## Detailed Analysis\n\nThe call registers a farm.", _add_farms_ctx())
         self.assertEqual(report.count("Analysis"), 1)
         self.assertIn("The call registers a farm.", report)
+
+    def test_sibling_operations_listed_after_own_sections(self) -> None:
+        ctx = _add_farms_ctx(
+            context_note="Executed via DELEGATECALL.",
+            sibling_operations="- Operation 0x02:\n  - releaseRingFence(1) on 0xUSD3",
+            state_read_notes="Unavailable: x",
+            related_addresses=["0x333333330522F64EE8d0b3039c460b41670e3404"],
+        )
+        report = build_report("Summary.", "Analysis.", ctx)
+        sibling = report.index(f"## {SIBLING_OPERATIONS_HEADING}")
+        self.assertLess(report.index("## Execution Context"), report.index("## Analysis"))
+        self.assertLess(report.index("## Call Flow"), sibling)
+        self.assertLess(report.index("## Current State"), sibling)
+        self.assertLess(sibling, report.index("## Reference"))
+        self.assertIn("releaseRingFence(1) on 0xUSD3", report[sibling:])
+        self.assertNotIn("releaseRingFence", report.split("## Execution Context", 1)[1].split("##", 1)[0])
 
     def test_own_subheadings_kept(self) -> None:
         report = build_report("Summary.", "### Call Breakdown\n\nDetails.", _add_farms_ctx())

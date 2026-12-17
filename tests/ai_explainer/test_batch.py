@@ -211,6 +211,30 @@ class TestBatchUndecodedCalls(unittest.TestCase):
     @patch("utils.llm.ai_explainer.get_llm_provider")
     @patch("utils.llm.ai_explainer.simulate_transaction", return_value=None)
     @patch("utils.llm.ai_explainer.decode_calldata", return_value=None)
+    def test_undecoded_batch_publishes_sibling_operations(
+        self,
+        _mock_decode: MagicMock,
+        _mock_simulate: MagicMock,
+        mock_get_provider: MagicMock,
+        _mock_label: MagicMock,
+        _mock_source: MagicMock,
+    ) -> None:
+        result = explain_batch_transaction(
+            calls=[{"target": "0xT1", "data": "0x", "value": "1"}],
+            chain_id=1,
+            sibling_operations="- Operation 0x02: unpause() on 0xT2",
+        )
+        assert result is not None
+        mock_get_provider.return_value.complete.assert_not_called()
+        self.assertIn("## Other Operations in This Transaction", result.report)
+        self.assertNotIn("## Execution Context", result.report)
+        self.assertIn("unpause() on 0xT2", result.report)
+
+    @patch("utils.llm.ai_explainer.get_source_context", return_value=None)
+    @patch("utils.llm.ai_explainer.get_contract_label", return_value="")
+    @patch("utils.llm.ai_explainer.get_llm_provider")
+    @patch("utils.llm.ai_explainer.simulate_transaction", return_value=None)
+    @patch("utils.llm.ai_explainer.decode_calldata", return_value=None)
     def test_batch_over_inline_cap_still_publishes_a_report(
         self,
         _mock_decode: MagicMock,

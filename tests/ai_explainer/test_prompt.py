@@ -103,6 +103,18 @@ class TestBuildPromptWithSourceContext(unittest.TestCase):
         self.assertIn("--- Execution Context ---", result)
         self.assertIn("DELEGATECALL from the Safe", result)
 
+    def test_sibling_operations_get_their_own_prompt_section(self) -> None:
+        calls = [DecodedCall(function_name="pause", signature="pause()")]
+        result = _build_prompt(
+            target="0xT",
+            value=0,
+            decoded_calls=calls,
+            simulation=None,
+            sibling_operations="- Operation 0x02: unpause() on 0xT",
+        )
+        self.assertIn("--- Other Operations in This Transaction ---\n- Operation 0x02", result)
+        self.assertNotIn("--- Execution Context ---", result)
+
     def test_safety_notes_appear_in_prompt(self) -> None:
         calls = [DecodedCall(function_name="pause", signature="pause()")]
         result = _build_prompt(

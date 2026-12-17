@@ -37,6 +37,12 @@ logger = get_logger("utils.llm.report")
 
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 
+# Heading for the other operations a transaction scheduled, in both the prompt
+# and the report. Not "Execution Context": that names how this operation runs
+# (e.g. Safe DELEGATECALL), and read above the analysis it passed the siblings'
+# calls off as this operation's own.
+SIBLING_OPERATIONS_HEADING = "Other Operations in This Transaction"
+
 # The report already opens the section with "## Analysis", so a detail that
 # starts with its own "Detailed Analysis" heading would double up.
 _REDUNDANT_ANALYSIS_HEADING_RE = re.compile(
@@ -177,6 +183,9 @@ class ReportContext:
     state_read_notes: str = ""
     # Execution context the LLM can't infer from calldata (e.g. Safe DELEGATECALL).
     context_note: str = ""
+    # Other operations the same transaction scheduled (timelock alerts). Listed
+    # after this operation's own sections so the report reads as this operation first.
+    sibling_operations: str = ""
     # Proposer-supplied description of intent.
     description: str = ""
     # Seatbelt-style checks (unverified target, ETH to nonpayable).
@@ -803,7 +812,8 @@ def build_report(
 
     Sections: metadata header, the Telegram-visible summary (so the gist is
     self-contained), the LLM's analysis, the deterministic call flow, optional
-    protocol context, and a deterministic address reference.
+    protocol context, the other operations of the same transaction, and a
+    deterministic address reference.
 
     Args:
         summary: The authoritative TLDR, risk tag already stripped by the caller.
@@ -839,6 +849,8 @@ def build_report(
     if ctx.safety_notes:
         notes = "\n".join(f"- {note}" for note in ctx.safety_notes)
         sections.append(f"## Safety Checks\n\n{notes}")
+    if ctx.sibling_operations:
+        sections.append(f"## {SIBLING_OPERATIONS_HEADING}\n\n{ctx.sibling_operations}")
     reference = format_reference_table(ctx, shown="\n\n".join(sections))
     if reference:
         sections.append(f"## Reference\n\n{reference}")

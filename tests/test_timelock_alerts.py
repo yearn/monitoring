@@ -457,7 +457,7 @@ class TestSiblingOperationsInPrompt(unittest.TestCase):
 
         process_events([first, second, other_tx], use_cache=False)
 
-        notes = {call.args[0][0]["operationId"]: call.kwargs["context_note"] for call in mock_ai.call_args_list}
+        notes = {call.args[0][0]["operationId"]: call.kwargs["sibling_operations"] for call in mock_ai.call_args_list}
         self.assertEqual(notes, {"0x01": "SIBLINGS", "0x02": "SIBLINGS", "0x03": ""})
         siblings_of_first = mock_siblings.call_args_list[0].args[1]
         self.assertEqual([s.operation_id for s in siblings_of_first], ["0x02"])

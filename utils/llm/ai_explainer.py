@@ -26,6 +26,7 @@ from utils.llm import get_llm_provider
 from utils.llm.base import LLMError, LLMProvider, LLMUsage
 from utils.llm.protocol_context import expand_executed_calls, resolve_protocol_context
 from utils.llm.report import (
+    SIBLING_OPERATIONS_HEADING,
     TOKEN_MOVE_SIGS,
     CallEntry,
     ReportContext,
@@ -214,10 +215,10 @@ Critical rules for parameter interpretation:
   working and rate it at least MEDIUM.
 - A revocation is not a disruption when the Protocol Context shows another holder keeps the
   permission: say who still holds it.
-- An Execution Context may list other operations scheduled in the same transaction. They
-  are separate operations with their own alerts: describe and rate only this alert's calls,
-  but use the siblings to recognise a coordinated change (one operation grants what another
-  revokes) and mention it in one sentence.
+- An Other Operations in This Transaction section lists operations scheduled alongside this
+  one. They are separate operations with their own alerts: describe and rate only this alert's
+  calls, but use the siblings to recognise a coordinated change (one operation grants what
+  another revokes) and mention it in one sentence.
 - A call that only records a governance vote (any implementation) is LOW, even when the
   proposal contents are unknown. Exceptions: the vote itself executes the proposal (e.g. an
   Aragon-style `_executesIfDecided` flag set to true, or auto-execution on quorum) — judge
@@ -1840,6 +1841,7 @@ def _build_prompt(
     proxy_upgrade_info: str = "",
     source_contexts: list[SourceContext] | None = None,
     context_note: str = "",
+    sibling_operations: str = "",
     state_section: str = "",
     address_labels: dict[str, str] | None = None,
     param_names_per_call: list[list[str] | None] | None = None,
@@ -1872,6 +1874,9 @@ def _build_prompt(
 
     if context_note:
         parts.append(f"\n--- Execution Context ---\n{context_note}")
+
+    if sibling_operations:
+        parts.append(f"\n--- {SIBLING_OPERATIONS_HEADING} ---\n{sibling_operations}")
 
     if description:
         parts.append(f"\n--- Stated Intent (proposal description) ---\n{description}")
@@ -2276,6 +2281,7 @@ def explain_transaction(
     safe_tx_hash: str = "",
     nonce: int | None = None,
     safe_url: str = "",
+    sibling_operations: str = "",
 ) -> Explanation | None:
     """Generate an AI explanation for a governance transaction.
 
@@ -2313,6 +2319,9 @@ def explain_transaction(
             out of the prompt; ``0`` is a real nonce and is shown.
         safe_url: Safe queue URL, linked from the gist header. Kept out of the
             prompt. Empty omits the line.
+        sibling_operations: Other operations the same transaction scheduled
+            (timelock alerts). Shown to the LLM under its own heading and
+            listed in the report after this operation's own sections.
 
     Returns:
         Explanation with summary and detail, or None on failure.
@@ -2351,6 +2360,7 @@ def explain_transaction(
             safety_notes=safety_notes,
             nonce=nonce,
             safe_url=safe_url,
+            sibling_operations=sibling_operations,
         )
 
     decoded_calls = [decoded]
@@ -2408,6 +2418,7 @@ def explain_transaction(
         proxy_upgrade_info=proxy_upgrade_info,
         source_contexts=source_contexts,
         context_note=context_note,
+        sibling_operations=sibling_operations,
         state_section=state_reads.prompt_text(),
         address_labels=address_labels,
         param_names_per_call=param_names,
@@ -2449,6 +2460,7 @@ def explain_transaction(
         related_addresses=protocol_ctx.addresses,
         state_read_notes=state_reads.report_text(chain_id, address_labels),
         context_note=context_note,
+        sibling_operations=sibling_operations,
         description=description,
         safety_notes=safety_notes,
         role_names_by_target=roles_by_target,
@@ -2652,6 +2664,7 @@ def _deterministic_undecoded_explanation(
     safety_notes: list[str] | None = None,
     nonce: int | None = None,
     safe_url: str = "",
+    sibling_operations: str = "",
 ) -> Explanation:
     """Build summary + report for an all-unknown batch without any LLM calls."""
     report_ctx = ReportContext(
@@ -2671,6 +2684,7 @@ def _deterministic_undecoded_explanation(
         from_address=from_address,
         label_address=label_address or from_address,
         context_note=context_note,
+        sibling_operations=sibling_operations,
         description=description,
         safety_notes=safety_notes or [],
         nonce=nonce,
@@ -2681,7 +2695,7 @@ def _deterministic_undecoded_explanation(
     # would only restate the alert. Anything the summary cannot carry — execution
     # context, proposer intent, an unverified-target warning — still earns one.
     inlined = len(items) <= MAX_INLINE_UNDECODED_CALLS
-    if inlined and not context_note and not description and not safety_notes:
+    if inlined and not context_note and not sibling_operations and not description and not safety_notes:
         return Explanation(summary=summary, detail="", report="", title="")
     report = build_report(summary, "", report_ctx, risk_tag="")
     title = build_title(report_ctx, risk_tag="", fallback=DETAIL_REPORT_TITLE)
@@ -2703,6 +2717,7 @@ def explain_batch_transaction(
     safe_tx_hash: str = "",
     nonce: int | None = None,
     safe_url: str = "",
+    sibling_operations: str = "",
 ) -> Explanation | None:
     """Generate an AI explanation for a batch/multicall governance transaction.
 
@@ -2732,6 +2747,9 @@ def explain_batch_transaction(
             out of the prompt; ``0`` is a real nonce and is shown.
         safe_url: Safe queue URL, linked from the gist header. Kept out of the
             prompt. Empty omits the line.
+        sibling_operations: Other operations the same transaction scheduled
+            (timelock alerts). Shown to the LLM under its own heading and
+            listed in the report after this operation's own sections.
 
     Returns:
         Explanation with summary and detail, or None on failure.
@@ -2783,6 +2801,7 @@ def explain_batch_transaction(
             safety_notes=safety_notes,
             nonce=nonce,
             safe_url=safe_url,
+            sibling_operations=sibling_operations,
         )
 
     source_contexts = _collect_source_contexts(decoded_with_target, chain_id)
@@ -2821,6 +2840,7 @@ def explain_batch_transaction(
         proxy_upgrade_info=proxy_upgrade_info,
         source_contexts=source_contexts,
         context_note=context_note,
+        sibling_operations=sibling_operations,
         state_section=state_reads.prompt_text(),
         address_labels=address_labels,
         param_names_per_call=None,
@@ -2856,6 +2876,7 @@ def explain_batch_transaction(
         related_addresses=protocol_ctx.addresses,
         state_read_notes=state_reads.report_text(chain_id, address_labels),
         context_note=context_note,
+        sibling_operations=sibling_operations,
         description=description,
         safety_notes=safety_notes,
         role_names_by_target=roles_by_target,
