@@ -95,7 +95,7 @@ class TestBuildPromptWithSourceContext(unittest.TestCase):
     def test_critique_accepts_the_units_the_system_rules_allow(self) -> None:
         """The critic must not revise away an `assets` amount the system rules told the model to normalize."""
         self.assertIn("ERC-4626 parameter named exactly `assets`", SYSTEM_INSTRUCTIONS)
-        self.assertIn("or the Related Tokens section above?", SUMMARY_REFINE_TASK)
+        self.assertIn("State section, the Related Tokens section, or a", SUMMARY_REFINE_TASK)
         self.assertIn("the `asset()` token for an ERC-4626 `assets` argument", SUMMARY_REFINE_TASK)
         self.assertIn("Related Tokens (in the cases item 4 allows)", SUMMARY_REFINE_TASK)
 
