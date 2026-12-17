@@ -3,6 +3,7 @@ import time
 
 import requests
 from dotenv import load_dotenv
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from utils import store
 from utils.logger import get_logger
@@ -60,7 +61,8 @@ YEARN_WEB_CHANNEL = "yearn_web"
 MAX_RETRY_AFTER_SECONDS = 30
 
 # Waits before each retry of a transient transport failure: a connection reset or
-# refused connection, a timeout, or a Telegram 5xx. Two retries, so one POST becomes
+# refused connection, a timeout, a response body cut off mid-read, or a Telegram
+# 5xx. Two retries, so one POST becomes
 # at most three. The Bot API has no idempotency key, so a retry after the request
 # reached Telegram can post the message twice; a duplicate alert beats a lost one.
 TRANSIENT_RETRY_DELAYS_SECONDS = (1, 3)
@@ -132,8 +134,12 @@ def _retry_after_seconds(response: requests.Response | None) -> int | None:
 
 
 def _is_transient(exc: requests.RequestException) -> bool:
-    """Return True for a failure a later attempt may not hit: transport errors and 5xx."""
-    if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+    """Return True for a failure a later attempt may not hit: transport errors and 5xx.
+
+    A reset while the response body is read raises ``ChunkedEncodingError``, which
+    is not a ``ConnectionError``, so it is listed on its own.
+    """
+    if isinstance(exc, (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError)):
         return True
     response = getattr(exc, "response", None)
     return response is not None and response.status_code >= 500
@@ -142,10 +148,15 @@ def _is_transient(exc: requests.RequestException) -> bool:
 def _may_have_reached_telegram(exc: requests.RequestException) -> bool:
     """Return True unless the failure proves the request was never sent.
 
-    A connect timeout happens before any bytes go out. A reset, read timeout or 5xx
-    can follow a request Telegram already accepted.
+    A connect timeout, refused connection or DNS failure happens before any bytes go
+    out: requests wraps the last two as a ``ConnectionError`` around a
+    ``MaxRetryError`` whose reason is a ``NewConnectionError``. A reset, read timeout,
+    cut-off response body or 5xx can follow a request Telegram already accepted.
     """
-    return not isinstance(exc, requests.ConnectTimeout)
+    if isinstance(exc, requests.ConnectTimeout):
+        return False
+    cause = exc.args[0] if exc.args else None
+    return not (isinstance(cause, MaxRetryError) and isinstance(cause.reason, NewConnectionError))
 
 
 def _post_message(
