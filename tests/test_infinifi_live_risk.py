@@ -201,7 +201,9 @@ def test_router_custody_severity_follows_the_outcome(
     emoji = "ℹ️" if severity == "LOW" else "🚨"
     assert message.splitlines()[0] == f"{emoji} *Infinifi New Silver 2: x*"
     assert "⚠️" not in message
-    assert message.endswith("Observed at block inclusion. Finality pending.")
+    # A live alert reads the same as a finalized one; a reorg sends its own correction.
+    assert "Finality pending" not in message
+    assert message.endswith("body")
     assert channel == "infinifi"
     assert sent_silent is silent
     assert telegram.call_args.kwargs["severity"] == severity

@@ -197,28 +197,36 @@ sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
     router's own farm (resolved from the `FarmRegistry`). An outside leg has to
     be matched by something coming back; a farm leg has to be matched by the
     escrow book.
-  - USD values from the stable table (USDC, USDT, DAI, USDS, by address) and the
-    issuer feeds in `ISSUER_CHECKS`.
+  - USD values from the stable table (USDC, USDT, DAI, USDS, by address), the
+    issuer feeds in `ISSUER_CHECKS`, and, for an ERC-4626 share over one of those
+    stables (pALPHA), the vault's own share price.
   - `totalAssets()` at the block before and at the block of the transaction.
   - The allowances still outstanding at the end of the block, so an approval the
     same transaction spent is not reported. Anything worth under $1 is dust.
   - A label for every address the router sent tokens to, from
     `KNOWN_COUNTERPARTIES` plus the router's own farm.
 
-  Severity follows the outcome, not the size. LOW and silent when value is
+  The message opens with one line that says whether value left the router: what
+  went out and came back, or what left with nothing back and what share of the
+  position that is. Known venues, stables, and watched position tokens are named
+  in that text; only unlabelled addresses and unlisted tokens get their own link
+  line.
+
+  Severity follows the outcome. LOW and silent when value is
   conserved and every counterparty is known, so each redemption leaves a record.
   HIGH when value left with nothing equivalent back (tolerance: the larger of
   0.5% of the gross outside outflow and `INFINIFI_ROUTER_CONSERVED_FLOOR_USD`,
   default $1,000; the farm leg is measured against its own share so it cannot
-  widen that slack), a recipient is unlabelled, an open approval is unlimited or to an
+  widen that slack), at least `INFINIFI_ROUTER_CONSERVED_FLOOR_USD` or an unpriced
+  amount went to an unlabelled recipient, an open approval is unlimited or to an
   unlabelled spender, a redemption or subscription price is more than 1% worse
   than the issuer price, farm cash and the book change disagree, or an unpriced
   token moved at least one whole unit in either direction, judged leg by leg
   rather than on the net, since an unpriced token that arrives and leaves in one
-  transaction contributes nothing to the dollar checks. A counterparty missing
-  from the table
-  pages as an unlabelled address until it is added, which is the safe direction
-  to fail. Emergency dispatch is disabled throughout.
+  transaction contributes nothing to the dollar checks. A send to an unlabelled
+  address below the floor is the size of a test transfer: it is recorded at LOW
+  with its dollar value and its share of the position, and the larger transfer it
+  usually precedes pages on its own. Emergency dispatch is disabled throughout.
 
   While the wording is being verified these summaries go to their own chat,
   `TELEGRAM_CHAT_ID_INFINIFI_CUSTODY` (or `TELEGRAM_TOPIC_ID_INFINIFI_CUSTODY` for a

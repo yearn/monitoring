@@ -90,7 +90,6 @@ _ALERT_EVENTS = (
     | _WATERFALL_EVENTS
     | {"PortalUpdate", "UnwindingStarted"}
 )
-_INCLUSION_NOTE = "Observed at block inclusion. Finality pending."
 _AlertSource = Callable[[dict[str, Any]], Alert | None]
 _Publisher = Callable[[Alert, str], bool]
 
@@ -177,12 +176,12 @@ def build_risk_alert(event: dict[str, Any]) -> Alert | None:
     if access_source:
         log = indexed_log(client, receipt, event, access_source[1])
         if alert := access.build_access_alert(client, address, log):
-            return Alert(alert.severity, f"{alert.message}\n\n{_INCLUSION_NOTE}", "infinifi", dispatch=False)
+            return Alert(alert.severity, alert.message, "infinifi", dispatch=False)
         return None
     if name in custody.CASH_EVENTS:
         log = indexed_log(client, receipt, event, custody.ESCROW_ABI)
         if alert := custody.build_custody_alert(client, address, log, receipt):
-            return replace(alert, message=f"{alert.message}\n\n{_INCLUSION_NOTE}", dispatch=False)
+            return replace(alert, dispatch=False)
         return None
     if name == "UnwindingStarted":
         if address != UNWINDING_MODULE:
@@ -200,7 +199,7 @@ def build_risk_alert(event: dict[str, Any]) -> Alert | None:
         return None
     if not message:
         return None
-    return Alert(severity, f"{message}\n\n{_INCLUSION_NOTE}", "infinifi", dispatch=False)
+    return Alert(severity, message, "infinifi", dispatch=False)
 
 
 def _publish(alert: Alert, mode: str) -> bool:

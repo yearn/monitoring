@@ -10,7 +10,7 @@ from decimal import Decimal
 from typing import cast
 
 import pytest
-from web3.exceptions import Web3RPCError
+from web3.exceptions import ContractLogicError, Web3RPCError
 
 from protocols.infinifi import custody
 from protocols.infinifi.common import FARM_REGISTRY
@@ -54,6 +54,8 @@ class _Chain:
     farms: dict[str, str] = field(default_factory=lambda: {FARM: ROUTER, OTHER_FARM: OTHER_FARM})
     asset: str = USDC
     errors: dict[tuple[str, str], Exception] = field(default_factory=dict)
+    # ERC-4626 vault shares: token -> (asset, raw assets per whole share).
+    vaults: dict[str, tuple[str, int]] = field(default_factory=dict)
 
     def read(self, address: str, name: str, args: tuple, block: int):
         """Return one contract read."""
@@ -79,6 +81,10 @@ class _Chain:
                 return self.allowances.get((address, custody.checksum(args[1])), 0)
             case "calcSeniorTokenPrice" | "getDataInBase18":
                 return self.prices[address]
+            case "asset" | "convertToAssets":
+                if address not in self.vaults:
+                    raise ContractLogicError("execution reverted")
+                return self.vaults[address][0 if name == "asset" else 1]
         raise AssertionError(f"unexpected read {name} on {address}")
 
     def logs(self, name: str) -> list[dict]:
@@ -213,7 +219,12 @@ def test_tinlake_redemption_states_the_price_and_stays_silent() -> None:
     assert "Left in escrow: 919,638.551156 NS2DRP, about $1,290,067.24." in lines
     # The approval was spent in the same transaction, so nothing is outstanding.
     assert "Approval still open" not in alert.message
-    assert f"https://etherscan.io/address/{TRANCHE}" in alert.message
+    # The first thing a reader needs: did value leave.
+    assert lines[2] == "No value lost: $2,999,996.04 went out and $2,999,996.04 came back."
+    # A known venue and a watched position token are named, not linked again.
+    assert f"https://etherscan.io/address/{TRANCHE}" not in alert.message
+    assert not any(line.startswith(("To:", "Token:", "Farm:")) for line in lines)
+    assert lines[-2].startswith("Router: ") and lines[-1].startswith("Transaction: ")
 
 
 def test_cash_returned_to_the_farm_matches_the_book() -> None:
@@ -338,7 +349,11 @@ def test_value_that_leaves_with_nothing_back_pages() -> None:
 
     assert alert is not None
     assert alert.severity == AlertSeverity.HIGH
-    assert "left the router and nothing equivalent came back" in alert.message
+    lines = alert.message.splitlines()
+    assert lines[0] == "*Infinifi New Silver 2: tokens sent out*"
+    assert lines[2].startswith("2,138,580 NS2DRP ($2,999,996.04) left the router and nothing came back.")
+    # The verdict is the concern, so it is stated once.
+    assert alert.message.count("left the router") == 1
 
 
 @pytest.mark.parametrize(("amount", "pages"), [(10**17, False), (5 * 10**18, True)])
@@ -355,6 +370,77 @@ def test_an_unpriced_token_pages_above_dust(amount: int, pages: bool) -> None:
     assert alert is not None
     assert (alert.severity == AlertSeverity.HIGH) == pages
     assert ("has no price" in alert.message) == pages
+
+
+PALPHA = custody.checksum("0xC3AaCb558aFB635307B66FDb405188138576fc4c")
+# convertToAssets(1e6) at block 26650602: one pALPHA is 1.085032 USDC.
+PALPHA_SHARE_ASSETS = 1_085_032
+
+
+def _palpha_chain(sent: int) -> _Chain:
+    """Replay 0xa8a32632: pALPHA sent from the router to an address outside the table."""
+    chain = _redemption_chain()
+    chain.metadata[PALPHA] = ("pALPHA", 6)
+    chain.vaults = {PALPHA: (USDC, PALPHA_SHARE_ASSETS)}
+    chain.transfers = [(PALPHA, ROUTER, STRANGER, sent)]
+    chain.approvals = []
+    chain.balances = {(PALPHA, ROUTER): 968_554_290_000}
+    chain.book = {REDEEM_BLOCK - 1: 1_002_943_109_104, REDEEM_BLOCK: 1_002_943_109_104}
+    return chain
+
+
+def test_a_test_sized_transfer_to_an_unlabelled_address_is_recorded_not_paged() -> None:
+    """One pALPHA ($1.09) to a fresh address: say what left and what it is a share of."""
+    alert = _alert(_palpha_chain(10**6), _log("CallSuccess", REDEEM_BLOCK))
+
+    assert alert is not None
+    assert alert.severity == AlertSeverity.LOW
+    lines = alert.message.splitlines()
+    assert lines[0] == "*Infinifi New Silver 2: small transfer to an unlabelled address*"
+    assert lines[2] == (
+        "1 pALPHA ($1.09) left the router and nothing came back. That is less than 0.01% of the router's pALPHA."
+    )
+    assert "Escrow book unchanged at $1,002,943.11." in lines
+    assert "Left in escrow: 968,554.29 pALPHA, about $1,050,912.40." in lines
+    assert f"To: unlabelled [{STRANGER}](https://etherscan.io/address/{STRANGER})" in lines
+    assert any(line.startswith("Token: pALPHA ") and line.endswith("its vault share price ($1.09)") for line in lines)
+    # Nothing is said twice, and nothing is unpriced.
+    assert "Tokens went to an unlabelled address" not in alert.message
+    assert "Sent 1 pALPHA" not in alert.message
+    assert "has no price" not in alert.message
+
+
+def test_a_material_transfer_to_an_unlabelled_address_pages() -> None:
+    """The same send above the $1,000 floor is the loss path the alert exists for."""
+    alert = _alert(_palpha_chain(2_000 * 10**6), _log("CallSuccess", REDEEM_BLOCK))
+
+    assert alert is not None
+    assert alert.severity == AlertSeverity.HIGH
+    lines = alert.message.splitlines()
+    assert lines[0] == "*Infinifi New Silver 2: transfer to an unlabelled address*"
+    assert lines[2].startswith("2,000 pALPHA ($2,170.06) left the router and nothing came back.")
+    assert f"Tokens went to an unlabelled address: [{STRANGER}]" in alert.message
+
+
+def test_a_vault_over_an_unknown_asset_stays_unpriced() -> None:
+    """Only a vault whose asset is a known stable can be valued in dollars."""
+    chain = _palpha_chain(5 * 10**6)
+    chain.vaults = {PALPHA: (STRANGER, PALPHA_SHARE_ASSETS)}
+
+    alert = _alert(chain, _log("CallSuccess", REDEEM_BLOCK))
+
+    assert alert is not None
+    assert alert.severity == AlertSeverity.HIGH
+    assert alert.message.splitlines()[2] == "Value unknown: pALPHA has no price, so this cannot be sized in dollars."
+    assert "valued at" not in alert.message
+
+
+def test_the_pharos_alpha_router_is_named_and_watched() -> None:
+    pharos = "0x36Af17FB7818C1c611340cAAAe6adbB7B72a8452"
+    assert custody.router_name(pharos) == "Pharos Alpha"
+    assert (custody.checksum(pharos), PALPHA) in {
+        (custody.checksum(escrow), custody.checksum(token)) for _name, escrow, token in custody.ROUTER_POSITIONS
+    }
 
 
 def test_a_transaction_that_moves_nothing_sends_nothing() -> None:
