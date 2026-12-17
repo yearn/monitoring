@@ -361,12 +361,12 @@ def _explainer_calls_from_events(events: list[dict]) -> list[dict[str, str]]:
 
 
 def get_ai_explanation(
-    events: list[dict], timelock_info: TimelockConfig, chain_id: int, context_note: str = ""
+    events: list[dict], timelock_info: TimelockConfig, chain_id: int, sibling_operations: str = ""
 ) -> Explanation | None:
     """Generate AI explanation for timelock events. Returns None on any failure.
 
-    ``context_note`` reaches the prompt's Execution Context (e.g. the other
-    operations the same transaction scheduled).
+    ``sibling_operations`` lists the other operations the same transaction
+    scheduled; the prompt and the report give it its own section.
     """
     try:
         # Maple's ProposalScheduled event only carries an opaque proposalId — the
@@ -382,7 +382,7 @@ def get_ai_explanation(
                 label=timelock_info.label,
                 from_address=timelock_info.address,
                 refine=True,
-                context_note=context_note,
+                sibling_operations=sibling_operations,
             )
 
         calls = _explainer_calls_from_events(events)
@@ -400,7 +400,7 @@ def get_ai_explanation(
                 label=timelock_info.label,
                 from_address=timelock_info.address,
                 refine=True,
-                context_note=context_note,
+                sibling_operations=sibling_operations,
             )
 
         return explain_batch_transaction(
@@ -410,7 +410,7 @@ def get_ai_explanation(
             label=timelock_info.label,
             from_address=timelock_info.address,
             refine=True,
-            context_note=context_note,
+            sibling_operations=sibling_operations,
         )
     except Exception:
         _logger.warning("AI explanation failed", exc_info=True)
@@ -570,8 +570,8 @@ def build_alert_message(
     explanation = None
     if timelock_info.protocol.upper() not in SKIP_AI_SUMMARY_PROTOCOLS:
         siblings = _sibling_operations(events, tx_operations or [])
-        context_note = format_sibling_operations(chain_id, siblings) if siblings else ""
-        explanation = get_ai_explanation(events, timelock_info, chain_id, context_note=context_note)
+        sibling_note = format_sibling_operations(chain_id, siblings) if siblings else ""
+        explanation = get_ai_explanation(events, timelock_info, chain_id, sibling_operations=sibling_note)
 
     urls = resolve_upgrade_diff_links(diffs, chain_id)
     call_lines = apply_upgrade_diff_links(call_lines, urls)

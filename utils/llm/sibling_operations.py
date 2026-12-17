@@ -69,7 +69,7 @@ def _render_call(chain_id: int, target: str, data: str) -> str:
 
 
 def format_sibling_operations(chain_id: int, siblings: list[SiblingOperation]) -> str:
-    """Execution-context text listing the other operations of the same transaction; "" when none."""
+    """Text listing the other operations of the same transaction; "" when none."""
     if not siblings:
         return ""
     lines = [
