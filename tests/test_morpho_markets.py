@@ -3,6 +3,7 @@
 import os
 import unittest
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -48,7 +49,7 @@ from protocols.morpho.markets_v2 import (
 )
 from protocols.morpho.risk import MARKETS_RISK_2, get_market_risk_level
 from utils.chains import Chain
-from utils.telegram import CURATION_CHANNEL
+from utils.telegram import CURATION_CHANNEL, TelegramError
 
 
 def _sample_metrics(market_id: str, asset_address: str = "0x" + "22" * 20) -> MarketMetrics:
@@ -187,6 +188,34 @@ class TestMorphoV2Configuration(unittest.TestCase):
         self.assertTrue(any("V2 high allocation" in message for message in messages))
         self.assertTrue(any("V2 bad debt" in message for message in messages))
         self.assertTrue(any("V2 high risk" in message for message in messages))
+
+    def test_undelivered_v2_alert_does_not_skip_remaining_checks(self) -> None:
+        market_id = "0x" + "ab" * 32
+        vault = V2Vault(
+            name="Example",
+            address="0x" + "11" * 20,
+            chain=Chain.BASE,
+            asset_address="0x" + "22" * 20,
+            asset_symbol="USDC",
+            risk_level=1,
+            total_assets_usd=100_000,
+            market_allocations_usd={market_id: 80_000},
+        )
+        metrics = {market_id: replace(_sample_metrics(market_id, vault.asset_address), bad_debt=BadDebt(1, 1))}
+        reset = TelegramError("Failed to send telegram message after 3 attempts: Connection reset by peer")
+
+        with (
+            patch("protocols.morpho.markets_v2.send_alert", side_effect=[reset, True, True, True]) as send,
+            self.assertRaisesRegex(MorphoV2MonitoringError, "V2 high allocation.*Connection reset by peer"),
+        ):
+            analyze_v2_vault(vault, metrics)
+
+        messages = [call.args[0].message for call in send.call_args_list]
+        self.assertEqual(len(messages), 4)
+        self.assertIn("V2 high allocation", messages[0])
+        self.assertIn("V2 bad debt", messages[1])
+        self.assertIn("V2 high risk", messages[2])
+        self.assertIn("Low liquidity", messages[3])
 
     def test_main_batches_metrics_per_chain_and_continues_after_failure(self) -> None:
         market_a = "0x" + "aa" * 32
@@ -597,7 +626,7 @@ class TestMorphoCollateralLiquidity(unittest.TestCase):
         vault = self._v2_vault(0, self._market(90_000, 1_000))
 
         with (
-            patch("protocols.morpho.markets_v2.score_market_allocations"),
+            patch("protocols.morpho.markets_v2.score_market_allocations", return_value=[]),
             patch("protocols.morpho.markets_v2.send_alert") as send,
         ):
             analyze_v2_vault(vault, {})

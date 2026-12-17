@@ -43,6 +43,7 @@ from protocols.morpho.risk import (
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.chains import Chain
 from utils.logger import get_logger
+from utils.telegram import TelegramError
 
 logger = get_logger("morpho.markets_v2")
 
@@ -285,14 +286,38 @@ def _parse_market_allocations(item: Dict[str, Any], vault_name: str, chain: Chai
 # ----------------------------------------------------------------------------
 
 
+def _send_vault_alert(alert: Alert) -> Optional[str]:
+    """Send one vault alert without letting a failed delivery skip the vault's other checks.
+
+    ``send_telegram_message`` has already retried transient failures and marked the
+    alert ``failed`` in alert history, so the failure is logged and returned for the
+    caller to raise once every check has run.
+
+    Returns:
+        None when the alert was sent or skipped; otherwise the failure, labelled
+        with the alert's first line.
+    """
+    try:
+        send_alert(alert)
+    except TelegramError as exc:
+        headline = alert.message.split("\n", 1)[0]
+        logger.exception("Failed to deliver Morpho V2 alert: %s", headline)
+        return f"{headline}: {exc}"
+    return None
+
+
 def score_market_allocations(
     vault: V2Vault,
     metrics: Dict[str, MarketMetrics],
-) -> None:
-    """Score every market allocation on a vault and emit consolidated alerts."""
+) -> List[str]:
+    """Score every market allocation on a vault and emit consolidated alerts.
+
+    Returns:
+        Alerts that could not be delivered (see ``_send_vault_alert``).
+    """
     # TVL floor is enforced in analyze_v2_vault; empty allocations are a no-op.
     if not vault.market_allocations_usd:
-        return
+        return []
 
     total_risk_score = 0.0
     allocation_violations: list[str] = []
@@ -308,10 +333,11 @@ def score_market_allocations(
         if assessment.bad_debt_alert is not None:
             bad_debt_alerts.append(assessment.bad_debt_alert)
 
-    _send_market_assessment_alerts(vault, allocation_violations, bad_debt_alerts)
+    undelivered = _send_market_assessment_alerts(vault, allocation_violations, bad_debt_alerts)
     total_risk_score = round(total_risk_score, 2)
     logger.info("V2 vault %s on %s — total risk score %.2f", vault.name, vault.chain.name, total_risk_score)
-    _alert_vault_risk(vault, total_risk_score)
+    undelivered += _alert_vault_risk(vault, total_risk_score)
+    return undelivered
 
 
 def _assess_market(
@@ -359,26 +385,37 @@ def _send_market_assessment_alerts(
     vault: V2Vault,
     allocation_violations: List[str],
     bad_debt_alerts: List[str],
-) -> None:
-    """Send consolidated allocation and bad-debt alerts for one vault."""
+) -> List[str]:
+    """Send consolidated allocation and bad-debt alerts for one vault.
+
+    Returns:
+        Alerts that could not be delivered.
+    """
     vault_url = get_vault_url(vault.address, vault.chain)
+    alerts: List[Alert] = []
     if allocation_violations:
         message = (
             f"🔺 V2 high allocation in [{vault.name}]({vault_url}) (risk {vault.risk_level}) "
             f"on {vault.chain.name}\n" + "\n".join(allocation_violations)
         )
-        send_alert(Alert(AlertSeverity.HIGH, message, PROTOCOL))
+        alerts.append(Alert(AlertSeverity.HIGH, message, PROTOCOL))
 
     if bad_debt_alerts:
         message = f"🚨 V2 bad debt in [{vault.name}]({vault_url}) on {vault.chain.name}\n" + "\n".join(bad_debt_alerts)
-        send_alert(Alert(AlertSeverity.HIGH, message, PROTOCOL))
+        alerts.append(Alert(AlertSeverity.HIGH, message, PROTOCOL))
+
+    return [failure for alert in alerts if (failure := _send_vault_alert(alert)) is not None]
 
 
-def _alert_vault_risk(vault: V2Vault, total_risk_score: float) -> None:
-    """Alert when a Vault V2 weighted risk score exceeds its tier limit."""
+def _alert_vault_risk(vault: V2Vault, total_risk_score: float) -> List[str]:
+    """Alert when a Vault V2 weighted risk score exceeds its tier limit.
+
+    Returns:
+        The alert, if it could not be delivered.
+    """
     max_risk = MAX_RISK_THRESHOLDS[vault.risk_level]
     if total_risk_score <= max_risk:
-        return
+        return []
 
     vault_url = get_vault_url(vault.address, vault.chain)
     message = (
@@ -386,7 +423,8 @@ def _alert_vault_risk(vault: V2Vault, total_risk_score: float) -> None:
         f"🔢 Risk level: {total_risk_score:.2f} (max: {max_risk:.2f})\n"
         f"🔢 Total assets: ${vault.total_assets_usd:,.2f}"
     )
-    send_alert(Alert(AlertSeverity.HIGH, message, PROTOCOL))
+    failure = _send_vault_alert(Alert(AlertSeverity.HIGH, message, PROTOCOL))
+    return [failure] if failure else []
 
 
 def _market_label(market: MarketMetrics, market_id: str, chain: Chain) -> str:
@@ -397,7 +435,14 @@ def _market_label(market: MarketMetrics, market_id: str, chain: Chain) -> str:
 
 
 def analyze_v2_vault(vault: V2Vault, metrics: Dict[str, MarketMetrics]) -> None:
-    """Run all v2 monitoring checks for a single vault."""
+    """Run all v2 monitoring checks for a single vault.
+
+    An alert that cannot be delivered does not stop the remaining checks.
+
+    Raises:
+        MorphoV2MonitoringError: After every check has run, if any alert could not
+            be delivered, so ``main`` reports the vault as failed.
+    """
     if vault.total_assets_usd < MIN_VAULT_ASSETS_USD:
         logger.info(
             "Skipping V2 vault %s on %s: TVL $%s below $%s min",
@@ -408,18 +453,23 @@ def analyze_v2_vault(vault: V2Vault, metrics: Dict[str, MarketMetrics]) -> None:
         )
         return
 
-    score_market_allocations(vault, metrics)
-    check_low_liquidity(vault)
+    undelivered = score_market_allocations(vault, metrics)
+    undelivered += check_low_liquidity(vault)
+    if undelivered:
+        raise MorphoV2MonitoringError(f"Undelivered alerts for {vault.address}: " + "; ".join(undelivered))
 
 
-def check_low_liquidity(vault: V2Vault) -> None:
+def check_low_liquidity(vault: V2Vault) -> List[str]:
     """Alert when a Vault V2 has less than 2% of its assets withdrawable.
 
     Vault V2 serves withdrawals from idle assets first, then deallocates only through
     its liquidity adapter, so withdrawable liquidity is capped by that adapter's market cash.
+
+    Returns:
+        The alert, if it could not be delivered.
     """
     if not is_low_liquidity(vault.total_assets_usd, vault.liquidity_usd, V2_LIQUIDITY_THRESHOLD):
-        return
+        return []
 
     vault_url = get_vault_url(vault.address, vault.chain)
     message = format_low_liquidity_message(
@@ -432,7 +482,8 @@ def check_low_liquidity(vault: V2Vault) -> None:
         version_label="V2",
     )
     message += _format_liquidity_source(vault)
-    send_alert(Alert(AlertSeverity.LOW, message, PROTOCOL))
+    failure = _send_vault_alert(Alert(AlertSeverity.LOW, message, PROTOCOL))
+    return [failure] if failure else []
 
 
 def _format_liquidity_source(vault: V2Vault) -> str:
