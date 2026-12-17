@@ -1455,7 +1455,7 @@ def _format_decoded_calls(
                     lines.append(f"{_indent}  {label}:")
                     lines.extend(f"{_indent}    - {_annotate_address(v, labels)}" for v in value)
             elif type_str == "bytes" and call.script_calls:
-                lines.append(_format_script_calls(call, label, labels, _depth, _indent))
+                lines.append(_format_script_calls(call, label, labels, _depth, _indent, chain_id))
             elif type_str == "bytes" and _depth < MAX_BYTES_RECURSION_DEPTH:
                 inner = _decode_prompt_payload(value, next(nested_calls, None), chain_id)
                 if inner:
@@ -1538,11 +1538,15 @@ def _prompt_duration_note(signature: str, index: int, name: str | None, type_str
     return f"  [duration: {value:,} seconds = {length}]" if length else ""
 
 
-def _format_script_calls(call: DecodedCall, label: str, labels: dict[str, str], depth: int, indent: str) -> str:
+def _format_script_calls(
+    call: DecodedCall, label: str, labels: dict[str, str], depth: int, indent: str, chain_id: int | None = None
+) -> str:
     """Prompt lines for a Yearn Executor script, one entry per packed call.
 
     The script is packed (32-byte ``target | size`` header + calldata per call),
     not ABI-encoded, so it is split by code here; the LLM must never slice it.
+    ``chain_id`` reaches each script call so a wrapper inside the script (a
+    timelock ``schedule``) decodes its payloads against their targets.
     """
     count = len(call.script_calls)
     noun = "call" if count == 1 else "calls"
@@ -1551,7 +1555,9 @@ def _format_script_calls(call: DecodedCall, label: str, labels: dict[str, str], 
     for k, script_call in enumerate(call.script_calls, start=1):
         header = f"{nested_indent}Script call {k} → {_annotate_address(script_call.target, labels)}"
         if script_call.decoded is not None and depth < MAX_BYTES_RECURSION_DEPTH:
-            rendered = _format_decoded_calls([script_call.decoded], labels, _depth=depth + 1, _indent=nested_indent)
+            rendered = _format_decoded_calls(
+                [script_call.decoded], labels, _depth=depth + 1, _indent=nested_indent, chain_id=chain_id
+            )
             lines.append(rendered.replace(f"{nested_indent}Call 1:", f"{header}:", 1))
         elif script_call.decoded is not None:
             lines.append(f"{header}: {script_call.decoded.signature}")
