@@ -24,6 +24,7 @@ from utils.formatting import format_decimal_amount, normalize_token_amount, pars
 from utils.impl_diff import diff_implementations, format_impl_diff
 from utils.llm import get_llm_provider
 from utils.llm.base import LLMError, LLMProvider, LLMUsage
+from utils.llm.durations import duration_length, is_duration_param
 from utils.llm.protocol_context import expand_executed_calls, resolve_protocol_context
 from utils.llm.report import (
     SIBLING_OPERATIONS_HEADING,
@@ -188,6 +189,9 @@ Critical rules for parameter interpretation:
   funding: minting expands supply on claim, transferring draws down the stated balance.
   Compare a new allocation against the prior values the section lists before calling it large.
 - Never assign HIGH/CRITICAL risk on the basis of a guessed unit interpretation.
+- An argument annotated `[duration: 86,400 seconds = 1d]` is a duration in seconds: EVM
+  contracts measure time by block.timestamp. Report its length ("a 1-day delay") in the
+  TLDR and never call its unit unconfirmed or unknown.
 - Do not call a contract audited, battle-tested, low-fee, safe, or reputable, and do not
   characterize its fees or track record, unless a section of this prompt states it. A label
   names a contract; it is not evidence about its quality.
@@ -356,8 +360,9 @@ Check the TLDR above against this checklist. Each item is a yes/no question:
 3. Does it end with a risk tag in CAPS (LOW / MEDIUM / HIGH / CRITICAL)?
 4. Are all numeric magnitudes/units supported by the Token Flows section, the
    Protocol Context section, the Contract Source Context section, the Current
-   State section, or the Related Tokens section above? Related Tokens supports a
-   unit only where the system rules allow it: a sole token for a token-quantity
+   State section, the Related Tokens section, or a
+   `[duration: … seconds = …]` annotation above? Related Tokens supports a unit
+   only where the system rules allow it: a sole token for a token-quantity
    parameter, or the `asset()` token for an ERC-4626 `assets` argument. If a Token
    Flows section is present, do the amounts match its normalized values and "Total
    moved" exactly (no mis-scaling)? Or does it explicitly say the unit cannot be
@@ -1448,7 +1453,11 @@ def _format_decoded_calls(
                     lines.append(f"{_indent}  {label}: {_render_prompt_value(value)}")
             else:
                 rendered = f"{_indent}  {label}: {_render_prompt_value(value)}"
-                lines.append(rendered + _prompt_selector_note(call, type_str, value, labels))
+                lines.append(
+                    rendered
+                    + _prompt_selector_note(call, type_str, value, labels)
+                    + _prompt_duration_note(call.signature, j, name, type_str, value)
+                )
         parts.append("\n".join(lines))
     return "\n\n".join(parts)
 
@@ -1469,6 +1478,14 @@ def _prompt_selector_note(call: DecodedCall, type_str: str, value: object, label
         where = f" on {_annotate_address(name.contract, labels)}" if name.contract else ""
         notes.append(f"{name.selector} = {name.signature}{where} ({name.source})")
     return f"  [selector: {'; '.join(notes)}]" if notes else ""
+
+
+def _prompt_duration_note(signature: str, index: int, name: str | None, type_str: str, value: object) -> str:
+    """State that a delay/period argument counts seconds and how long it is: ``[duration: 86,400 seconds = 1d]``."""
+    if not is_duration_param(signature, index, name, type_str):
+        return ""
+    length = duration_length(value)
+    return f"  [duration: {value:,} seconds = {length}]" if length else ""
 
 
 def _format_script_calls(call: DecodedCall, label: str, labels: dict[str, str], depth: int, indent: str) -> str:

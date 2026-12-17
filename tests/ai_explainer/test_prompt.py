@@ -451,6 +451,34 @@ class TestNestedBytesDecoding(unittest.TestCase):
         self.assertEqual(result.count("↳"), MAX_BYTES_RECURSION_DEPTH)
 
 
+class TestDurationNotes(unittest.TestCase):
+    """Delay arguments reach the LLM with their unit, so it never hedges about seconds."""
+
+    def test_schedule_delay_annotated_in_seconds(self) -> None:
+        from utils.llm.ai_explainer import _format_decoded_calls
+
+        call = DecodedCall(
+            function_name="updateDelay",
+            signature="updateDelay(uint256)",
+            params=[("uint256", 86400)],
+        )
+        result = _format_decoded_calls([call], param_names_per_call=[["newDelay"]])
+        self.assertIn("uint256 newDelay: 86400  [duration: 86,400 seconds = 1d]", result)
+
+    def test_unrelated_uint_not_annotated(self) -> None:
+        from utils.llm.ai_explainer import _format_decoded_calls
+
+        call = DecodedCall(function_name="setFee", signature="setFee(uint256)", params=[("uint256", 86400)])
+        result = _format_decoded_calls([call], param_names_per_call=[["fee"]])
+        self.assertNotIn("[duration:", result)
+
+    def test_rules_and_critique_accept_the_annotation(self) -> None:
+        from utils.llm.ai_explainer import SUMMARY_REFINE_TASK
+
+        self.assertIn("`[duration: 86,400 seconds = 1d]` is a duration in seconds", SYSTEM_INSTRUCTIONS)
+        self.assertIn("`[duration: … seconds = …]` annotation", SUMMARY_REFINE_TASK)
+
+
 class TestPromptSizeGuards(unittest.TestCase):
     """Batch prompts stay bounded, and quantities keep one unit throughout."""
 
