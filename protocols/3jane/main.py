@@ -63,6 +63,7 @@ from utils.defillama_verified import (
 )
 from utils.drawdown import peak_drawdown_dispatch_eligible
 from utils.formatting import format_duration, format_usd, format_with_suffix
+from utils.http_client import envio_auth_headers
 from utils.logger import get_logger
 from utils.telegram import TelegramError, escape_markdown
 from utils.web3_wrapper import ChainManager, Web3Client
@@ -460,7 +461,7 @@ def http_json(url: str, body: dict[str, Any]) -> dict[str, Any] | None:
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),
-        headers={"Accept": "application/json", "Content-Type": "application/json"},
+        headers={"Accept": "application/json", "Content-Type": "application/json", **envio_auth_headers()},
         method="POST",
     )
     try:

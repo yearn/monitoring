@@ -337,6 +337,8 @@ The `morpho` stream ([#447](https://github.com/yearn/monitoring/issues/447)) obs
 to `MORPHO_LIVE_DELIVERY` (below). The indexer and vault subscriptions are
 maintained in [yearn/yearn-envio](https://github.com/yearn/yearn-envio).
 The [hosted GraphQL endpoint](https://indexer.hyperindex.xyz/5a089e4/v1/graphql) serves the Morpho entity.
+The hosted endpoint rejects requests without `Authorization: Bearer <ENVIO_PASSWORD>`,
+so set `ENVIO_PASSWORD` in `/etc/monitoring/.env` and restart the units.
 Before enabling the stream, check that the monitoring host's `ENVIO_GRAPHQL_URL`
 points to a deployment serving the entity on all five chains. Pass
 `CACHE_DIR=/srv/cache` so the commands open the service's inbox.
@@ -492,6 +494,7 @@ Set in `/etc/monitoring/.env`, then restart the unit:
 | `TIMELOCK_SUBSCRIBER_RECONCILE_SECONDS` | `60` | HTTP reconcile interval |
 | `TIMELOCK_SUBSCRIBER_STALL_SECONDS` | `900` | Indexed head age that counts as stalled |
 | `TIMELOCK_SUBSCRIBER_START_LOOKBACK_SECONDS` | `0` | History to backfill on a chain's first run |
+| `ENVIO_PASSWORD` | required for the hosted endpoint | Sent as `Authorization: Bearer` on every Envio HTTP request and on the WebSocket upgrade. Without it the endpoint answers 401 |
 | `ENVIO_GRAPHQL_WS_URL` | derived | WebSocket URL; defaults to `ENVIO_GRAPHQL_URL` with `wss://` |
 
 To start the pilot over, stop the unit and delete

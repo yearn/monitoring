@@ -15,7 +15,7 @@ from utils.alert import Alert, AlertSeverity, send_alert
 from utils.cache import cache_filename, get_last_value_for_key_from_file, write_last_value_to_file
 from utils.chains import EXPLORER_URLS, Chain
 from utils.defillama import fetch_prices
-from utils.http_client import request_with_retry
+from utils.http_client import envio_auth_headers, request_with_retry
 from utils.telegram import send_envio_error_message
 from utils.web3_wrapper import ChainManager
 
@@ -201,7 +201,7 @@ def http_json(url: str, body: dict) -> dict:
         url,
         timeout=ENVIO_REQUEST_TIMEOUT_SECONDS,
         json=body,
-        headers={"Accept": "application/json"},
+        headers={"Accept": "application/json", **envio_auth_headers()},
     )
     _logger.info("http_json status=%s", response.status_code)
     payload: dict = response.json()
