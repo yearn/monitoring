@@ -296,6 +296,7 @@ def send_telegram_message(
     origin_protocol: str | None = None,
     channel: str | None = None,
     metadata: dict[str, object] | None = None,
+    history_message: str | None = None,
 ) -> bool:
     """
     Send a message to a Telegram chat using a bot.
@@ -304,6 +305,9 @@ def send_telegram_message(
         message: The message to send
         protocol: Protocol identifier used to select bot token and chat ID
         disable_notification: If True, sends the message silently
+        history_message: Text stored in alert history in place of ``message``. The
+            alerts API and the website's overview feed serve that history, so set
+            this when ``message`` has details meant only for the Telegram chat.
 
     Returns:
         True when Telegram accepted the message; False when it was skipped
@@ -316,7 +320,9 @@ def send_telegram_message(
     # Last line of defense: alerts quote exception text, which can carry RPC/API
     # keys. Redact before the message is stored, exposed by the API, or sent.
     message = redact_secrets(_replace_lone_surrogates(message))
-    logger.debug("Sending telegram message:\n%s", message)
+    if history_message is not None:
+        history_message = redact_secrets(_replace_lone_surrogates(history_message))
+    logger.debug("Sending telegram message:\n%s", message if history_message is None else history_message)
 
     # Truncate long messages; disable Markdown to avoid broken entities. Telegram
     # counts UTF-16 code units, so emoji-heavy text is measured that way.
@@ -324,13 +330,14 @@ def send_telegram_message(
         message = _truncate_utf16(message, MAX_MESSAGE_LENGTH)
         plain_text = True
 
+    recorded_message = message if history_message is None else history_message
     logical_protocol = origin_protocol or protocol
     delivery_channel = channel or protocol
 
     if os.getenv("LOG_LEVEL", "INFO").upper() == "DEBUG":
         # Terminal status recorded in the single insert; no delivery update needed.
         _record_alert_safe(
-            message=message,
+            message=recorded_message,
             protocol=logical_protocol,
             channel=delivery_channel,
             severity=severity,
@@ -353,7 +360,7 @@ def send_telegram_message(
         bot_token = os.getenv("TELEGRAM_BOT_TOKEN_DEFAULT")
         if not bot_token:
             _record_alert_safe(
-                message=message,
+                message=recorded_message,
                 protocol=logical_protocol,
                 channel=delivery_channel,
                 severity=severity,
@@ -376,7 +383,7 @@ def send_telegram_message(
             sent_message = _truncate_utf16(f"{label}{message}", MAX_MESSAGE_LENGTH)
             plain_text = True
         alert_id = _record_alert_safe(
-            message=sent_message,
+            message=sent_message if history_message is None else history_message,
             protocol=logical_protocol,
             channel=delivery_channel,
             severity=severity,
@@ -404,7 +411,7 @@ def send_telegram_message(
 
     if not bot_token or not chat_id:
         _record_alert_safe(
-            message=message,
+            message=recorded_message,
             protocol=logical_protocol,
             channel=delivery_channel,
             severity=severity,
@@ -418,7 +425,7 @@ def send_telegram_message(
         return False
 
     alert_id = _record_alert_safe(
-        message=message,
+        message=recorded_message,
         protocol=logical_protocol,
         channel=delivery_channel,
         severity=severity,

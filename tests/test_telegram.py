@@ -417,6 +417,26 @@ class TestTelegramHardening(unittest.TestCase):
         self.assertEqual(mock_post.call_count, 2)
         mock_sleep.assert_called_once_with(3)
 
+    @patch("utils.telegram.store.record_alert", return_value=1)
+    @patch("utils.telegram.requests.post")
+    def test_history_message_replaces_the_stored_text_on_every_path(self, mock_post, mock_record):
+        mock_post.return_value = mock.Mock(status_code=200, raise_for_status=mock.Mock(return_value=None))
+        test_chat = {"TELEGRAM_TEST_CHAT_ID": "t"}
+        environments = [
+            self._ENV,
+            {**self._ENV, "LOG_LEVEL": "DEBUG"},
+            {**self._ENV, "TELEGRAM_CHAT_ID_TEST": ""},
+            {**self._ENV, **test_chat, "TELEGRAM_BOT_TOKEN_DEFAULT": "123:tok"},
+            {**self._ENV, **test_chat, "TELEGRAM_BOT_TOKEN_DEFAULT": ""},
+        ]
+        for env in environments:
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                mock_record.reset_mock()
+                send_telegram_message("private figures", "test", plain_text=True, history_message="public")
+                mock_record.assert_called_once()
+                self.assertEqual(mock_record.call_args.kwargs["message"], "public")
+        self.assertIn("private figures", mock_post.call_args_list[0].kwargs["json"]["text"])
+
     @patch("utils.telegram.time.sleep")
     @patch("utils.telegram.requests.post")
     def test_long_retry_after_is_not_waited(self, mock_post, mock_sleep):
