@@ -48,8 +48,8 @@ sudden changes; the quota check below covers slow growth.
 ## Hourly Quota Check
 
 `quota.py` compares month-to-date usage with `TENDERLY_MONTHLY_TU_QUOTA`, the TU
-allowance on Tenderly's billing page. It is off, with a logged warning, while that
-variable is unset. Months are UTC calendar months.
+allowance on Tenderly's billing page. It defaults to 1,000,000,000 TUs when unset, so
+set it if the plan changes. Months are UTC calendar months.
 
 ```bash
 uv run utils/tenderly/quota.py --dry-run
@@ -69,11 +69,11 @@ fail it, because they would understate usage.
 
 ## Private Details
 
-Usage figures, the quota, and project names are only sent to the maintenance chat.
+Usage figures and project names are only sent to the maintenance chat.
 Alert history is served by the alerts API and the website's overview feed, so it
 stores a generic line under `yearn-internal` instead. If the maintenance chat is not
-configured, the public Yearn channel gets that same generic line. Keep the quota
-value in the deployment's `.env`, and real usage figures out of this repository.
+configured, the public Yearn channel gets that same generic line. Keep real usage
+figures out of this repository.
 
 ## Overview
 

@@ -178,11 +178,15 @@ def test_public_fallback_gets_no_details(monitor: Monitor, monkeypatch: pytest.M
     assert not any(detail in message for detail in SECRET_DETAILS)
 
 
-def test_unset_quota_skips_the_check(monitor: Monitor, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The monitor is opt-in, so a deployment without a quota makes no requests."""
-    monkeypatch.delenv("TENDERLY_MONTHLY_TU_QUOTA")
-    quota.check_quota()
-    monitor.fetch.assert_not_called()
+@pytest.mark.parametrize("value", [None, ""])
+def test_unset_quota_uses_the_default(monitor: Monitor, monkeypatch: pytest.MonkeyPatch, value: str | None) -> None:
+    """A deployment without a configured quota is still monitored."""
+    if value is None:
+        monkeypatch.delenv("TENDERLY_MONTHLY_TU_QUOTA")
+    else:
+        monkeypatch.setenv("TENDERLY_MONTHLY_TU_QUOTA", value)
+    assert monitor.run(quota.DEFAULT_MONTHLY_TU_QUOTA * 0.79, per_day=0) == 0
+    assert monitor.run(quota.DEFAULT_MONTHLY_TU_QUOTA * 0.81, per_day=0) == 1
 
 
 @pytest.mark.parametrize("value", ["abc-private", "0", "-5"])

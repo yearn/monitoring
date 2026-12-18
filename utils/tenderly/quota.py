@@ -30,6 +30,8 @@ load_dotenv()
 logger = get_logger("tenderly.quota")
 STATE_NAMESPACE = "tenderly_quota"
 DAY_SECONDS = 24 * HOUR_SECONDS
+# The organization's plan allowance. Override with TENDERLY_MONTHLY_TU_QUOTA if the plan changes.
+DEFAULT_MONTHLY_TU_QUOTA = 1_000_000_000
 WARNING_RATIO = 0.8
 # Three days smooth out daily swings while still catching a sustained jump early.
 RATE_HOURS = 72
@@ -77,11 +79,11 @@ class QuotaCheck:
         return QuotaLevel.OK
 
 
-def _monthly_quota() -> int | None:
-    """Read the TU quota, or None when unset. The error never quotes the value."""
+def _monthly_quota() -> int:
+    """Read the TU quota, or the default when unset. The error never quotes the value."""
     raw = os.getenv("TENDERLY_MONTHLY_TU_QUOTA")
     if not raw:
-        return None
+        return DEFAULT_MONTHLY_TU_QUOTA
     try:
         quota = int(raw)
     except ValueError:
@@ -179,9 +181,6 @@ def check_quota(*, dry_run: bool = False) -> None:
         dry_run: Log the result without sending alerts or touching state.
     """
     quota = _monthly_quota()
-    if quota is None:
-        logger.warning("TENDERLY_MONTHLY_TU_QUOTA is not set; skipping the Tenderly quota check")
-        return
     now = int(time.time())
     if now - _month_bounds(now)[0] < DAY_SECONDS:
         logger.info("Skipping the Tenderly quota check during the first day of the month")
