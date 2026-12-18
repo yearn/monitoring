@@ -1,12 +1,12 @@
 # Tenderly Monitoring
 
-Monitors Tenderly usage spikes and unexpected changes to SAM alert configurations.
+Monitors Tenderly usage spikes, the monthly TU quota, and unexpected changes to SAM alert configurations.
 
 ## Hourly Usage Check
 
 `usage.py` runs in the hourly profile in [automation/jobs.yaml](../../automation/jobs.yaml).
 It checks organization-wide Tenderly Unit (TU) consumption using `TENDERLY_API_KEY`
-and `TENDERLY_ACCOUNT` (default: `yearn`). It makes one read-only usage API request per run.
+and `TENDERLY_ACCOUNT` (default: `yearn`). It makes one read-only usage API request per run, plus two per spike to name the top projects.
 
 ```bash
 uv run utils/tenderly/usage.py --dry-run
@@ -24,9 +24,9 @@ float timestamps are accepted and normalized to integer hourly timestamps. The m
 uses the dashboard's undocumented usage endpoint with `timespan=1w` to obtain
 hourly buckets; a Tenderly API change may require updating the parser.
 
-Spike messages go to `TELEGRAM_CHAT_ID_YEARN_MAINTENANCE`, falling back to the Yearn
-channel. Alert history is stored under `yearn-internal`. On first startup the
-monitor checkpoints the latest settled hour before requesting data. It then
+Spike messages go to `TELEGRAM_CHAT_ID_YEARN_MAINTENANCE` and list the three projects
+that used the most TUs that hour (see [Private Details](#private-details)). On first
+startup the monitor checkpoints the latest settled hour before requesting data. It then
 processes pending hours chronologically, advancing the checkpoint after a normal
 hour or a successfully delivered spike. API failures, missing data, and skipped
 or failed sends leave that hour pending for the next hourly run, even after the
@@ -43,7 +43,37 @@ instead of sending a crash alert.
 
 This is an organization-wide check: a small leak may be hidden by normal traffic,
 and sustained high usage becomes part of the next hour's baseline. It detects
-sudden changes, rather than enforcing a spending budget.
+sudden changes; the quota check below covers slow growth.
+
+## Hourly Quota Check
+
+`quota.py` compares month-to-date usage with `TENDERLY_MONTHLY_TU_QUOTA`, the TU
+allowance on Tenderly's billing page. It is off, with a logged warning, while that
+variable is unset. Months are UTC calendar months.
+
+```bash
+uv run utils/tenderly/quota.py --dry-run
+```
+
+It sends a HIGH alert when the month first reaches each of these levels:
+
+1. **Projected:** usage so far plus the average rate of the last 72 settled hours
+   would exceed the quota by month end.
+2. **Warning:** at least 80% of the quota is used.
+3. **Exceeded:** the quota is used up.
+
+While a level lasts, the alert repeats every 24 hours (`utils/alert_reminder.py`).
+A projection alert re-arms once the projection falls below 95% of the quota. The
+check is skipped on the first day of the month. Missing daily or hourly buckets
+fail it, because they would understate usage.
+
+## Private Details
+
+Usage figures, the quota, and project names are only sent to the maintenance chat.
+Alert history is served by the alerts API and the website's overview feed, so it
+stores a generic line under `yearn-internal` instead. If the maintenance chat is not
+configured, the public Yearn channel gets that same generic line. Keep the quota
+value in the deployment's `.env`, and real usage figures out of this repository.
 
 ## Overview
 
@@ -52,6 +82,7 @@ This script verifies that Tenderly alerts match a stored snapshot (`alerts.json`
 ## Files
 
 - `usage.py` - Hourly organization-wide TU spike check
+- `quota.py` - Hourly monthly TU quota check
 - `tenderly.py` - Daily SAM alert configuration check
 - `alerts.json` - Stored snapshot of alerts (backup for recovery)
 

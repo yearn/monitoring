@@ -27,6 +27,9 @@ SETTLE_SECONDS = 5 * 60
 BASELINE_HOURS = 24
 SPIKE_MULTIPLIER = 3
 MIN_EXTRA_TUS = 100_000
+TOP_PROJECTS = 3
+# Alert history is served by the alerts API and the website, so it gets no usage figures.
+SPIKE_PUBLIC_MESSAGE = "Tenderly usage spike detected. Details are in the Yearn maintenance chat or Tenderly dashboard."
 
 
 @dataclass(frozen=True)
@@ -48,26 +51,40 @@ class UsageCheck:
         return self.tus >= self.threshold
 
 
-def fetch_usage(account: str) -> dict[str, Any]:
-    """Fetch ungrouped weekly TU history with the configured Tenderly API token.
-
-    Weekly history provides hourly buckets and enough data for a 24-hour baseline.
-    The dashboard usage endpoint is not part of Tenderly's public API reference.
-    """
+def _fetch(account: str, path: str, params: dict[str, str] | None = None) -> dict[str, Any]:
+    """GET a JSON object from the Tenderly account API with the configured token."""
     api_key = os.getenv("TENDERLY_API_KEY")
     if not api_key:
         raise ValueError("Set TENDERLY_API_KEY to enable the Tenderly usage monitor")
     account_slug = quote(account, safe="")
     response = request_with_retry(
         "get",
-        f"https://api.tenderly.co/api/v1/account/{account_slug}/usage/containers/timeseries",
+        f"https://api.tenderly.co/api/v1/account/{account_slug}/{path}",
         headers={"X-Access-Key": api_key},
-        params={"timespan": "1w", "cumulative": "false"},
+        params=params,
     )
     payload = response.json()
     if not isinstance(payload, dict):
         raise ValueError("Tenderly usage response must be a JSON object")
     return payload
+
+
+def fetch_usage(account: str, timespan: str = "1w", group_by: str | None = None) -> dict[str, Any]:
+    """Fetch TU history, organization-wide unless grouped.
+
+    Weekly history provides hourly buckets and enough data for a 24-hour baseline.
+    The dashboard usage endpoint is not part of Tenderly's public API reference.
+
+    Args:
+        account: Tenderly account slug.
+        timespan: ``1w`` for hourly buckets or ``current_month`` for daily ones.
+        group_by: Optional label to split usage by. Grouped responses hold only
+            the ten largest rows, so never use them as the organization's total.
+    """
+    params = {"timespan": timespan, "cumulative": "false"}
+    if group_by:
+        params["group_by"] = group_by
+    return _fetch(account, "usage/containers/timeseries", params)
 
 
 def _usage_points(payload: dict[str, Any]) -> list[Any]:
@@ -101,6 +118,17 @@ def _parse_point(point: Any) -> tuple[int, float]:
     return timestamp, tus
 
 
+def parse_history(payload: dict[str, Any]) -> dict[int, float]:
+    """Return organization-wide TUs by bucket start, rejecting duplicate buckets."""
+    history: dict[int, float] = {}
+    for point in _usage_points(payload):
+        timestamp, tus = _parse_point(point)
+        if timestamp in history:
+            raise ValueError("Tenderly usage history contains duplicate hourly buckets")
+        history[timestamp] = tus
+    return history
+
+
 def evaluate_usage(payload: dict[str, Any], hour: int) -> UsageCheck:
     """Compare a selected hour with the preceding 24 complete hours.
 
@@ -113,12 +141,7 @@ def evaluate_usage(payload: dict[str, Any], hour: int) -> UsageCheck:
     Returns:
         The selected hour's usage and its preceding hourly peak.
     """
-    history: dict[int, float] = {}
-    for point in _usage_points(payload):
-        timestamp, tus = _parse_point(point)
-        if timestamp in history:
-            raise ValueError("Tenderly usage history contains duplicate hourly buckets")
-        history[timestamp] = tus
+    history = parse_history(payload)
     required = [hour - offset * HOUR_SECONDS for offset in range(BASELINE_HOURS + 1)]
     if any(timestamp not in history for timestamp in required):
         start = datetime.fromtimestamp(hour, UTC).isoformat()
@@ -129,7 +152,71 @@ def evaluate_usage(payload: dict[str, Any], hour: int) -> UsageCheck:
     return UsageCheck(hour, history[hour], max(history[timestamp] for timestamp in required[1:]))
 
 
-def build_message(account: str, check: UsageCheck) -> str:
+def top_projects(account: str, timespan: str, start: int, end: int, total: float) -> str:
+    """Describe the projects that used the most TUs in a window, for private alerts only.
+
+    Best effort: the breakdown is context, so a failure must not block the alert.
+
+    Args:
+        account: Tenderly account slug.
+        timespan: The :func:`fetch_usage` timespan covering the window.
+        start: First bucket timestamp to include.
+        end: Bucket timestamp to stop before.
+        total: Organization-wide TUs in the window, the base for each share.
+
+    Returns:
+        A text block ending in a newline, or an empty string without a breakdown.
+    """
+    try:
+        totals: dict[str, float] = {}
+        for row in fetch_usage(account, timespan, group_by="project_id")["timeseries"]:
+            project = str(row["labels"]["project_id"])
+            points = [_parse_point(point) for point in row["usages"]["TUsConsumed"]]
+            # One project has a row per RPC type.
+            totals[project] = totals.get(project, 0) + sum(tus for ts, tus in points if start <= ts < end)
+        names = {str(project["id"]): str(project["slug"]) for project in _fetch(account, "projects")["projects"]}
+        ranked = sorted(((tus, project) for project, tus in totals.items() if tus > 0), reverse=True)[:TOP_PROJECTS]
+        if not ranked or total <= 0:
+            return ""
+        lines = [
+            f"- {names.get(project, 'unknown project')}: {tus:,.0f} ({tus / total:.0%})" for tus, project in ranked
+        ]
+    except Exception as exc:  # noqa: BLE001 - see docstring
+        logger.warning("Tenderly project breakdown unavailable: %s", type(exc).__name__)
+        return ""
+    return "Top projects (TUs):\n" + "\n".join(lines) + "\n"
+
+
+def usage_dashboard_url(account: str) -> str:
+    """Link to the login-protected usage page, split by project and RPC."""
+    return (
+        f"https://dashboard.tenderly.co/organization/{quote(account, safe='')}/billing/usage"
+        "?breakdown=project_id,rpc_type,container_id&cumulative=true&dataSource=tuUsage&chartType=stacked-line"
+    )
+
+
+def send_private_alert(message: str, public_message: str, *, source: str, severity: str) -> bool:
+    """Send details to the maintenance chat only, keeping them out of public surfaces.
+
+    Alert history always stores ``public_message``. Without a maintenance chat the
+    alert falls back to the public Yearn channel, which also gets ``public_message``.
+
+    Returns:
+        True when Telegram accepted the message.
+    """
+    channel = resolve_channel(YEARN_MAINTENANCE_CHANNEL, PROTOCOL)
+    return send_telegram_message(
+        message if channel == YEARN_MAINTENANCE_CHANNEL else public_message,
+        channel,
+        plain_text=True,
+        origin_protocol=ALERT_PROTOCOL,
+        source=source,
+        severity=severity,
+        history_message=public_message,
+    )
+
+
+def build_message(account: str, check: UsageCheck, projects: str = "") -> str:
     """Build a credential-free Telegram alert with the window and comparison."""
     start = datetime.fromtimestamp(check.hour, UTC).strftime("%Y-%m-%d %H:%M")
     end = datetime.fromtimestamp(check.hour + HOUR_SECONDS, UTC).strftime("%H:%M")
@@ -140,8 +227,9 @@ def build_message(account: str, check: UsageCheck) -> str:
         f"Previous 24-hour peak: {check.baseline_peak:,.0f} TUs/hour\n"
         f"Threshold: {check.threshold:,.0f} TUs/hour "
         f"({SPIKE_MULTIPLIER}× peak and at least {MIN_EXTRA_TUS:,} extra TUs)\n"
+        f"{projects}"
         "Check Tenderly Usage for unexpected projects, RPCs, or methods.\n"
-        "https://dashboard.tenderly.co/"
+        f"{usage_dashboard_url(account)}"
     )
 
 
@@ -173,18 +261,12 @@ def _process_hour(account: str, check: UsageCheck, *, dry_run: bool) -> bool:
     )
     if not check.is_spike:
         return True
-    message = build_message(account, check)
+    projects = top_projects(account, "1w", check.hour, check.hour + HOUR_SECONDS, check.tus)
+    message = build_message(account, check, projects)
     if dry_run:
         logger.warning("Dry run would alert: %s", message.replace("\n", " | "))
         return True
-    return send_telegram_message(
-        message,
-        resolve_channel(YEARN_MAINTENANCE_CHANNEL, PROTOCOL),
-        plain_text=True,
-        origin_protocol=ALERT_PROTOCOL,
-        source="tenderly_usage",
-        severity="MEDIUM",
-    )
+    return send_private_alert(message, SPIKE_PUBLIC_MESSAGE, source="tenderly_usage", severity="MEDIUM")
 
 
 def check_usage(*, dry_run: bool = False) -> None:

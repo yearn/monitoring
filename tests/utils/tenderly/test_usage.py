@@ -33,6 +33,7 @@ def monitor(monkeypatch: pytest.MonkeyPatch) -> tuple[MagicMock, MagicMock, dict
     request = MagicMock()
     request.return_value.json.return_value = history()
     monkeypatch.setattr(usage, "request_with_retry", request)
+    monkeypatch.setattr(usage, "top_projects", lambda *args: "- secret-project: 400,000 (100%)\n")
     send = MagicMock(return_value=True)
     monkeypatch.setattr(usage, "send_telegram_message", send)
     state: dict[str, str] = {}
@@ -312,6 +313,48 @@ def test_falls_back_to_yearn_channel(
     monkeypatch.delenv("TELEGRAM_CHAT_ID_YEARN_MAINTENANCE")
     usage.check_usage()
     assert monitor[1].call_args.args[1] == "yearn"
+    assert monitor[1].call_args.args[0] == usage.SPIKE_PUBLIC_MESSAGE
+
+
+def test_spike_details_stay_out_of_alert_history(monitor: tuple[MagicMock, MagicMock, dict[str, str]]) -> None:
+    """The API and website serve alert history, so it gets no figures or project names."""
+    usage.check_usage()
+    send = monitor[1]
+    assert "secret-project" in send.call_args.args[0]
+    assert send.call_args.kwargs["history_message"] == usage.SPIKE_PUBLIC_MESSAGE
+    assert not any(character.isdigit() for character in usage.SPIKE_PUBLIC_MESSAGE)
+
+
+def _breakdown(rows: list[tuple[str, float]]) -> list[dict[str, Any]]:
+    """Build the grouped usage and project list responses, in request order."""
+    series = [
+        {
+            "labels": {"project_id": project, "rpc_type": "gateway"},
+            "usages": {"TUsConsumed": [{"timestamp": LATEST_HOUR, "value": tus}, {"timestamp": 0, "value": 9_999}]},
+        }
+        for project, tus in rows
+    ]
+    return [{"timeseries": series}, {"projects": [{"id": "a", "slug": "alpha"}, {"id": "b", "slug": "beta"}]}]
+
+
+def test_top_projects_ranks_the_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rows of one project are merged and buckets outside the window are ignored."""
+    monkeypatch.setenv("TENDERLY_API_KEY", "test-key")
+    request = MagicMock()
+    request.return_value.json.side_effect = _breakdown([("b", 30), ("a", 25), ("a", 25), ("hidden-id", 10), ("d", 5)])
+    monkeypatch.setattr(usage, "request_with_retry", request)
+    text = usage.top_projects("test-account", "1w", LATEST_HOUR, LATEST_HOUR + usage.HOUR_SECONDS, 100)
+    assert text == "Top projects (TUs):\n- alpha: 50 (50%)\n- beta: 30 (30%)\n- unknown project: 10 (10%)\n"
+
+
+@pytest.mark.parametrize("response", [{}, {"timeseries": [{}]}, requests.Timeout("timeout")])
+def test_top_projects_failure_does_not_block_the_alert(monkeypatch: pytest.MonkeyPatch, response: Any) -> None:
+    """The breakdown is optional context."""
+    monkeypatch.setenv("TENDERLY_API_KEY", "test-key")
+    request = MagicMock()
+    request.return_value.json.side_effect = [response]
+    monkeypatch.setattr(usage, "request_with_retry", request)
+    assert usage.top_projects("test-account", "1w", LATEST_HOUR, LATEST_HOUR + usage.HOUR_SECONDS, 100) == ""
 
 
 def test_normal_usage_advances_without_alerting(monitor: tuple[MagicMock, MagicMock, dict[str, str]]) -> None:
