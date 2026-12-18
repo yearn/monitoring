@@ -292,10 +292,10 @@ timelock alerts every 30 minutes. Morpho and InfiniFi can deliver production
 alerts through the subscriber.
 
 With `TIMELOCK_SUBSCRIBER_NOTIFY=errors`, the worker posts diagnostics to the
-internal errors chat. Set `TELEGRAM_CHAT_ID_SUBSCRIBER_EVENTS` to send first-seen
-Timelock and Morpho events, their burst summaries where enabled, and changes to
-indexed events (reorgs) from every stream to a separate group. InfiniFi records
-first sightings in its inbox and logs. `TELEGRAM_TOPIC_ID_SUBSCRIBER_EVENTS`
+internal errors chat. Received events are not posted to Telegram: each stream
+records them in its inbox and logs each new event id. Set
+`TELEGRAM_CHAT_ID_SUBSCRIBER_EVENTS` to send changes to indexed events (reorgs)
+from every stream to a separate group. `TELEGRAM_TOPIC_ID_SUBSCRIBER_EVENTS`
 selects a topic in the shared topics group instead. Add the configured Telegram bot
 to that group. A notice the group does not take is posted to the errors chat with
 the reason, so a wrong id or a missing bot shows up there.
@@ -491,7 +491,7 @@ Set in `/etc/monitoring/.env`, then restart the unit:
 | `TIMELOCK_SUBSCRIBER_TRANSPORT` | `both` | `both`, `ws`, or `http` (every stream) |
 | `TIMELOCK_SUBSCRIBER_NOTIFY` | `none` | `errors` enables subscriber diagnostics and event notices (needs `TELEGRAM_TOPIC_ID_ERRORS` or `TELEGRAM_CHAT_ID_ERRORS`) |
 | `TELEGRAM_CHAT_ID_ENVIO` | errors chat | Chat for indexer-health notices from every subscriber stream: WebSocket outages, stalled heads, and reconcile failure streaks. Shared with the scheduled jobs' Envio failures |
-| `TELEGRAM_CHAT_ID_SUBSCRIBER_EVENTS` | errors chat | Telegram group for first-seen event notices and burst summaries where enabled, and change notices from every subscriber stream. `TELEGRAM_TOPIC_ID_SUBSCRIBER_EVENTS` selects a topic instead. Failed sends fall back to the errors chat |
+| `TELEGRAM_CHAT_ID_SUBSCRIBER_EVENTS` | errors chat | Telegram group for change notices (reorgs) from every subscriber stream. `TELEGRAM_TOPIC_ID_SUBSCRIBER_EVENTS` selects a topic instead. Failed sends fall back to the errors chat |
 | `TIMELOCK_SUBSCRIBER_RECONCILE_SECONDS` | `60` | HTTP reconcile interval |
 | `TIMELOCK_SUBSCRIBER_STALL_SECONDS` | `900` | Indexed head age that counts as stalled |
 | `TIMELOCK_SUBSCRIBER_START_LOOKBACK_SECONDS` | `0` | History to backfill on a chain's first run |

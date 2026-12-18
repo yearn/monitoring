@@ -130,7 +130,7 @@ waterfall. Outland updates use the
 same drop and increase thresholds as the scheduled monitor. Reconciled reorgs can issue
 a correction for a previously delivered alert.
 
-Routine event receipts, including bursts, are recorded in the subscriber's
+As on every subscriber stream, received events are recorded in the subscriber's
 logs and inbox without Telegram notifications. Telegram delivers evaluated risk
 alerts according to the live delivery mode. With subscriber diagnostics enabled, WebSocket misses and outages,
 stalled heads, reconciliation failures and recoveries, indexed row changes, and

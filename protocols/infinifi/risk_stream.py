@@ -25,7 +25,6 @@ INFINIFI_RISK_STREAM = EventStream(
     """,
     db_filename="infinifi_subscriber.db",
     table_prefix="infinifi_sub",
-    announce_new_events=False,
 )
 
 
