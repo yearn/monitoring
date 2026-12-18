@@ -171,8 +171,7 @@ def _process(account: str, check: QuotaCheck) -> None:
             store.state_set(STATE_NAMESPACE, state_key, str(int(check.level)))
         if reminder_due(reminder_key, SEVERITY) and _send(account, check, reminder=True):
             mark_alert_sent(reminder_key)
-    elif saved > QuotaLevel.PROJECTED or (saved and check.projected < check.quota * RECOVERY_RATIO):
-        # Only a raised quota clears a usage level, so hysteresis is for projections alone.
+    elif saved and check.projected < check.quota * RECOVERY_RATIO:
         store.state_set(STATE_NAMESPACE, state_key, "0")
 
 

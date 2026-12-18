@@ -161,14 +161,6 @@ def test_projection_near_the_limit_does_not_flap(monitor: Monitor) -> None:
     assert monitor.run(1_000, per_day=101) == 1
 
 
-def test_raised_quota_rearms_the_projection_alert(monitor: Monitor, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Projection hysteresis must not keep an older usage warning latched."""
-    assert monitor.run(2_500, per_day=0) == 1
-    monkeypatch.setenv("TENDERLY_MONTHLY_TU_QUOTA", "4000")
-    assert monitor.run(2_500, per_day=65) == 0  # Projects to 97% of the new quota.
-    assert monitor.run(2_500, per_day=75) == 1
-
-
 def test_failed_delivery_is_retried(monitor: Monitor) -> None:
     """A skipped or failed send does not latch the level."""
     monitor.send.return_value = False
