@@ -29,6 +29,8 @@ def monitor(monkeypatch: pytest.MonkeyPatch) -> tuple[MagicMock, MagicMock, dict
     monkeypatch.setenv("TENDERLY_API_KEY", "test-key")
     monkeypatch.setenv("TENDERLY_ACCOUNT", "test-account")
     monkeypatch.setenv("TELEGRAM_CHAT_ID_YEARN_MAINTENANCE", "test-chat")
+    monkeypatch.delenv("TELEGRAM_TEST_CHAT_ID", raising=False)
+    monkeypatch.delenv("TELEGRAM_TOPIC_ID_YEARN_MAINTENANCE", raising=False)
     monkeypatch.setattr(usage.time, "time", lambda: NOW)
     request = MagicMock()
     request.return_value.json.return_value = history()

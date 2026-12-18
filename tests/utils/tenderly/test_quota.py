@@ -63,6 +63,8 @@ def monitor(monkeypatch: pytest.MonkeyPatch) -> Monitor:
     monkeypatch.setenv("TENDERLY_ACCOUNT", "test-account")
     monkeypatch.setenv("TENDERLY_MONTHLY_TU_QUOTA", str(QUOTA))
     monkeypatch.setenv("TELEGRAM_CHAT_ID_YEARN_MAINTENANCE", "test-chat")
+    monkeypatch.delenv("TELEGRAM_TEST_CHAT_ID", raising=False)
+    monkeypatch.delenv("TELEGRAM_TOPIC_ID_YEARN_MAINTENANCE", raising=False)
     monkeypatch.setattr(quota.time, "time", lambda: fake.now)
     monkeypatch.setattr(quota, "fetch_usage", fake.fetch)
     monkeypatch.setattr(quota, "top_projects", lambda *args: "Top projects (TUs):\n- secret-project: 2,000 (80%)\n")
@@ -117,6 +119,18 @@ def test_incomplete_history_fails(missing: str) -> None:
         quota.evaluate_quota(month, hours, QUOTA, NOW)
 
 
+@pytest.mark.parametrize("today", [None, 10.0])
+def test_missing_or_lagging_current_day_uses_settled_hours(today: float | None) -> None:
+    """A late daily bucket must not hide usage the hourly history already shows."""
+    now = NOW + 12 * quota.HOUR_SECONDS + quota.SETTLE_SECONDS
+    month = daily(1_000)
+    if today is not None:
+        month[NOW] = today
+    check = quota.evaluate_quota(month, hourly(4_800, now - quota.SETTLE_SECONDS), QUOTA, now)
+    assert check.used == pytest.approx(1_000 + 12 * 200)
+    assert check.level is quota.QuotaLevel.EXCEEDED
+
+
 def test_alerts_once_per_level(monitor: Monitor) -> None:
     """Each rise alerts once, and an unchanged level stays quiet between reminders."""
     assert monitor.run(1_000) == 0
@@ -147,6 +161,14 @@ def test_projection_near_the_limit_does_not_flap(monitor: Monitor) -> None:
     assert monitor.run(1_000, per_day=101) == 1
 
 
+def test_raised_quota_rearms_the_projection_alert(monitor: Monitor, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Projection hysteresis must not keep an older usage warning latched."""
+    assert monitor.run(2_500, per_day=0) == 1
+    monkeypatch.setenv("TENDERLY_MONTHLY_TU_QUOTA", "4000")
+    assert monitor.run(2_500, per_day=65) == 0  # Projects to 97% of the new quota.
+    assert monitor.run(2_500, per_day=75) == 1
+
+
 def test_failed_delivery_is_retried(monitor: Monitor) -> None:
     """A skipped or failed send does not latch the level."""
     monitor.send.return_value = False
@@ -167,6 +189,14 @@ def test_alert_details_stay_private(monitor: Monitor) -> None:
     assert kwargs["origin_protocol"] == "yearn-internal"
     assert kwargs["severity"] == "HIGH"
     assert not any(detail in kwargs["history_message"] for detail in SECRET_DETAILS)
+
+
+@pytest.mark.parametrize("override", ["TELEGRAM_TEST_CHAT_ID", "TELEGRAM_TOPIC_ID_YEARN_MAINTENANCE"])
+def test_rerouted_alert_gets_no_details(monitor: Monitor, monkeypatch: pytest.MonkeyPatch, override: str) -> None:
+    """Both settings make Telegram deliver somewhere other than the maintenance chat."""
+    monkeypatch.setenv(override, "123")
+    monitor.run(2_500)
+    assert not any(detail in monitor.send.call_args.args[0] for detail in SECRET_DETAILS)
 
 
 def test_public_fallback_gets_no_details(monitor: Monitor, monkeypatch: pytest.MonkeyPatch) -> None:

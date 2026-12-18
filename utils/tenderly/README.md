@@ -72,7 +72,8 @@ fail it, because they would understate usage.
 Usage figures and project names are only sent to the maintenance chat.
 Alert history is served by the alerts API and the website's overview feed, so it
 stores a generic line under `yearn-internal` instead. If the maintenance chat is not
-configured, the public Yearn channel gets that same generic line. Keep real usage
+configured, the public Yearn channel gets that same generic line. So does any chat that
+`TELEGRAM_TEST_CHAT_ID` or `TELEGRAM_TOPIC_ID_YEARN_MAINTENANCE` reroutes the alert to. Keep real usage
 figures out of this repository.
 
 ## Overview

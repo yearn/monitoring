@@ -198,15 +198,18 @@ def usage_dashboard_url(account: str) -> str:
 def send_private_alert(message: str, public_message: str, *, source: str, severity: str) -> bool:
     """Send details to the maintenance chat only, keeping them out of public surfaces.
 
-    Alert history always stores ``public_message``. Without a maintenance chat the
-    alert falls back to the public Yearn channel, which also gets ``public_message``.
+    Alert history always stores ``public_message``. Any other destination gets it too:
+    the public Yearn channel when no maintenance chat is configured, the
+    ``TELEGRAM_TEST_CHAT_ID`` override, and a forum topic in the shared topics chat.
 
     Returns:
         True when Telegram accepted the message.
     """
     channel = resolve_channel(YEARN_MAINTENANCE_CHANNEL, PROTOCOL)
+    rerouted = os.getenv("TELEGRAM_TEST_CHAT_ID") or os.getenv(f"TELEGRAM_TOPIC_ID_{channel.upper()}")
+    is_private = channel == YEARN_MAINTENANCE_CHANNEL and not rerouted
     return send_telegram_message(
-        message if channel == YEARN_MAINTENANCE_CHANNEL else public_message,
+        message if is_private else public_message,
         channel,
         plain_text=True,
         origin_protocol=ALERT_PROTOCOL,

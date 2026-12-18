@@ -114,14 +114,15 @@ def evaluate_quota(month: dict[int, float], hourly: dict[int, float], quota: int
     """
     start, end = _month_bounds(now)
     today = now // DAY_SECONDS * DAY_SECONDS
-    # Today's bucket may not exist yet shortly after midnight.
     if any(day not in month for day in range(start, today, DAY_SECONDS)):
         raise ValueError("Tenderly monthly usage history is stale or missing a day")
     latest_hour = (now - SETTLE_SECONDS) // HOUR_SECONDS * HOUR_SECONDS - HOUR_SECONDS
     hours = [latest_hour - offset * HOUR_SECONDS for offset in range(RATE_HOURS)]
     if any(hour not in hourly for hour in hours):
         raise ValueError(f"Tenderly usage history is stale or missing one of the last {RATE_HOURS} hourly buckets")
-    used = sum(tus for timestamp, tus in month.items() if start <= timestamp < end)
+    # Today's daily bucket can be missing or lag behind the settled hours.
+    used_today = max(month.get(today, 0), sum(hourly[hour] for hour in hours if hour >= today))
+    used = sum(tus for timestamp, tus in month.items() if start <= timestamp < today) + used_today
     rate = sum(hourly[hour] for hour in hours) / (RATE_HOURS * HOUR_SECONDS)
     return QuotaCheck(start, end, used, used + rate * (end - now), quota)
 
@@ -170,7 +171,8 @@ def _process(account: str, check: QuotaCheck) -> None:
             store.state_set(STATE_NAMESPACE, state_key, str(int(check.level)))
         if reminder_due(reminder_key, SEVERITY) and _send(account, check, reminder=True):
             mark_alert_sent(reminder_key)
-    elif saved and check.projected < check.quota * RECOVERY_RATIO:
+    elif saved > QuotaLevel.PROJECTED or (saved and check.projected < check.quota * RECOVERY_RATIO):
+        # Only a raised quota clears a usage level, so hysteresis is for projections alone.
         store.state_set(STATE_NAMESPACE, state_key, "0")
 
 
