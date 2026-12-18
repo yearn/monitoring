@@ -9,21 +9,19 @@ bare addresses.
 
 This module reads the receipt once and reports the router's net position change:
 
-* Net ERC-20 flows per token, split between outside counterparties and the
-  router's own farm. An outside leg has to be matched by something coming back;
-  a farm leg has to be matched by the escrow book.
-* USD values from the stable table and the issuer feeds already in
-  :data:`ISSUER_CHECKS`.
+* ERC-20 flows per token, split between outside counterparties and the
+  router's own farm. The verdict shows gross outside sends and receipts, and
+  the loss tolerance uses net outflows. A farm leg has to match the escrow book.
+* USD values from the stable table, the issuer feeds in :data:`ISSUER_CHECKS`,
+  and share prices from explicitly trusted vaults.
 * ``totalAssets()`` before and at the transaction's block.
 * The allowances still outstanding at the end of the block, so an approval the
   same transaction spent is not reported.
 * A label for every address the router sent tokens to.
 
-Severity follows the outcome rather than the size of the transaction. A
-conserved move to known counterparties is LOW and silent, so each redemption
-leaves a record without paging. Anything unexplained is HIGH. A counterparty or
-issuer venue missing from :data:`KNOWN_COUNTERPARTIES` pages as an unknown
-address until it is added, which is the safe direction to fail.
+A conserved move to known counterparties is LOW and silent. A small,
+priced transfer to an unlabelled recipient notifies at MEDIUM. Material
+unexplained movements and unpriced sends to unlabelled recipients page HIGH.
 """
 
 from dataclasses import dataclass
@@ -82,13 +80,18 @@ STABLE_PRICES: dict[str, Decimal] = {
 }
 USDC = to_checksum_address("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48")
 
+# Only these vault contracts may supply their own price for custody checks.
+# Any contract can report a stable as its asset and invent a conversion rate.
+PALPHA = to_checksum_address("0xC3AaCb558aFB635307B66FDb405188138576fc4c")
+TRUSTED_VAULT_ASSETS: dict[str, str] = {PALPHA: USDC}
+
 # Position tokens the team Safe can move through router externalCall.
 ROUTER_POSITIONS: tuple[tuple[str, str, str], ...] = (
     ("GDADF", "0x7912Eaff92B2f5Bc64Cdd21C76d79FFC12eA855E", "0x1dd91a111606382b77a917633ed90feaf25e0f76"),
     ("mF-ONE", "0x88026cd3A7f9Ea4232db0Bc77dAEeeDe3e79C927", "0x238a700ed6165261cf8b2e544ba797bc11e466ba"),
     ("New Silver 2", "0x6439eb9DADC7977BC1ADC027B10Fb1749AF869A5", "0xe4c72b4de5b0f9accea880ad0b1f944f85a9daa0"),
     ("JetStream", "0x4a17ed3Fb3D8768B2A05Db6F1d1CFAE108c6Be44", "0x58ff64966a89d62ffaa1b58876dd91a8ee307740"),
-    ("Pharos Alpha", "0x36Af17FB7818C1c611340cAAAe6adbB7B72a8452", "0xC3AaCb558aFB635307B66FDb405188138576fc4c"),
+    ("Pharos Alpha", "0x36Af17FB7818C1c611340cAAAe6adbB7B72a8452", PALPHA),
 )
 
 # Venues a router is expected to reach. The router's own farm is resolved from the
@@ -149,8 +152,7 @@ MOVEMENT_ABI = [
     event("Transfer", [("from", "address", True), ("to", "address", True), ("value", "uint256", False)]),
     event("Approval", [("owner", "address", True), ("spender", "address", True), ("value", "uint256", False)]),
 ]
-# ERC-4626 reads. A vault share over a known stable is valued at the vault's own share
-# price, which is how pALPHA and similar position tokens get a dollar figure.
+# ERC-4626 reads for the vaults in TRUSTED_VAULT_ASSETS.
 _VAULT_ABI = [view("asset", ["address"]), view("convertToAssets", ["uint256"], ["uint256"])]
 VAULT_SHARE_PRICE = "its vault share price"
 _REGISTRY_ABI = [view("getTypeFarms", ["address[]"], ["uint256"])]
@@ -279,8 +281,7 @@ class RouterToken:
     def label(self) -> str:
         """Return the symbol for prose, or the address link when there is no symbol.
 
-        Every token's address is listed once in the alert's ``Tokens`` line, so the
-        prose does not have to repeat a link each time the token is mentioned.
+        Unknown tokens and vault price sources also have a linked footer.
         """
         return escape_markdown(self.symbol) if self.symbol else address_link(self.address)
 
@@ -308,11 +309,17 @@ class RouterToken:
 
 @dataclass(frozen=True)
 class TokenFlow:
-    """One token's signed net movement, positive into the router."""
+    """One token's gross outside legs and signed net movement with its farm."""
 
     token: RouterToken
-    outside_raw: int
+    outside_sent_raw: int
+    outside_received_raw: int
     farm_raw: int
+
+    @property
+    def outside_raw(self) -> int:
+        """Return the signed net movement with outside counterparties."""
+        return self.outside_received_raw - self.outside_sent_raw
 
     @property
     def net_raw(self) -> int:
@@ -388,7 +395,7 @@ class RouterSummary:
     def gross_outside_usd(self) -> Decimal:
         """Return the dollar value the router sent to outside counterparties."""
         return sum(
-            (-(flow.token.value(flow.outside_raw) or Decimal(0)) for flow in self.flows if flow.outside_raw < 0),
+            (flow.token.value(flow.outside_sent_raw) or Decimal(0) for flow in self.flows),
             Decimal(0),
         )
 
@@ -396,18 +403,19 @@ class RouterSummary:
     def returned_usd(self) -> Decimal:
         """Return the dollar value the router received from outside counterparties."""
         return sum(
-            (flow.token.value(flow.outside_raw) or Decimal(0) for flow in self.flows if flow.outside_raw > 0),
+            (flow.token.value(flow.outside_received_raw) or Decimal(0) for flow in self.flows),
             Decimal(0),
         )
 
     @property
-    def unlabelled_material(self) -> bool:
-        """Return whether what went to unlabelled addresses is big enough to page.
+    def has_unlabelled_recipient(self) -> bool:
+        """Return whether the router sent tokens to any unlabelled address."""
+        return any(label is None for _address, label in self.recipients)
 
-        A send below the floor is the size of a test transfer. It is recorded, and
-        the larger transfer it usually precedes pages on its own.
-        """
-        if not any(label is None for _address, label in self.recipients):
+    @property
+    def unlabelled_material(self) -> bool:
+        """Return whether the unknown-recipient transfers warrant HIGH severity."""
+        if not self.has_unlabelled_recipient:
             return False
         return self.unlabelled_usd is None or self.unlabelled_usd >= CONSERVED_FLOOR_USD
 
@@ -428,12 +436,16 @@ class RouterSummary:
 
     @property
     def outside_tolerance_usd(self) -> Decimal:
-        """Return the slack allowed before an outside leg counts as value lost.
+        """Return the slack allowed before an outside loss warrants HIGH severity.
 
-        Scaled by what went out to outside counterparties, so a large farm leg in the
-        same transaction cannot widen it and hide a leak.
+        Scaled by net outflows per token, so a large farm leg or same-token
+        round trip cannot widen it and hide a leak.
         """
-        return max(CONSERVED_FLOOR_USD, self.gross_outside_usd * CONSERVED_TOLERANCE)
+        net_outflow = sum(
+            (-(flow.token.value(flow.outside_raw) or Decimal(0)) for flow in self.flows if flow.outside_raw < 0),
+            Decimal(0),
+        )
+        return max(CONSERVED_FLOOR_USD, net_outflow * CONSERVED_TOLERANCE)
 
     @property
     def farm_tolerance_usd(self) -> Decimal:
@@ -442,20 +454,22 @@ class RouterSummary:
 
     @property
     def unpriced(self) -> tuple[TokenFlow, ...]:
-        """Return the flows big enough to matter that could not be valued."""
-        return tuple(flow for flow in self.flows if _unpriced_concern(flow))
+        """Return every movement that could not be valued, including dust."""
+        return tuple(
+            flow
+            for flow in self.flows
+            if flow.token.price is None and (flow.outside_sent_raw or flow.outside_received_raw or flow.farm_raw)
+        )
 
 
 def _unpriced_concern(flow: TokenFlow) -> bool:
     """Return whether an unvalued flow moved more than dust.
 
-    Judged on the larger leg rather than the net. An unpriced token that arrives from
-    the farm and leaves to an outside venue in the same transaction nets to zero, and
-    contributes nothing to the dollar checks either, so the net would hide it.
+    Judged on the outside transfers in each direction and the farm leg.
     """
     if flow.token.price is not None:
         return False
-    moved = max(abs(flow.outside_raw), abs(flow.farm_raw))
+    moved = max(flow.outside_sent_raw, flow.outside_received_raw, abs(flow.farm_raw))
     if not moved:
         return False
     amount = flow.token.amount(moved)
@@ -463,7 +477,7 @@ def _unpriced_concern(flow: TokenFlow) -> bool:
 
 
 def read_token(client: Web3Client, token: str, block: int) -> RouterToken:
-    """Read a token's metadata at a block and price it from the stable table or its issuer feed.
+    """Read a token's metadata and price it from an approved source at a block.
 
     Args:
         client: Ethereum RPC client.
@@ -471,8 +485,8 @@ def read_token(client: Web3Client, token: str, block: int) -> RouterToken:
         block: Block to read at.
 
     Returns:
-        The token's symbol, decimals, and USD unit price. ``price`` is None when
-        the token is neither a known stable nor covered by an issuer feed.
+        The token's symbol, decimals, and USD unit price. Untrusted tokens and
+        tokens whose price cannot be read have no price.
 
     Raises:
         Web3Exception: An RPC call failed for a priced token, so the caller retries
@@ -488,16 +502,17 @@ def read_token(client: Web3Client, token: str, block: int) -> RouterToken:
     if not symbol.isprintable() or len(symbol) > 64:
         symbol = ""
 
-    stable = STABLE_PRICES.get(checksum(token))
+    address = checksum(token)
+    stable = STABLE_PRICES.get(address)
     check = issuer_check_for(token)
-    if stable is None and check is None:
+    trusted_vault = address in TRUSTED_VAULT_ASSETS
+    if stable is None and check is None and not trusted_vault:
         # A token without a price alerts on size alone, so failed decimals only cost display detail.
         try:
             decimals = int(erc20.decimals().call(block_identifier=block))
         except Web3Exception:
             return RouterToken(token, symbol, None, None)
-        share_price = vault_share_price(client, token, decimals, block)
-        return RouterToken(token, symbol, decimals, share_price, VAULT_SHARE_PRICE if share_price else "")
+        return RouterToken(token, symbol, decimals, None)
 
     # RPC errors propagate so the caller retries instead of alerting on a missing price.
     try:
@@ -506,6 +521,9 @@ def read_token(client: Web3Client, token: str, block: int) -> RouterToken:
         return RouterToken(token, symbol, None, None)
     if stable is not None:
         return RouterToken(token, symbol, decimals, stable)
+    if trusted_vault and check is None:
+        share_price = vault_share_price(client, token, decimals, block)
+        return RouterToken(token, symbol, decimals, share_price, VAULT_SHARE_PRICE if share_price else "")
     assert check is not None  # noqa: S101 - narrowed above; ty cannot see it through the branch
     try:
         price = feed_price(client, check, block)
@@ -516,7 +534,7 @@ def read_token(client: Web3Client, token: str, block: int) -> RouterToken:
 
 
 def vault_share_price(client: Web3Client, token: str, decimals: int, block: int) -> Decimal | None:
-    """Value one whole share of an ERC-4626 vault whose asset is a known stable.
+    """Value one whole share of a trusted vault holding its expected stable.
 
     Args:
         client: Ethereum RPC client.
@@ -533,9 +551,14 @@ def vault_share_price(client: Web3Client, token: str, decimals: int, block: int)
         Web3Exception: An RPC call failed other than by reverting, so the caller
             retries instead of reporting the movement as unvalued.
     """
+    expected_asset = TRUSTED_VAULT_ASSETS.get(checksum(token))
+    if expected_asset is None:
+        return None
     vault = client.get_contract(token, _VAULT_ABI).functions
     try:
         asset = checksum(vault.asset().call(block_identifier=block))
+        if asset != expected_asset:
+            return None
         stable = STABLE_PRICES.get(asset)
         if stable is None:
             return None
@@ -643,7 +666,8 @@ def summarize(client: Web3Client, escrow: str, block: int, receipt: dict, transa
             tokens[address] = read_token(client, address, block)
         return tokens[address]
 
-    outside: dict[str, int] = {}
+    outside_sent: dict[str, int] = {}
+    outside_received: dict[str, int] = {}
     inside: dict[str, int] = {}
     recipients: dict[str, str | None] = {}
     sent: dict[tuple[str, str], int] = {}
@@ -658,8 +682,11 @@ def summarize(client: Web3Client, escrow: str, block: int, receipt: dict, transa
         token = metadata(movement["address"]).address
         other = recipient if sender == escrow else sender
         signed = -raw if sender == escrow else raw
-        book = inside if farm is not None and other == checksum(farm) else outside
-        book[token] = book.get(token, 0) + signed
+        if other == farm:
+            inside[token] = inside.get(token, 0) + signed
+        else:
+            outside = outside_sent if sender == escrow else outside_received
+            outside[token] = outside.get(token, 0) + raw
         if sender == escrow:
             recipients[other] = counterparty_label(other, escrow, farm)
             sent[(other, token)] = sent.get((other, token), 0) + raw
@@ -672,8 +699,8 @@ def summarize(client: Web3Client, escrow: str, block: int, receipt: dict, transa
         spenders.add((metadata(movement["address"]).address, checksum(args["spender"])))
 
     flows = tuple(
-        TokenFlow(tokens[token], outside.get(token, 0), inside.get(token, 0))
-        for token in sorted(set(outside) | set(inside))
+        TokenFlow(tokens[token], outside_sent.get(token, 0), outside_received.get(token, 0), inside.get(token, 0))
+        for token in sorted(set(outside_sent) | set(outside_received) | set(inside))
     )
     approvals = tuple(
         approval
@@ -705,9 +732,17 @@ def summarize(client: Web3Client, escrow: str, block: int, receipt: dict, transa
         held = issuer_check_for(flow.token.address) is not None or flow.token.price is not None
         if checksum(flow.token.address) in STABLE_PRICES or not held or not flow.net_raw:
             continue
-        raw = int(
-            client.get_contract(flow.token.address, ERC20_ABI).functions.balanceOf(escrow).call(block_identifier=block)
-        )
+        try:
+            raw = int(
+                client.get_contract(flow.token.address, ERC20_ABI)
+                .functions.balanceOf(escrow)
+                .call(block_identifier=block)
+            )
+        except (BadFunctionCallOutput, ContractLogicError) as error:
+            logger.warning(
+                "Cannot read remaining %s on router %s at block %s: %s", flow.token.address, escrow, block, error
+            )
+            continue
         left = flow.token.amount(raw)
         if left is not None:
             remaining.append((flow.token, left))
@@ -782,37 +817,43 @@ def _outstanding(
 
 def _only_sent(summary: RouterSummary) -> bool:
     """Return whether tokens went to outside counterparties and none came from them."""
-    sent = any(flow.outside_raw < 0 for flow in summary.flows)
-    return sent and not any(flow.outside_raw > 0 for flow in summary.flows)
+    sent = any(flow.outside_sent_raw for flow in summary.flows)
+    return sent and not any(flow.outside_received_raw for flow in summary.flows)
 
 
 def _outflow_sentence(summary: RouterSummary) -> str:
     """Name what left the router, in tokens and dollars, when nothing came back."""
     sent = tuple(
-        (flow.token, -amount)
+        (flow.token, amount)
         for flow in summary.flows
-        if flow.outside_raw < 0 and (amount := flow.token.amount(flow.outside_raw)) is not None
+        if flow.outside_sent_raw and (amount := flow.token.amount(flow.outside_sent_raw)) is not None
     )
     return f"{_amounts(sent)} ({usd(summary.gross_outside_usd)}) left the router and nothing came back."
 
 
 def value_lost(summary: RouterSummary) -> str | None:
-    """Say how much value left the router unmatched, or None when it came out even."""
-    if summary.outside_usd >= -summary.outside_tolerance_usd:
+    """Describe unmatched priced outflows at the alert's cent precision."""
+    loss = -summary.outside_usd
+    if loss <= 0:
         return None
-    if _only_sent(summary):
+    if _only_sent(summary) and not summary.unpriced:
         return _outflow_sentence(summary)
+    if loss <= Decimal("0.005") and loss <= summary.outside_tolerance_usd:
+        # A rounding difference smaller than the displayed cent reads as $0.00.
+        return None
+    amount = "Less than $0.01" if loss <= Decimal("0.005") else usd(loss)
     out, back = summary.gross_outside_usd, summary.returned_usd
-    return f"{usd(-summary.outside_usd)} lost: {usd(out)} went out and only {usd(back)} came back."
+    basis = " on priced flows" if summary.unpriced else ""
+    return f"{amount} lost{basis}: {usd(out)} went out and only {usd(back)} came back."
 
 
 def _share_of_position(summary: RouterSummary) -> str:
     """Put a pure outflow of one position token in proportion to what the router still holds."""
-    sent = [flow for flow in summary.flows if flow.outside_raw < 0]
-    if len(sent) != 1:
+    sent = [flow for flow in summary.flows if flow.outside_sent_raw]
+    if len(sent) != 1 or sent[0].farm_raw:
         return ""
     token = sent[0].token
-    amount = token.amount(-sent[0].outside_raw)
+    amount = token.amount(sent[0].outside_sent_raw)
     left = next((held for held_token, held in summary.remaining if held_token.address == token.address), None)
     if amount is None or left is None or not amount + left:
         return ""
@@ -828,32 +869,34 @@ def verdict(summary: RouterSummary) -> str:
         One sentence: the dollars that left unmatched, that the exchange came out
         even, or that the movement could not be valued.
     """
+    lost = value_lost(summary)
     if summary.unpriced:
         names = ", ".join(flow.token.label() for flow in summary.unpriced)
-        return f"Value unknown: {names} has no price, so this cannot be sized in dollars."
-    if lost := value_lost(summary):
-        return lost + _share_of_position(summary)
+        verb = "has" if len(summary.unpriced) == 1 else "have"
+        unknown = f"Value unknown: {names} {verb} no price, so this cannot be sized in dollars."
+        return f"{unknown} {lost}" if lost else unknown
+    if lost:
+        if _only_sent(summary):
+            return lost + _share_of_position(summary)
+        return lost
     out, back = summary.gross_outside_usd, summary.returned_usd
     if out and back:
         return f"No value lost: {usd(out)} went out and {usd(back)} came back."
-    if out:
-        return _outflow_sentence(summary) + _share_of_position(summary)
     if back:
         return f"{usd(back)} came into the router and nothing went out."
     if summary.farm_usd:
         return "No value left InfiniFi: cash only moved between the router and its own farm."
-    return "No value moved." if summary.flows else "No tokens moved."
+    return "No net token movement." if summary.flows else "No tokens moved."
 
 
 def concerns(summary: RouterSummary) -> list[str]:
-    """List the reasons a router transaction should page, in reading order.
+    """List the reasons a router transaction warrants HIGH severity.
 
-    Each line answers one row of the severity table in yearn/monitoring#520. An
-    empty list means value was conserved and every counterparty is known, which
-    keeps the summary at LOW.
+    A small priced transfer to an unlabelled recipient is instead reported at
+    MEDIUM when no other reason warrants HIGH.
     """
     found: list[str] = []
-    if lost := value_lost(summary):
+    if summary.outside_usd < -summary.outside_tolerance_usd and (lost := value_lost(summary)):
         found.append(lost)
     if summary.unlabelled_material:
         for address, label in summary.recipients:
@@ -882,14 +925,19 @@ def concerns(summary: RouterSummary) -> list[str]:
             f"{usd(summary.farm_usd)} of cash against a book change of {usd(summary.book_change)}."
         )
     for flow in summary.unpriced:
-        found.append(f"{flow.token.label()} has no price. It moved {_unpriced_size(flow)}.")
+        if _unpriced_concern(flow):
+            found.append(f"{flow.token.label()} has no price. It moved {_unpriced_size(flow)}.")
     return found
 
 
 def _unpriced_size(flow: TokenFlow) -> str:
     """Describe what an unvalued token did, leg by leg, since it cannot be summed."""
     legs = []
-    for raw, where in ((flow.outside_raw, "with outside counterparties"), (flow.farm_raw, "with the farm")):
+    for raw, where in (
+        (-flow.outside_sent_raw, "with outside counterparties"),
+        (flow.outside_received_raw, "with outside counterparties"),
+        (flow.farm_raw, "with the farm"),
+    ):
         if not raw:
             continue
         amount = flow.token.amount(raw)
@@ -916,12 +964,12 @@ def _amounts(flows: tuple[tuple[RouterToken, Decimal], ...]) -> str:
     return f"{', '.join(parts[:-1])} and {parts[-1]}"
 
 
-def _venue(summary: RouterSummary) -> str:
-    """Name the outside counterparty a transaction went through."""
-    for _address, label in summary.recipients:
+def _venue(summary: RouterSummary) -> tuple[str | None, str]:
+    """Return the address and name of a labelled outside counterparty."""
+    for address, label in summary.recipients:
         if label and label not in ("the router itself", "its own farm"):
-            return label
-    return "an unlabelled counterparty"
+            return address, label
+    return None, "an unlabelled counterparty"
 
 
 def _stable_swap(summary: RouterSummary) -> tuple[RouterToken, Decimal, RouterToken, Decimal] | None:
@@ -944,22 +992,24 @@ def _stable_swap(summary: RouterSummary) -> tuple[RouterToken, Decimal, RouterTo
     return spent.token, -out, gained.token, back
 
 
-def _flow_lines(summary: RouterSummary) -> list[str]:
-    """Describe each token's net movement with outside counterparties.
-
-    The farm leg has its own line, because it is matched against the escrow book
-    rather than against something coming back.
-    """
+def _flow_lines(flows: tuple[TokenFlow, ...]) -> list[str]:
+    """Describe transfers in both directions and any unpriced farm movement."""
     lines: list[str] = []
-    for flow in summary.flows:
-        if not flow.outside_raw:
-            continue
-        amount = flow.token.amount(flow.outside_raw)
-        size = quantity(abs(amount)) if amount is not None else f"{abs(flow.outside_raw):,} raw units"
-        verb = "Received" if flow.outside_raw > 0 else "Sent"
-        value = flow.token.value(flow.outside_raw)
-        priced = f" ({usd(abs(value))})" if value is not None else ""
-        lines.append(f"{verb} {size} {flow.token.label()}{priced}.")
+    for flow in flows:
+        for raw in (-flow.outside_sent_raw, flow.outside_received_raw):
+            if not raw:
+                continue
+            amount = flow.token.amount(raw)
+            size = quantity(abs(amount)) if amount is not None else f"{abs(raw):,} raw units"
+            verb = "Received" if raw > 0 else "Sent"
+            value = flow.token.value(raw)
+            priced = f" ({usd(abs(value))})" if value is not None else ""
+            lines.append(f"{verb} {size} {flow.token.label()}{priced}.")
+        if flow.token.price is None and flow.farm_raw:
+            amount = flow.token.amount(flow.farm_raw)
+            size = quantity(abs(amount)) if amount is not None else f"{abs(flow.farm_raw):,} raw units"
+            direction = "in from" if flow.farm_raw > 0 else "out to"
+            lines.append(f"{size} {flow.token.label()} {direction} the farm.")
     return lines
 
 
@@ -978,7 +1028,7 @@ def headline(summary: RouterSummary) -> str:
     if summary.farm_usd > 0:
         return "cash drawn from the farm"
     if _only_sent(summary):
-        if all(label is not None for _address, label in summary.recipients):
+        if not summary.has_unlabelled_recipient:
             return "tokens sent out"
         size = "transfer" if summary.unlabelled_material else "small transfer"
         return f"{size} to an unlabelled address"
@@ -987,17 +1037,18 @@ def headline(summary: RouterSummary) -> str:
     return "router transaction"
 
 
-def _story_lines(summary: RouterSummary) -> list[str]:
-    """Say what the transaction did in the shape the movements take."""
+def _story_lines(summary: RouterSummary) -> tuple[list[str], set[str]]:
+    """Describe the transaction and return the addresses already named in the prose."""
     lines: list[str] = []
+    described: set[str] = set()
     trade = summary.trade
     swap = _stable_swap(summary)
+    venue_address, venue = _venue(summary)
     if trade is not None:
         verb = "Redeemed" if trade.redeemed else "Subscribed"
         preposition = "for" if trade.redeemed else "with"
         lines.append(
-            f"{verb} {quantity(trade.tokens)} {trade.token.label()} {preposition} "
-            f"{_amounts(trade.cash)} via {_venue(summary)}."
+            f"{verb} {quantity(trade.tokens)} {trade.token.label()} {preposition} {_amounts(trade.cash)} via {venue}."
         )
         lines.append(
             f"Price {quantity(trade.realised)} per token; issuer price {quantity(trade.issuer)} "
@@ -1006,18 +1057,23 @@ def _story_lines(summary: RouterSummary) -> list[str]:
     elif swap is not None:
         spent, out, gained, back = swap
         par = " at par" if quantity(out) == quantity(back) else ""
-        lines.append(
-            f"Swapped {quantity(out)} {spent.label()} for {quantity(back)} {gained.label()}{par} via {_venue(summary)}."
-        )
+        lines.append(f"Swapped {quantity(out)} {spent.label()} for {quantity(back)} {gained.label()}{par} via {venue}.")
     elif summary.unpriced or not _only_sent(summary):
         # A priced, one-way send is already the verdict line.
-        lines.extend(_flow_lines(summary))
+        lines.extend(_flow_lines(summary.flows))
+
+    if trade is not None or swap is not None:
+        if venue_address is not None:
+            described.add(venue_address)
+        lines.extend(_flow_lines(summary.unpriced))
 
     if summary.farm_usd:
         moved = "Returned" if summary.farm_usd < 0 else "Drew"
         article = "to" if summary.farm_usd < 0 else "from"
         lines.append(f"{moved} {usd(abs(summary.farm_usd))} of cash {article} the farm.")
-    return lines
+        if summary.farm is not None:
+            described.add(summary.farm)
+    return lines, described
 
 
 def _book_line(summary: RouterSummary) -> str:
@@ -1042,9 +1098,11 @@ def summary_message(summary: RouterSummary, found: list[str]) -> str:
         to check it. The value concern is the verdict itself, so it is not repeated.
     """
     lines = [f"*Infinifi {escape_markdown(summary.name)}: {headline(summary)}*", "", verdict(summary)]
-    lines.extend(reason for reason in found if reason != value_lost(summary))
+    lost = value_lost(summary)
+    lines.extend(reason for reason in found if reason != lost)
     lines.append("")
-    lines.extend(_story_lines(summary))
+    story, described = _story_lines(summary)
+    lines.extend(story)
     lines.append(_book_line(summary))
 
     for token, left in summary.remaining:
@@ -1057,11 +1115,11 @@ def summary_message(summary: RouterSummary, found: list[str]) -> str:
             f"{approval.label or 'an unlabelled spender'} {address_link(approval.spender)}."
         )
 
-    # Known venues, stables, and the watched position tokens are named in the lines
-    # above. What is listed here is what a reader has to look up.
+    # Keep every recipient identifiable, including known venues that the prose
+    # did not name.
     for address, label in summary.recipients:
-        if label is None:
-            lines.append(f"To: unlabelled {address_link(address)}")
+        if address not in described:
+            lines.append(f"To: {label or 'unlabelled'} {address_link(address)}")
     tokens = {flow.token.address: flow.token for flow in summary.flows}
     tokens.update({approval.token.address: approval.token for approval in summary.approvals})
     for token in tokens.values():
@@ -1073,7 +1131,7 @@ def summary_message(summary: RouterSummary, found: list[str]) -> str:
 
 
 def transaction_alert(client: Web3Client, escrow: str, log: dict, receipt: dict) -> Alert | None:
-    """Summarise one router transaction, at HIGH only when something is unexplained.
+    """Summarise one router transaction with severity based on the custody outcome.
 
     Args:
         client: Ethereum RPC client.
@@ -1091,7 +1149,11 @@ def transaction_alert(client: Web3Client, escrow: str, log: dict, receipt: dict)
         logger.info("Router %s transaction %s moved nothing", escrow, summary.transaction)
         return None
     found = concerns(summary)
-    severity = AlertSeverity.HIGH if found else AlertSeverity.LOW
+    severity = AlertSeverity.LOW
+    if found:
+        severity = AlertSeverity.HIGH
+    elif summary.has_unlabelled_recipient:
+        severity = AlertSeverity.MEDIUM
     return Alert(
         severity,
         summary_message(summary, found),

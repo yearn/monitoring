@@ -6,11 +6,11 @@ values read at those blocks. Both are routine, so both have to stay silent.
 """
 
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import cast
 
 import pytest
-from web3.exceptions import ContractLogicError, Web3RPCError
+from web3.exceptions import BadFunctionCallOutput, ContractLogicError, Web3RPCError
 
 from protocols.infinifi import custody
 from protocols.infinifi.common import FARM_REGISTRY
@@ -204,9 +204,11 @@ def _alert(chain: _Chain, log: dict):
     return custody.build_custody_alert(_rpc(chain), ROUTER, log, {"logs": []})
 
 
-def test_tinlake_redemption_states_the_price_and_stays_silent() -> None:
+@pytest.mark.parametrize("precision", [18, 40])
+def test_tinlake_redemption_states_the_price_and_stays_silent(precision: int) -> None:
     """A redemption at the issuer price is a record, not a page."""
-    alert = _alert(_redemption_chain(), _log("CallSuccess", REDEEM_BLOCK))
+    with localcontext(prec=precision):
+        alert = _alert(_redemption_chain(), _log("CallSuccess", REDEEM_BLOCK))
 
     assert alert is not None
     assert alert.severity == AlertSeverity.LOW
@@ -354,6 +356,52 @@ def test_value_that_leaves_with_nothing_back_pages() -> None:
     assert lines[2].startswith("2,138,580 NS2DRP ($2,999,996.04) left the router and nothing came back.")
     # The verdict is the concern, so it is stated once.
     assert alert.message.count("left the router") == 1
+    assert f"To: Tinlake New Silver 2 senior tranche [{TRANCHE}]" in alert.message
+
+
+def test_a_loss_within_the_tolerance_is_still_described_as_a_loss() -> None:
+    """Keep the $14,999 shortfall visible even though it is within the allowed slack."""
+    chain = _redemption_chain()
+    chain.transfers = [(DAI, ROUTER, PSM, 3_000_000 * 10**18), (USDC, POCKET, ROUTER, 2_985_001 * 10**6)]
+    chain.approvals = []
+
+    alert = _alert(chain, _log("CallSuccess", REDEEM_BLOCK))
+
+    assert alert is not None
+    assert alert.severity == AlertSeverity.LOW
+    assert alert.message.splitlines()[2] == "$14,999.00 lost: $3,000,000.00 went out and only $2,985,001.00 came back."
+
+
+def test_same_token_return_is_reported_without_widening_the_loss_tolerance() -> None:
+    """A large round trip still pages for a net loss above the floor."""
+    chain = _redemption_chain()
+    chain.transfers = [(USDC, ROUTER, PSM, 10_000_000 * 10**6), (USDC, PSM, ROUTER, 9_998_000 * 10**6)]
+    chain.approvals = []
+
+    alert = _alert(chain, _log("CallSuccess", REDEEM_BLOCK))
+
+    assert alert is not None
+    assert alert.severity == AlertSeverity.HIGH
+    assert alert.message.splitlines()[2] == "$2,000.00 lost: $10,000,000.00 went out and only $9,998,000.00 came back."
+
+
+def test_every_known_recipient_is_identified_even_when_only_one_venue_is_in_the_story() -> None:
+    """A second known venue in a swap still gets its own destination link."""
+    chain = _redemption_chain()
+    chain.transfers = [
+        (DAI, ROUTER, PSM, 2_000 * 10**18),
+        (DAI, ROUTER, POCKET, 1_000 * 10**18),
+        (USDC, POCKET, ROUTER, 3_000 * 10**6),
+    ]
+    chain.approvals = []
+
+    alert = _alert(chain, _log("CallSuccess", REDEEM_BLOCK))
+
+    assert alert is not None
+    assert alert.severity == AlertSeverity.LOW
+    assert "via Sky LitePSM USDC pocket." in alert.message
+    assert f"To: Sky LitePSM [{PSM}]" in alert.message
+    assert sum(line.startswith("To:") for line in alert.message.splitlines()) == 1
 
 
 @pytest.mark.parametrize(("amount", "pages"), [(10**17, False), (5 * 10**18, True)])
@@ -369,7 +417,8 @@ def test_an_unpriced_token_pages_above_dust(amount: int, pages: bool) -> None:
 
     assert alert is not None
     assert (alert.severity == AlertSeverity.HIGH) == pages
-    assert ("has no price" in alert.message) == pages
+    assert "has no price" in alert.message
+    assert "Value unknown" in alert.message
 
 
 PALPHA = custody.checksum("0xC3AaCb558aFB635307B66FDb405188138576fc4c")
@@ -389,12 +438,12 @@ def _palpha_chain(sent: int) -> _Chain:
     return chain
 
 
-def test_a_test_sized_transfer_to_an_unlabelled_address_is_recorded_not_paged() -> None:
-    """One pALPHA ($1.09) to a fresh address: say what left and what it is a share of."""
+def test_a_test_sized_transfer_to_an_unlabelled_address_notifies_at_medium() -> None:
+    """One pALPHA ($1.09) to a fresh address: notify and say what share left."""
     alert = _alert(_palpha_chain(10**6), _log("CallSuccess", REDEEM_BLOCK))
 
     assert alert is not None
-    assert alert.severity == AlertSeverity.LOW
+    assert alert.severity == AlertSeverity.MEDIUM
     lines = alert.message.splitlines()
     assert lines[0] == "*Infinifi New Silver 2: small transfer to an unlabelled address*"
     assert lines[2] == (
@@ -410,6 +459,18 @@ def test_a_test_sized_transfer_to_an_unlabelled_address_is_recorded_not_paged() 
     assert "has no price" not in alert.message
 
 
+def test_repeated_below_floor_transfers_each_notify() -> None:
+    """Split withdrawals must each notify even when every individual send is below the floor."""
+    chain = _palpha_chain(900 * 10**6)
+    for block in (REDEEM_BLOCK, REDEEM_BLOCK + 1):
+        chain.book[block] = 1_002_943_109_104
+        alert = _alert(chain, _log("CallSuccess", block))
+
+        assert alert is not None
+        assert alert.severity == AlertSeverity.MEDIUM
+        assert "900 pALPHA ($976.53) left the router" in alert.message
+
+
 def test_a_material_transfer_to_an_unlabelled_address_pages() -> None:
     """The same send above the $1,000 floor is the loss path the alert exists for."""
     alert = _alert(_palpha_chain(2_000 * 10**6), _log("CallSuccess", REDEEM_BLOCK))
@@ -422,10 +483,11 @@ def test_a_material_transfer_to_an_unlabelled_address_pages() -> None:
     assert f"Tokens went to an unlabelled address: [{STRANGER}]" in alert.message
 
 
-def test_a_vault_over_an_unknown_asset_stays_unpriced() -> None:
-    """Only a vault whose asset is a known stable can be valued in dollars."""
+@pytest.mark.parametrize("asset", [STRANGER, DAI])
+def test_a_vault_over_an_unexpected_asset_stays_unpriced(asset: str) -> None:
+    """A trusted vault must still hold the expected stable."""
     chain = _palpha_chain(5 * 10**6)
-    chain.vaults = {PALPHA: (STRANGER, PALPHA_SHARE_ASSETS)}
+    chain.vaults = {PALPHA: (asset, PALPHA_SHARE_ASSETS)}
 
     alert = _alert(chain, _log("CallSuccess", REDEEM_BLOCK))
 
@@ -433,6 +495,76 @@ def test_a_vault_over_an_unknown_asset_stays_unpriced() -> None:
     assert alert.severity == AlertSeverity.HIGH
     assert alert.message.splitlines()[2] == "Value unknown: pALPHA has no price, so this cannot be sized in dollars."
     assert "valued at" not in alert.message
+
+
+def test_an_untrusted_vault_cannot_offset_a_real_outflow() -> None:
+    """A self-reported conversion rate from an arbitrary contract carries no dollar value."""
+    chain = _redemption_chain()
+    chain.metadata[STRANGER] = ("FAKE", 6)
+    chain.vaults = {STRANGER: (USDC, 10_000_000_000_000)}
+    chain.transfers = [(NS2DRP, ROUTER, TRANCHE, REDEEMED_TOKENS), (STRANGER, TRANCHE, ROUTER, 10**6)]
+    chain.approvals = []
+
+    alert = _alert(chain, _log("CallSuccess", REDEEM_BLOCK))
+
+    assert alert is not None
+    assert alert.severity == AlertSeverity.HIGH
+    assert alert.message.splitlines()[2].startswith("Value unknown: FAKE has no price")
+    assert "$2,999,996.04 lost on priced flows" in alert.message
+    assert "valued at its vault share price" not in alert.message
+
+
+def test_an_unpriced_fractional_send_reports_the_amount_and_unknown_value() -> None:
+    """The one-token dust threshold does not hide an unpriced outgoing transfer."""
+    chain = _palpha_chain(100_000)
+    chain.vaults = {}
+
+    alert = _alert(chain, _log("CallSuccess", REDEEM_BLOCK))
+
+    assert alert is not None
+    assert alert.severity == AlertSeverity.HIGH
+    assert alert.message.splitlines()[2].startswith("Value unknown: pALPHA has no price")
+    assert "Sent 0.1 pALPHA." in alert.message
+
+
+def test_unpriced_dust_does_not_hide_the_known_part_of_a_loss() -> None:
+    """A priced shortfall remains visible alongside the unknown value of a fractional token."""
+    chain = _redemption_chain()
+    chain.metadata[STRANGER] = ("WHO", 18)
+    chain.transfers = [(USDC, ROUTER, PSM, 500 * 10**6), (STRANGER, PSM, ROUTER, 10**17)]
+    chain.approvals = []
+
+    alert = _alert(chain, _log("CallSuccess", REDEEM_BLOCK))
+
+    assert alert is not None
+    assert alert.severity == AlertSeverity.LOW
+    assert "Value unknown: WHO has no price" in alert.message.splitlines()[2]
+    assert "$500.00 lost on priced flows" in alert.message.splitlines()[2]
+    assert "Received 0.1 WHO." in alert.message
+
+
+@pytest.mark.parametrize("error", [ContractLogicError("execution reverted"), BadFunctionCallOutput("no data")])
+def test_a_failed_optional_balance_read_still_reports_the_loss(error: Exception) -> None:
+    """A deterministic balanceOf failure only removes the optional remaining-position detail."""
+    chain = _palpha_chain(2_000 * 10**6)
+    chain.errors[(PALPHA, "balanceOf")] = error
+
+    alert = _alert(chain, _log("CallSuccess", REDEEM_BLOCK))
+
+    assert alert is not None
+    assert alert.severity == AlertSeverity.HIGH
+    assert "2,000 pALPHA ($2,170.06) left the router" in alert.message
+    assert "Left in escrow:" not in alert.message
+
+
+@pytest.mark.parametrize("failing_read", ["decimals", "asset", "convertToAssets", "balanceOf"])
+def test_a_transient_rpc_error_on_a_trusted_vault_retries(failing_read: str) -> None:
+    """A transient failure to read a trusted vault is retried."""
+    chain = _palpha_chain(2_000 * 10**6)
+    chain.errors[(PALPHA, failing_read)] = Web3RPCError("header not found")
+
+    with pytest.raises(Web3RPCError):
+        _alert(chain, _log("CallSuccess", REDEEM_BLOCK))
 
 
 def test_the_pharos_alpha_router_is_named_and_watched() -> None:
