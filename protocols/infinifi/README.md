@@ -205,16 +205,18 @@ sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
   - `totalAssets()` at the block before and at the block of the transaction.
   - The allowances still outstanding at the end of the block, so an approval the
     same transaction spent is not reported. Anything worth under $1 is dust.
-  - A label for every address the router sent tokens to, from
-    `KNOWN_COUNTERPARTIES` plus the router's own farm.
+  - Every recipient's address, with its name when listed in
+    `KNOWN_COUNTERPARTIES` or when it is the router's own farm.
 
-  The message opens with one line that says whether value left the router: what
-  went out and came back, or what left with nothing back and what share of the
-  position that is when the remaining balance is available. The verdict reports
-  losses to the cent even within the alert tolerance, and displays unknown value for any
-  unpriced movement. Known venues, stables, and watched position tokens are named
-  in the text, with links for recipients the text has not identified and
-  unlisted tokens.
+  The message starts with the net dollar outflow or inflow, followed by the
+  estimated remaining position value and token balance when available. It
+  includes gross sends and receipts for exchanges, a position share for
+  one-way sends when available, and any change to the escrow book. The
+  unchanged book is shown when a position valuation is unavailable. The verdict
+  reports net movements to the cent even within the alert tolerance and displays
+  unknown value for unpriced tokens. Recipients outside the counterparty table
+  get a single destination link for review. Named routers are identified in the
+  heading, and trusted vault share prices are included beside the position value.
 
   Severity follows the outcome. LOW and silent when any loss is within tolerance
   and every counterparty is known, provided no other concern warrants an alert.
@@ -222,11 +224,11 @@ sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
   0.5% of the sum of net outside outflows per token and `INFINIFI_ROUTER_CONSERVED_FLOOR_USD`,
   default $1,000; farm movements and same-token round trips cannot widen that
   slack), at least `INFINIFI_ROUTER_CONSERVED_FLOOR_USD` or an unpriced
-  amount went to an unlabelled recipient, an open approval is unlimited or to an
-  unlabelled spender, a redemption or subscription price is more than 1% worse
+  amount went to a recipient outside the counterparty table, an open approval
+  is unlimited or to a spender outside that table, a redemption or subscription price is more than 1% worse
   than the issuer price, farm cash and the book change disagree, or an unpriced
   token moved at least one whole unit in either outside direction or on the net
-  farm leg. A priced send to an unlabelled address below the floor notifies at
+  farm leg. A priced send to a recipient outside the table below the floor notifies at
   MEDIUM. Each such send notifies even when a withdrawal is split across multiple
   transactions. Emergency dispatch is disabled throughout.
 

@@ -154,7 +154,7 @@ MOVEMENT_ABI = [
 ]
 # ERC-4626 reads for the vaults in TRUSTED_VAULT_ASSETS.
 _VAULT_ABI = [view("asset", ["address"]), view("convertToAssets", ["uint256"], ["uint256"])]
-VAULT_SHARE_PRICE = "its vault share price"
+VAULT_SHARE_PRICE = "vault share price"
 _REGISTRY_ABI = [view("getTypeFarms", ["address[]"], ["uint256"])]
 _FARM_ABI = [view("escrow", ["address"])]
 
@@ -290,7 +290,7 @@ class RouterToken:
         link = address_link(self.address)
         named = f"{escape_markdown(self.symbol)} {link}" if self.symbol else link
         if self.price is not None and self.basis:
-            return f"{named}, valued at {self.basis} ({usd(self.price)})"
+            return f"{named} ({self.basis}: {usd(self.price)})"
         return named
 
     def amount(self, raw: int) -> Decimal | None:
@@ -822,13 +822,13 @@ def _only_sent(summary: RouterSummary) -> bool:
 
 
 def _outflow_sentence(summary: RouterSummary) -> str:
-    """Name what left the router, in tokens and dollars, when nothing came back."""
+    """Put the dollar outflow first, followed by its token amount and position share."""
     sent = tuple(
         (flow.token, amount)
         for flow in summary.flows
         if flow.outside_sent_raw and (amount := flow.token.amount(flow.outside_sent_raw)) is not None
     )
-    return f"{_amounts(sent)} ({usd(summary.gross_outside_usd)}) left the router and nothing came back."
+    return f"Net outflow: {usd(summary.gross_outside_usd)} ({_amounts(sent)}{_share_of_position(summary)})."
 
 
 def value_lost(summary: RouterSummary) -> str | None:
@@ -841,10 +841,10 @@ def value_lost(summary: RouterSummary) -> str | None:
     if loss <= Decimal("0.005") and loss <= summary.outside_tolerance_usd:
         # A rounding difference smaller than the displayed cent reads as $0.00.
         return None
-    amount = "Less than $0.01" if loss <= Decimal("0.005") else usd(loss)
+    amount = "<$0.01" if loss <= Decimal("0.005") else usd(loss)
     out, back = summary.gross_outside_usd, summary.returned_usd
-    basis = " on priced flows" if summary.unpriced else ""
-    return f"{amount} lost{basis}: {usd(out)} went out and only {usd(back)} came back."
+    basis = "Priced net outflow" if summary.unpriced else "Net outflow"
+    return f"{basis}: {amount} ({usd(out)} out, {usd(back)} in)."
 
 
 def _share_of_position(summary: RouterSummary) -> str:
@@ -858,34 +858,34 @@ def _share_of_position(summary: RouterSummary) -> str:
     if amount is None or left is None or not amount + left:
         return ""
     share = amount / (amount + left)
-    size = "less than 0.01%" if share < Decimal("0.0001") else percent(share)
-    return f" That is {size} of the router's {token.label()}."
+    size = "<0.01%" if share < Decimal("0.0001") else percent(share)
+    return f", {size} of position"
 
 
 def verdict(summary: RouterSummary) -> str:
-    """Answer first whether value left the router in this transaction.
-
-    Returns:
-        One sentence: the dollars that left unmatched, that the exchange came out
-        even, or that the movement could not be valued.
-    """
+    """Put the net dollar movement first and identify any unpriced flows."""
     lost = value_lost(summary)
     if summary.unpriced:
         names = ", ".join(flow.token.label() for flow in summary.unpriced)
-        verb = "has" if len(summary.unpriced) == 1 else "have"
-        unknown = f"Value unknown: {names} {verb} no price, so this cannot be sized in dollars."
+        unknown = f"Net value unknown (no price for {names})."
         return f"{unknown} {lost}" if lost else unknown
     if lost:
-        if _only_sent(summary):
-            return lost + _share_of_position(summary)
         return lost
     out, back = summary.gross_outside_usd, summary.returned_usd
     if out and back:
-        return f"No value lost: {usd(out)} went out and {usd(back)} came back."
+        exchanged = f"{usd(out)} out and back" if usd(out) == usd(back) else f"{usd(out)} out, {usd(back)} in"
+        if summary.outside_usd > Decimal("0.005"):
+            return f"Net inflow: {usd(summary.outside_usd)} ({exchanged})."
+        return f"Net change: $0.00 ({exchanged})."
     if back:
-        return f"{usd(back)} came into the router and nothing went out."
+        received = tuple(
+            (flow.token, amount)
+            for flow in summary.flows
+            if flow.outside_received_raw and (amount := flow.token.amount(flow.outside_received_raw)) is not None
+        )
+        return f"Net inflow: {usd(back)} ({_amounts(received)})."
     if summary.farm_usd:
-        return "No value left InfiniFi: cash only moved between the router and its own farm."
+        return "Net change outside InfiniFi: $0.00."
     return "No net token movement." if summary.flows else "No tokens moved."
 
 
@@ -901,17 +901,10 @@ def concerns(summary: RouterSummary) -> list[str]:
     if summary.unlabelled_material:
         for address, label in summary.recipients:
             if label is None:
-                found.append(f"Tokens went to an unlabelled address: {address_link(address)}.")
+                found.append(_recipient_line(address, label))
     for approval in summary.approvals:
-        if approval.unlimited:
-            found.append(
-                f"An unlimited {approval.token.label()} approval to {address_link(approval.spender)} is still open."
-            )
-        elif approval.label is None:
-            found.append(
-                f"An approval to the unlabelled spender {address_link(approval.spender)} is still open: "
-                f"{_approval_amount(approval)}."
-            )
+        if approval.unlimited or approval.label is None:
+            found.append(_approval_line(approval))
     trade = summary.trade
     if trade is not None and trade.adverse and abs(trade.gap) > ISSUER_PRICE_TOLERANCE:
         side = "Redemption" if trade.redeemed else "Subscription"
@@ -924,26 +917,24 @@ def concerns(summary: RouterSummary) -> list[str]:
             f"Cash moved with the farm but the escrow book did not follow: "
             f"{usd(summary.farm_usd)} of cash against a book change of {usd(summary.book_change)}."
         )
-    for flow in summary.unpriced:
-        if _unpriced_concern(flow):
-            found.append(f"{flow.token.label()} has no price. It moved {_unpriced_size(flow)}.")
+    if any(_unpriced_concern(flow) for flow in summary.unpriced):
+        found.append(verdict(summary))
     return found
 
 
-def _unpriced_size(flow: TokenFlow) -> str:
-    """Describe what an unvalued token did, leg by leg, since it cannot be summed."""
-    legs = []
-    for raw, where in (
-        (-flow.outside_sent_raw, "with outside counterparties"),
-        (flow.outside_received_raw, "with outside counterparties"),
-        (flow.farm_raw, "with the farm"),
-    ):
-        if not raw:
-            continue
-        amount = flow.token.amount(raw)
-        size = quantity(abs(amount)) if amount is not None else f"{abs(raw):,} raw units"
-        legs.append(f"{size} {'in' if raw > 0 else 'out'} {where}")
-    return " and ".join(legs)
+def _recipient_line(address: str, label: str | None) -> str:
+    """Show the recipient, highlighting a destination that needs review."""
+    if label is None:
+        return f"Review destination: {address_link(address)}"
+    return f"To: {label} {address_link(address)}"
+
+
+def _approval_line(approval: OutstandingApproval) -> str:
+    """Show an open approval once, with its spender's name when available."""
+    spender = address_link(approval.spender)
+    if approval.label:
+        spender = f"{approval.label} {spender}"
+    return f"Approval still open: {_approval_amount(approval)} to {spender}."
 
 
 def _approval_amount(approval: OutstandingApproval) -> str:
@@ -969,7 +960,7 @@ def _venue(summary: RouterSummary) -> tuple[str | None, str]:
     for address, label in summary.recipients:
         if label and label not in ("the router itself", "its own farm"):
             return address, label
-    return None, "an unlabelled counterparty"
+    return None, ""
 
 
 def _stable_swap(summary: RouterSummary) -> tuple[RouterToken, Decimal, RouterToken, Decimal] | None:
@@ -1028,10 +1019,7 @@ def headline(summary: RouterSummary) -> str:
     if summary.farm_usd > 0:
         return "cash drawn from the farm"
     if _only_sent(summary):
-        if not summary.has_unlabelled_recipient:
-            return "tokens sent out"
-        size = "transfer" if summary.unlabelled_material else "small transfer"
-        return f"{size} to an unlabelled address"
+        return "transfer"
     if summary.approvals:
         return "approval left open"
     return "router transaction"
@@ -1044,22 +1032,24 @@ def _story_lines(summary: RouterSummary) -> tuple[list[str], set[str]]:
     trade = summary.trade
     swap = _stable_swap(summary)
     venue_address, venue = _venue(summary)
+    via = f" via {venue}" if venue else ""
     if trade is not None:
         verb = "Redeemed" if trade.redeemed else "Subscribed"
         preposition = "for" if trade.redeemed else "with"
         lines.append(
-            f"{verb} {quantity(trade.tokens)} {trade.token.label()} {preposition} {_amounts(trade.cash)} via {venue}."
+            f"{verb} {quantity(trade.tokens)} {trade.token.label()} {preposition} {_amounts(trade.cash)}{via}."
         )
-        lines.append(
-            f"Price {quantity(trade.realised)} per token; issuer price {quantity(trade.issuer)} "
-            f"({percent(trade.gap)} difference)."
-        )
+        if abs(trade.gap) > ISSUER_PRICE_TOLERANCE and not trade.adverse:
+            lines.append(
+                f"Price {quantity(trade.realised)} per token, issuer price {quantity(trade.issuer)} "
+                f"({percent(trade.gap)} difference)."
+            )
     elif swap is not None:
         spent, out, gained, back = swap
         par = " at par" if quantity(out) == quantity(back) else ""
-        lines.append(f"Swapped {quantity(out)} {spent.label()} for {quantity(back)} {gained.label()}{par} via {venue}.")
-    elif summary.unpriced or not _only_sent(summary):
-        # A priced, one-way send is already the verdict line.
+        lines.append(f"Swapped {quantity(out)} {spent.label()} for {quantity(back)} {gained.label()}{par}{via}.")
+    elif summary.unpriced or (summary.gross_outside_usd and summary.returned_usd):
+        # A priced, one-way transfer is already the verdict line.
         lines.extend(_flow_lines(summary.flows))
 
     if trade is not None or swap is not None:
@@ -1077,13 +1067,10 @@ def _story_lines(summary: RouterSummary) -> tuple[list[str], set[str]]:
 
 
 def _book_line(summary: RouterSummary) -> str:
-    """State the escrow book, and whether it moved with the cash."""
+    """Show the escrow book's value before and after the transaction."""
     if not summary.book_change:
-        return f"Escrow book unchanged at {usd(summary.book_after)}."
-    tail = "."
-    if summary.farm_usd and abs(summary.book_change - summary.farm_usd) <= summary.farm_tolerance_usd:
-        tail = ", matching the cash moved with the farm."
-    return f"Escrow book {usd(summary.book_before)} → {usd(summary.book_after)}{tail}"
+        return f"Escrow book: {usd(summary.book_after)} (unchanged)."
+    return f"Escrow book: {usd(summary.book_before)} → {usd(summary.book_after)}."
 
 
 def summary_message(summary: RouterSummary, found: list[str]) -> str:
@@ -1091,41 +1078,51 @@ def summary_message(summary: RouterSummary, found: list[str]) -> str:
 
     Args:
         summary: The transaction's net position change.
-        found: The reasons it pages, from :func:`concerns`. Empty keeps it silent.
+        found: The reasons for HIGH severity, from :func:`concerns`.
 
     Returns:
-        The alert text: whether value left, then what moved, then the links needed
-        to check it. The value concern is the verdict itself, so it is not repeated.
+        The net flow, remaining position, other material details and links.
     """
-    lines = [f"*Infinifi {escape_markdown(summary.name)}: {headline(summary)}*", "", verdict(summary)]
-    lost = value_lost(summary)
-    lines.extend(reason for reason in found if reason != lost)
-    lines.append("")
+    outcome = verdict(summary)
+    lines = [f"*Infinifi {escape_markdown(summary.name)}: {headline(summary)}*", "", outcome]
     story, described = _story_lines(summary)
-    lines.extend(story)
-    lines.append(_book_line(summary))
+    approval_lines = [_approval_line(approval) for approval in summary.approvals]
+    recipient_lines = [
+        _recipient_line(address, label) for address, label in summary.recipients if address not in described
+    ]
 
+    displayed_prices: set[str] = set()
     for token, left in summary.remaining:
-        value = token.price * left if token.price is not None else None
-        priced = f", about {usd(value)}" if value is not None else ""
-        lines.append(f"Left in escrow: {quantity(left)} {token.label()}{priced}.")
-    for approval in summary.approvals:
-        lines.append(
-            f"Approval still open: {_approval_amount(approval)} to "
-            f"{approval.label or 'an unlabelled spender'} {address_link(approval.spender)}."
-        )
+        position = f"{quantity(left)} {token.label()}"
+        if token.price is not None:
+            if token.basis:
+                position += f", {token.basis} {usd(token.price)}"
+                displayed_prices.add(token.address)
+            lines.append(f"Remaining position: ≈{usd(token.price * left)} ({position}).")
+        else:
+            lines.append(f"Remaining position: {position} (USD value unknown).")
+    if summary.book_change or not any(token.price is not None for token, _left in summary.remaining):
+        lines.append(_book_line(summary))
 
     # Keep every recipient identifiable, including known venues that the prose
-    # did not name.
-    for address, label in summary.recipients:
-        if address not in described:
-            lines.append(f"To: {label or 'unlabelled'} {address_link(address)}")
+    # did not name. The verdict, approvals and destinations already explain
+    # their corresponding concerns.
+    rendered = {outcome, value_lost(summary), *approval_lines, *recipient_lines}
+    lines.extend(reason for reason in found if reason not in rendered)
+    lines.extend(story)
+    lines.extend(approval_lines)
+    lines.extend(recipient_lines)
     tokens = {flow.token.address: flow.token for flow in summary.flows}
     tokens.update({approval.token.address: approval.token for approval in summary.approvals})
     for token in tokens.values():
-        if checksum(token.address) not in STABLE_PRICES and issuer_check_for(token.address) is None:
+        if (
+            checksum(token.address) not in STABLE_PRICES
+            and issuer_check_for(token.address) is None
+            and token.address not in displayed_prices
+        ):
             lines.append(f"Token: {token.footer()}")
-    lines.append(f"Router: {address_link(summary.escrow)}")
+    if summary.name == "Escrow":
+        lines.append(f"Router: {address_link(summary.escrow)}")
     lines.append(f"Transaction: {tx_link(summary.transaction)}")
     return "\n".join(lines)
 

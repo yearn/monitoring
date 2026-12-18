@@ -174,7 +174,7 @@ def test_siusd_pause_is_not_replayed_as_the_loss_waterfall(monkeypatch) -> None:
     [
         ([], False, "LOW", True, "ℹ️"),
         ([], True, "MEDIUM", False, "⚠️"),
-        (["Tokens went to an unlabelled address."], True, "HIGH", False, "🚨"),
+        (["Review destination: address"], True, "HIGH", False, "🚨"),
     ],
 )
 def test_router_custody_severity_follows_the_outcome(

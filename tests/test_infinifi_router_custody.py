@@ -216,17 +216,16 @@ def test_tinlake_redemption_states_the_price_and_stays_silent(precision: int) ->
     lines = alert.message.splitlines()
     assert lines[0] == "*Infinifi New Silver 2: redemption at issuer price*"
     assert "Redeemed 2,138,580 NS2DRP for 2,999,996.035512 DAI via Tinlake New Silver 2 senior tranche." in lines
-    assert "Price 1.402798 per token; issuer price 1.402798 (0.00% difference)." in lines
-    assert "Escrow book unchanged at $4,288,572.73." in lines
-    assert "Left in escrow: 919,638.551156 NS2DRP, about $1,290,067.24." in lines
+    assert not any(line.startswith(("Price ", "Escrow book")) for line in lines)
+    assert lines[3] == "Remaining position: ≈$1,290,067.24 (919,638.551156 NS2DRP)."
     # The approval was spent in the same transaction, so nothing is outstanding.
     assert "Approval still open" not in alert.message
     # The first thing a reader needs: did value leave.
-    assert lines[2] == "No value lost: $2,999,996.04 went out and $2,999,996.04 came back."
+    assert lines[2] == "Net change: $0.00 ($2,999,996.04 out and back)."
     # A known venue and a watched position token are named, not linked again.
     assert f"https://etherscan.io/address/{TRANCHE}" not in alert.message
     assert not any(line.startswith(("To:", "Token:", "Farm:")) for line in lines)
-    assert lines[-2].startswith("Router: ") and lines[-1].startswith("Transaction: ")
+    assert lines[-1].startswith("Transaction: ")
 
 
 def test_cash_returned_to_the_farm_matches_the_book() -> None:
@@ -239,7 +238,7 @@ def test_cash_returned_to_the_farm_matches_the_book() -> None:
     assert lines[0] == "*Infinifi New Silver 2: cash returned to the farm*"
     assert "Swapped 3,002,266.982897 DAI for 3,002,266.982897 USDC at par via Sky LitePSM." in lines
     assert "Returned $3,002,266.98 of cash to the farm." in lines
-    assert "Escrow book $4,288,572.73 → $1,286,305.75, matching the cash moved with the farm." in lines
+    assert "Escrow book: $4,288,572.73 → $1,286,305.75." in lines
     # 39042293135 wei of DAI is worth nothing, so the leftover allowance is not reported.
     assert "Approval still open" not in alert.message
 
@@ -265,7 +264,9 @@ def test_tokens_to_an_unlabelled_address_page() -> None:
 
     assert alert is not None
     assert alert.severity == AlertSeverity.HIGH
-    assert f"Tokens went to an unlabelled address: [{STRANGER}]" in alert.message
+    assert f"Review destination: [{STRANGER}]" in alert.message
+    assert alert.message.count(f"[{STRANGER}]") == 1
+    assert "unlabelled" not in alert.message
     assert alert.dispatch is False
 
 
@@ -291,11 +292,13 @@ def test_approvals_still_open_at_the_end_of_the_block(spender: str, remaining: i
     assert alert is not None
     assert (alert.severity == AlertSeverity.HIGH) == pages
     if remaining:
-        assert "Approval still open" in alert.message
+        assert alert.message.count("Approval still open") == 1
+        assert f"[{spender}]" in alert.message
     else:
         assert "Approval still open" not in alert.message
     if remaining == custody.MAX_ALLOWANCE:
-        assert "An unlimited DAI approval" in alert.message
+        assert "Approval still open: unlimited DAI" in alert.message
+    assert "unlabelled" not in alert.message
 
 
 def test_redemption_below_the_issuer_price_pages() -> None:
@@ -328,6 +331,7 @@ def test_a_redemption_above_the_issuer_price_is_not_a_concern() -> None:
     assert alert is not None
     assert alert.severity == AlertSeverity.LOW
     assert alert.message.splitlines()[0] == "*Infinifi New Silver 2: redemption above issuer price*"
+    assert alert.message.splitlines()[2].startswith("Net inflow: $149,999.80")
 
 
 def test_cash_out_without_a_matching_book_change_pages() -> None:
@@ -352,10 +356,10 @@ def test_value_that_leaves_with_nothing_back_pages() -> None:
     assert alert is not None
     assert alert.severity == AlertSeverity.HIGH
     lines = alert.message.splitlines()
-    assert lines[0] == "*Infinifi New Silver 2: tokens sent out*"
-    assert lines[2].startswith("2,138,580 NS2DRP ($2,999,996.04) left the router and nothing came back.")
+    assert lines[0] == "*Infinifi New Silver 2: transfer*"
+    assert lines[2].startswith("Net outflow: $2,999,996.04 (2,138,580 NS2DRP")
     # The verdict is the concern, so it is stated once.
-    assert alert.message.count("left the router") == 1
+    assert alert.message.count("Net outflow:") == 1
     assert f"To: Tinlake New Silver 2 senior tranche [{TRANCHE}]" in alert.message
 
 
@@ -369,7 +373,7 @@ def test_a_loss_within_the_tolerance_is_still_described_as_a_loss() -> None:
 
     assert alert is not None
     assert alert.severity == AlertSeverity.LOW
-    assert alert.message.splitlines()[2] == "$14,999.00 lost: $3,000,000.00 went out and only $2,985,001.00 came back."
+    assert alert.message.splitlines()[2] == "Net outflow: $14,999.00 ($3,000,000.00 out, $2,985,001.00 in)."
 
 
 def test_same_token_return_is_reported_without_widening_the_loss_tolerance() -> None:
@@ -382,7 +386,7 @@ def test_same_token_return_is_reported_without_widening_the_loss_tolerance() -> 
 
     assert alert is not None
     assert alert.severity == AlertSeverity.HIGH
-    assert alert.message.splitlines()[2] == "$2,000.00 lost: $10,000,000.00 went out and only $9,998,000.00 came back."
+    assert alert.message.splitlines()[2] == "Net outflow: $2,000.00 ($10,000,000.00 out, $9,998,000.00 in)."
 
 
 def test_every_known_recipient_is_identified_even_when_only_one_venue_is_in_the_story() -> None:
@@ -417,8 +421,8 @@ def test_an_unpriced_token_pages_above_dust(amount: int, pages: bool) -> None:
 
     assert alert is not None
     assert (alert.severity == AlertSeverity.HIGH) == pages
-    assert "has no price" in alert.message
-    assert "Value unknown" in alert.message
+    assert alert.message.count("Net value unknown (no price for WHO).") == 1
+    assert alert.message.count("Received ") == 1
 
 
 PALPHA = custody.checksum("0xC3AaCb558aFB635307B66FDb405188138576fc4c")
@@ -445,18 +449,14 @@ def test_a_test_sized_transfer_to_an_unlabelled_address_notifies_at_medium() -> 
     assert alert is not None
     assert alert.severity == AlertSeverity.MEDIUM
     lines = alert.message.splitlines()
-    assert lines[0] == "*Infinifi New Silver 2: small transfer to an unlabelled address*"
-    assert lines[2] == (
-        "1 pALPHA ($1.09) left the router and nothing came back. That is less than 0.01% of the router's pALPHA."
-    )
-    assert "Escrow book unchanged at $1,002,943.11." in lines
-    assert "Left in escrow: 968,554.29 pALPHA, about $1,050,912.40." in lines
-    assert f"To: unlabelled [{STRANGER}](https://etherscan.io/address/{STRANGER})" in lines
-    assert any(line.startswith("Token: pALPHA ") and line.endswith("its vault share price ($1.09)") for line in lines)
-    # Nothing is said twice, and nothing is unpriced.
-    assert "Tokens went to an unlabelled address" not in alert.message
-    assert "Sent 1 pALPHA" not in alert.message
-    assert "has no price" not in alert.message
+    assert lines == [
+        "*Infinifi New Silver 2: transfer*",
+        "",
+        "Net outflow: $1.09 (1 pALPHA, <0.01% of position).",
+        "Remaining position: ≈$1,050,912.40 (968,554.29 pALPHA, vault share price $1.09).",
+        f"Review destination: [{STRANGER}](https://etherscan.io/address/{STRANGER})",
+        f"Transaction: {custody.tx_link(custody.transaction_hash(_log('CallSuccess', REDEEM_BLOCK)))}",
+    ]
 
 
 def test_repeated_below_floor_transfers_each_notify() -> None:
@@ -468,7 +468,16 @@ def test_repeated_below_floor_transfers_each_notify() -> None:
 
         assert alert is not None
         assert alert.severity == AlertSeverity.MEDIUM
-        assert "900 pALPHA ($976.53) left the router" in alert.message
+        assert "Net outflow: $976.53 (900 pALPHA" in alert.message
+
+
+def test_an_unnamed_router_keeps_its_address_link(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An escrow without a name remains identifiable by its full address."""
+    monkeypatch.setattr(custody, "router_name", lambda _address: "Escrow")
+    alert = _alert(_palpha_chain(10**6), _log("CallSuccess", REDEEM_BLOCK))
+
+    assert alert is not None
+    assert f"Router: [{ROUTER}](https://etherscan.io/address/{ROUTER})" in alert.message
 
 
 def test_a_material_transfer_to_an_unlabelled_address_pages() -> None:
@@ -478,9 +487,11 @@ def test_a_material_transfer_to_an_unlabelled_address_pages() -> None:
     assert alert is not None
     assert alert.severity == AlertSeverity.HIGH
     lines = alert.message.splitlines()
-    assert lines[0] == "*Infinifi New Silver 2: transfer to an unlabelled address*"
-    assert lines[2].startswith("2,000 pALPHA ($2,170.06) left the router and nothing came back.")
-    assert f"Tokens went to an unlabelled address: [{STRANGER}]" in alert.message
+    assert lines[0] == "*Infinifi New Silver 2: transfer*"
+    assert lines[2].startswith("Net outflow: $2,170.06 (2,000 pALPHA")
+    assert f"Review destination: [{STRANGER}]" in alert.message
+    assert alert.message.count(f"[{STRANGER}]") == 1
+    assert "unlabelled" not in alert.message
 
 
 @pytest.mark.parametrize("asset", [STRANGER, DAI])
@@ -493,8 +504,8 @@ def test_a_vault_over_an_unexpected_asset_stays_unpriced(asset: str) -> None:
 
     assert alert is not None
     assert alert.severity == AlertSeverity.HIGH
-    assert alert.message.splitlines()[2] == "Value unknown: pALPHA has no price, so this cannot be sized in dollars."
-    assert "valued at" not in alert.message
+    assert alert.message.splitlines()[2] == "Net value unknown (no price for pALPHA)."
+    assert "vault share price:" not in alert.message
 
 
 def test_an_untrusted_vault_cannot_offset_a_real_outflow() -> None:
@@ -509,9 +520,9 @@ def test_an_untrusted_vault_cannot_offset_a_real_outflow() -> None:
 
     assert alert is not None
     assert alert.severity == AlertSeverity.HIGH
-    assert alert.message.splitlines()[2].startswith("Value unknown: FAKE has no price")
-    assert "$2,999,996.04 lost on priced flows" in alert.message
-    assert "valued at its vault share price" not in alert.message
+    assert alert.message.splitlines()[2].startswith("Net value unknown (no price for FAKE).")
+    assert "Priced net outflow: $2,999,996.04" in alert.message
+    assert "vault share price:" not in alert.message
 
 
 def test_an_unpriced_fractional_send_reports_the_amount_and_unknown_value() -> None:
@@ -523,7 +534,7 @@ def test_an_unpriced_fractional_send_reports_the_amount_and_unknown_value() -> N
 
     assert alert is not None
     assert alert.severity == AlertSeverity.HIGH
-    assert alert.message.splitlines()[2].startswith("Value unknown: pALPHA has no price")
+    assert alert.message.splitlines()[2].startswith("Net value unknown (no price for pALPHA).")
     assert "Sent 0.1 pALPHA." in alert.message
 
 
@@ -538,8 +549,8 @@ def test_unpriced_dust_does_not_hide_the_known_part_of_a_loss() -> None:
 
     assert alert is not None
     assert alert.severity == AlertSeverity.LOW
-    assert "Value unknown: WHO has no price" in alert.message.splitlines()[2]
-    assert "$500.00 lost on priced flows" in alert.message.splitlines()[2]
+    assert "Net value unknown (no price for WHO)." in alert.message.splitlines()[2]
+    assert "Priced net outflow: $500.00" in alert.message.splitlines()[2]
     assert "Received 0.1 WHO." in alert.message
 
 
@@ -553,8 +564,8 @@ def test_a_failed_optional_balance_read_still_reports_the_loss(error: Exception)
 
     assert alert is not None
     assert alert.severity == AlertSeverity.HIGH
-    assert "2,000 pALPHA ($2,170.06) left the router" in alert.message
-    assert "Left in escrow:" not in alert.message
+    assert "Net outflow: $2,170.06 (2,000 pALPHA)." in alert.message
+    assert "Remaining position:" not in alert.message
 
 
 @pytest.mark.parametrize("failing_read", ["decimals", "asset", "convertToAssets", "balanceOf"])
@@ -673,6 +684,6 @@ def test_an_unpriced_token_that_nets_to_zero_still_pages() -> None:
 
     assert alert is not None
     assert alert.severity == AlertSeverity.HIGH
-    assert "jsUSDC has no price." in alert.message
-    assert "1,000 out with outside counterparties" in alert.message
-    assert "1,000 in with the farm" in alert.message
+    assert "Net value unknown (no price for jsUSDC)." in alert.message
+    assert "Sent 1,000 jsUSDC." in alert.message
+    assert "1,000 jsUSDC in from the farm." in alert.message
