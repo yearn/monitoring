@@ -130,6 +130,12 @@ waterfall. Outland updates use the
 same drop and increase thresholds as the scheduled monitor. Reconciled reorgs can issue
 a correction for a previously delivered alert.
 
+Routine event receipts, including bursts, are recorded in the subscriber's
+logs and inbox without Telegram notifications. Telegram delivers evaluated risk
+alerts according to the live delivery mode. With subscriber diagnostics enabled, WebSocket misses and outages,
+stalled heads, reconciliation failures and recoveries, indexed row changes, and
+daily coverage reports continue to be sent.
+
 [yearn-envio#79](https://github.com/yearn/yearn-envio/pull/79) indexes the events from mainnet block 26594127. Add `infinifi` to `EVENT_SUBSCRIBER_STREAMS`.
 The default delivery mode is `shadow`, which sends to the internal errors chat when
 configured. `observe` records decisions only. Compare the live and scheduled results

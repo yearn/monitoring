@@ -167,7 +167,7 @@ protocols:
 
   infinifi:
     display_name: "Infinifi"
-    description: "Infinifi iUSD reserves, backing, and farm monitoring"
+    description: "Infinifi iUSD reserves, backing, and farm monitoring. Live event receipts are recorded, with Telegram notifications for evaluated risks and subscriber diagnostics"
     cadence: "Hourly; issuer prices daily"
     tasks:
       - protocols/infinifi/main.py

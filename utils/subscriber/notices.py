@@ -3,7 +3,7 @@
 The worker calls these hooks at the points where things happen; this class turns
 them into deduplicated notices on a ``Notifier``:
 
-- every newly observed event once, at first sighting (bursts are summarized or suppressed per stream);
+- new events at first sighting, when enabled for the stream (bursts are summarized or suppressed per stream);
 - HTTP finding events first while the WebSocket was connected (a WS miss);
 - changed, removed, or restored rows (reorgs);
 - WebSocket down for longer than a threshold, and its recovery;
@@ -120,11 +120,13 @@ class PilotNotices:
         return [row["event_id"] for row in rows if row["block_timestamp"] >= int(baseline)]
 
     async def new_events(self, source: str, event_ids: list[str] | tuple[str, ...]) -> None:
-        """Post event notices, summarizing or suppressing bursts according to the stream.
+        """Post first-seen notices when enabled, following the stream's burst policy.
 
         Events from blocks before the baseline are skipped: the first snapshot of a
         fresh pilot holds the newest historical events, which are not news.
         """
+        if not self.stream.announce_new_events:
+            return
         event_ids = await self._announceable(event_ids)
         if not event_ids:
             return
@@ -143,8 +145,8 @@ class PilotNotices:
     def snapshot_changes(self, changed_ids: list[str] | tuple[str, ...]) -> None:
         """Post one notice per chain for rows a WebSocket snapshot showed changed or restored.
 
-        Changes follow the event notices, so whoever saw an event announced also
-        sees that it was later rewritten.
+        Changes go to the event notifier even for streams that suppress
+        first-seen notices.
         """
         by_chain: dict[int, int] = {}
         for event_id in changed_ids:

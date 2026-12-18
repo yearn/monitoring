@@ -1,5 +1,6 @@
 """Regression tests for the InfiniFi live notification path."""
 
+import asyncio
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -12,6 +13,9 @@ from protocols.infinifi.risk_stream import INFINIFI_RISK_STREAM, infinifi_risk_s
 from protocols.timelock.event_subscriber import parse_streams
 from utils.alert import Alert, AlertSeverity
 from utils.subscriber.inbox import SOURCE_HTTP, SOURCE_WS, EventInbox
+from utils.subscriber.notices import NoticeConfig, PilotNotices
+from utils.subscriber.notifier import Notifier
+from utils.subscriber.reconcile import ChainReconcileResult, ReconcileReport
 
 
 def _event(block: int, index: int, name: str = "VaultLoss") -> dict:
@@ -34,6 +38,50 @@ def test_worker_uses_registered_envio_stream_scope() -> None:
     """The live risk stream can run alongside Morpho in the existing worker."""
     assert parse_streams("morpho,infinifi") == ["morpho", "infinifi"]
     assert SIUSD.lower() in infinifi_risk_scope().addresses[1]
+
+
+@pytest.mark.parametrize("event_count", [1, 11])
+def test_infinifi_suppresses_receipt_notices_but_keeps_diagnostics(tmp_path: Path, event_count: int) -> None:
+    """First sightings stay quiet over both transports, while misses and failures are reported."""
+    inbox = EventInbox(INFINIFI_RISK_STREAM, str(tmp_path / "inbox.db"))
+    diagnostics, events, health = (MagicMock(spec=Notifier) for _ in range(3))
+    notices = PilotNotices(
+        diagnostics,
+        inbox,
+        infinifi_risk_scope().labels,
+        NoticeConfig(reconcile_failures=1),
+        now=lambda: 0.0,
+        event_notifier=events,
+        health_notifier=health,
+    )
+    ws_rows = [_event(100, i, "TotalAssetsUpdated") for i in range(event_count)]
+    http_rows = [_event(101, i, "VaultLoss") for i in range(event_count)]
+    ws_result = inbox.observe(ws_rows, SOURCE_WS, 1200.0)
+    http_result = inbox.observe(http_rows, SOURCE_HTTP, 1200.0)
+
+    asyncio.run(notices.new_events(SOURCE_WS, ws_result.new_ids))
+    asyncio.run(
+        notices.reconcile(
+            ReconcileReport(
+                started_at=0,
+                chains=[ChainReconcileResult(chain_id=1, new=event_count, new_ids=list(http_result.new_ids))],
+            ),
+            ws_expected=True,
+        )
+    )
+
+    events.post.assert_not_called()
+    diagnostics.post.assert_called_once()
+    assert diagnostics.post.call_args.args[0].startswith(f"⚠️ WS miss: HTTP reconciliation found {event_count} event(s)")
+    assert len(inbox.events_since(0)) == 2 * event_count
+
+    notices.snapshot_changes([ws_rows[0]["id"]])
+    assert events.post.call_args.args[0].startswith("🔀 Indexed InfiniFi risk events changed")
+    notices.ws_disconnected(0.0, "closed")
+    notices.check_ws(300.0)
+    notices.stall_changed(1, True, 100, 1000.0)
+    asyncio.run(notices.reconcile(ReconcileReport(started_at=0, error="HTTP unavailable"), True))
+    assert [call.args[0].split(" ", 1)[0] for call in health.post.call_args_list] == ["🔌", "🐢", "❌"]
 
 
 def test_retry_restart_grouping_and_reorg(tmp_path: Path, monkeypatch) -> None:
