@@ -170,13 +170,17 @@ def test_siusd_pause_is_not_replayed_as_the_loss_waterfall(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("concerns", "severity", "silent"),
-    [([], "LOW", True), (["Tokens went to an unlabelled address."], "HIGH", False)],
+    ("concerns", "unlabelled", "severity", "silent", "emoji"),
+    [
+        ([], False, "LOW", True, "ℹ️"),
+        ([], True, "MEDIUM", False, "⚠️"),
+        (["Review destination: address"], True, "HIGH", False, "🚨"),
+    ],
 )
 def test_router_custody_severity_follows_the_outcome(
-    monkeypatch: pytest.MonkeyPatch, concerns: list[str], severity: str, silent: bool
+    monkeypatch: pytest.MonkeyPatch, concerns: list[str], unlabelled: bool, severity: str, silent: bool, emoji: str
 ) -> None:
-    """A conserved move is a silent record; an unexplained one pages. Neither doubles its emoji."""
+    """Conserved moves are silent, while all unknown-recipient transfers notify."""
     event = _event(100, 4, "CallSuccess")
     client = MagicMock()
     client.eth.get_transaction_receipt.return_value = {"blockHash": bytes.fromhex(f"{100:064x}"), "logs": []}
@@ -185,6 +189,7 @@ def test_router_custody_severity_follows_the_outcome(
     monkeypatch.setattr("protocols.infinifi.live_risk.indexed_log", lambda *_args: log)
     summary = MagicMock()
     summary.moved = True
+    summary.has_unlabelled_recipient = unlabelled
     monkeypatch.setattr("protocols.infinifi.custody.summarize", lambda *_args: summary)
     monkeypatch.setattr("protocols.infinifi.custody.concerns", lambda _summary: concerns)
     monkeypatch.setattr(
@@ -198,10 +203,10 @@ def test_router_custody_severity_follows_the_outcome(
     assert alert is not None
     assert _publish(alert, "production")
     message, channel, sent_silent, _plain_text = telegram.call_args.args
-    emoji = "ℹ️" if severity == "LOW" else "🚨"
     assert message.splitlines()[0] == f"{emoji} *Infinifi New Silver 2: x*"
-    assert "⚠️" not in message
-    assert message.endswith("Observed at block inclusion. Finality pending.")
+    # A live alert reads the same as a finalized one; a reorg sends its own correction.
+    assert "Finality pending" not in message
+    assert message.endswith("body")
     assert channel == "infinifi"
     assert sent_silent is silent
     assert telegram.call_args.kwargs["severity"] == severity
