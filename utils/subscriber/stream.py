@@ -50,6 +50,9 @@ class EventStream:
     describe: Callable[[dict[str, Any]], list[str]] | None = field(default=None, compare=False)
     # Whether batches above the notice limit post an event-id summary or stay quiet.
     summarize_event_bursts: bool = True
+    # Whether newly observed events get a Telegram notice. Off for every stream: receipts
+    # are logged and kept in the inbox, and Telegram carries alerts and diagnostics only.
+    announce_new_events: bool = False
 
     def table(self, name: str) -> str:
         """Return this stream's SQLite table called ``name`` (events, changes, checkpoints, log, status)."""

@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,6 +10,7 @@ import pytest
 
 from protocols.morpho.governance_stream import MORPHO_GOVERNANCE_STREAM
 from protocols.timelock.event_stream import TIMELOCK_STREAM
+from protocols.timelock.event_subscriber import STREAMS
 from protocols.timelock.timelock_alerts import TimelockConfig
 from tests.timelock_subscriber_fakes import TIMELOCK, FakeEnvio, FakeWSServer, make_event, make_morpho_event
 from utils.subscriber.inbox import SOURCE_HTTP, SOURCE_WS, EventInbox
@@ -27,6 +29,10 @@ from utils.subscriber.reconcile import ChainReconcileResult, ReconcileConfig, Re
 from utils.subscriber.stream import EventStream
 from utils.subscriber.worker import Worker, WorkerConfig
 
+# Registered streams post no first-seen notices; these copies exercise the opt-in path.
+ANNOUNCED_TIMELOCK = replace(TIMELOCK_STREAM, announce_new_events=True)
+ANNOUNCED_MORPHO = replace(MORPHO_GOVERNANCE_STREAM, announce_new_events=True)
+
 TIMELOCKS = {(TIMELOCK, 1): TimelockConfig(TIMELOCK, 1, "YEARN_TIMELOCK", "Yearn TimelockController")}
 SCOPE = {1: {TIMELOCK}, 8453: {TIMELOCK}}
 
@@ -44,7 +50,7 @@ class RecordingNotifier(Notifier):
 
 @pytest.fixture
 def inbox(tmp_path: Path) -> EventInbox:
-    return EventInbox(TIMELOCK_STREAM, str(tmp_path / "sub.db"))
+    return EventInbox(ANNOUNCED_TIMELOCK, str(tmp_path / "sub.db"))
 
 
 @pytest.fixture
@@ -207,6 +213,26 @@ def test_health_notice_falls_back_to_the_errors_chat() -> None:
 # ── notice policy ──────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("source", [SOURCE_WS, SOURCE_HTTP])
+def test_registered_streams_log_first_sightings_without_telegram(tmp_path: Path, source: str) -> None:
+    """Receipts stay in the inbox; Telegram gets the WS miss and change notices, not the event itself."""
+    assert not any(stream.announce_new_events for stream, _scope in STREAMS.values())
+    inbox = EventInbox(TIMELOCK_STREAM, str(tmp_path / "quiet.db"))
+    diagnostics, events = RecordingNotifier(), RecordingNotifier()
+    notices = PilotNotices(diagnostics, inbox, TIMELOCKS, now=lambda: 0.0, event_notifier=events)
+    inbox.observe([make_event(1, 10)], source, 1_700_000_100.0)
+
+    asyncio.run(notices.new_events(source, ["1_10_0"]))
+    report = ReconcileReport(
+        started_at=0, chains=[ChainReconcileResult(chain_id=1, new=1, new_ids=["1_10_0"], changed=1)]
+    )
+    asyncio.run(notices.reconcile(report, ws_expected=True))
+
+    assert [text.split(" ", 1)[0] for text in events.posted] == ["🔀"]
+    assert [text.split(" ", 1)[0] for text in diagnostics.posted] == ["⚠️"]
+    assert [row["event_id"] for row in inbox.events_since(0)] == ["1_10_0"]
+
+
 def test_new_event_notice_has_full_address_links_and_transport(notices: PilotNotices, inbox: EventInbox) -> None:
     event = make_event(1, 26_249_234, 585, ts=1_700_000_000, eventName="CallScheduled")
     inbox.observe([event], SOURCE_WS, 1_700_000_004.2)
@@ -219,16 +245,16 @@ def test_new_event_notice_has_full_address_links_and_transport(notices: PilotNot
     assert f"Operation ID: {event['operationId']}" in text
 
 
-@pytest.mark.parametrize("stream", [TIMELOCK_STREAM, MORPHO_GOVERNANCE_STREAM])
+@pytest.mark.parametrize("stream", [ANNOUNCED_TIMELOCK, ANNOUNCED_MORPHO])
 @pytest.mark.parametrize("source", [SOURCE_WS, SOURCE_HTTP])
 def test_event_burst_notice_policy(tmp_path: Path, stream: EventStream, source: str) -> None:
     inbox = EventInbox(stream, str(tmp_path / "burst.db"))
     notices = PilotNotices(RecordingNotifier(), inbox, {}, NoticeConfig(max_event_notices=3), now=lambda: 0.0)
     ids = [f"1_{b}_0" for b in range(5)] + ["8453_7_0"]
-    make = make_event if stream is TIMELOCK_STREAM else make_morpho_event
+    make = make_event if stream is ANNOUNCED_TIMELOCK else make_morpho_event
     inbox.observe([*(make(1, b) for b in range(5)), make(8453, 7)], source, 1.0)
     asyncio.run(notices.new_events(source, ids))
-    if stream is TIMELOCK_STREAM:
+    if stream is ANNOUNCED_TIMELOCK:
         assert _posted(notices) == []
     else:
         assert _posted(notices) == [
@@ -236,7 +262,7 @@ def test_event_burst_notice_policy(tmp_path: Path, stream: EventStream, source: 
             f"🛰️ 1 new Morpho governance events on Base via {source.upper()}: 8453_7_0",
         ]
     assert {row["event_id"] for row in inbox.events_since(0)} == set(ids)
-    if stream is TIMELOCK_STREAM and source == SOURCE_HTTP:
+    if stream is ANNOUNCED_TIMELOCK and source == SOURCE_HTTP:
         report = ReconcileReport(
             started_at=0,
             chains=[ChainReconcileResult(chain_id=1, new=5, new_ids=ids[:5])],
@@ -386,7 +412,7 @@ def test_worker_posts_each_event_once_and_ws_outage_notices(tmp_path: Path) -> N
         await server.start()
         sent: list[str] = []
         events: list[str] = []
-        inbox = EventInbox(TIMELOCK_STREAM, str(tmp_path / "sub.db"))
+        inbox = EventInbox(ANNOUNCED_TIMELOCK, str(tmp_path / "sub.db"))
         notices = PilotNotices(
             Notifier(send=sent.append, min_interval=0),
             inbox,
@@ -465,7 +491,7 @@ def test_baseline_is_persisted_across_restarts(inbox: EventInbox) -> None:
 
 def test_fresh_pilot_stays_quiet_about_history_and_restart_announces_downtime_events(tmp_path: Path) -> None:
     async def run_for(envio: FakeEnvio, server: FakeWSServer, path: str, sent: list[str], body) -> None:  # noqa: ANN001
-        inbox = EventInbox(TIMELOCK_STREAM, path)
+        inbox = EventInbox(ANNOUNCED_TIMELOCK, path)
         notices = PilotNotices(Notifier(send=sent.append, min_interval=0), inbox, TIMELOCKS)
         config = WorkerConfig(reconcile_interval=60, heartbeat_interval=0.05, reconcile=ReconcileConfig())
         worker = Worker(envio.post, server.url, inbox, SCOPE, config, notices=notices)
