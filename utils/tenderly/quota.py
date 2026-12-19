@@ -171,7 +171,9 @@ def _process(account: str, check: QuotaCheck) -> None:
             store.state_set(STATE_NAMESPACE, state_key, str(int(check.level)))
         if reminder_due(reminder_key, SEVERITY) and _send(account, check, reminder=True):
             mark_alert_sent(reminder_key)
-    elif saved and check.projected < check.quota * RECOVERY_RATIO:
+    elif saved and (saved != QuotaLevel.PROJECTED or check.projected < check.quota * RECOVERY_RATIO):
+        # Only a projection warning uses hysteresis. Actual-usage thresholds can
+        # clear after a quota increase even with projected usage near the limit.
         store.state_set(STATE_NAMESPACE, state_key, "0")
 
 
