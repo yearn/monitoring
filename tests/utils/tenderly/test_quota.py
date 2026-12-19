@@ -161,6 +161,17 @@ def test_projection_near_the_limit_does_not_flap(monitor: Monitor) -> None:
     assert monitor.run(1_000, per_day=101) == 1
 
 
+@pytest.mark.parametrize("used", [2_500, 3_200])
+def test_raised_quota_rearms_projection(monitor: Monitor, monkeypatch: pytest.MonkeyPatch, used: float) -> None:
+    """Clearing an actual-usage breach re-arms projection alerts even near the new quota."""
+    assert monitor.run(used, per_day=0) == 1
+    monkeypatch.setenv("TENDERLY_MONTHLY_TU_QUOTA", "6000")
+    assert monitor.run(used, per_day=(5_800 - used) / 21) == 0
+    assert monitor.run(used, per_day=(6_100 - used) / 21) == 1
+    assert quota.HEADLINES[quota.QuotaLevel.PROJECTED] in monitor.send.call_args.args[0]
+    assert monitor.mark.call_count == 2
+
+
 def test_failed_delivery_is_retried(monitor: Monitor) -> None:
     """A skipped or failed send does not latch the level."""
     monitor.send.return_value = False
