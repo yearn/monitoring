@@ -32,6 +32,7 @@ returns at most ten grouped rows across the requested period. For recent spikes 
 incomplete weekly attribution, the monitor also tries the one-day, 15-minute history
 and uses it if it accounts for more of the hour's TUs. When grouped rows still miss
 some usage, the alert reports the missing amount and labels the ranking incomplete.
+Grouped usage up to 2% above the total is accepted, because it is fetched slightly later.
 
 On first startup the monitor checkpoints the latest settled hour before requesting data. It then
 processes pending hours chronologically, advancing the checkpoint after a normal
@@ -71,9 +72,8 @@ It sends a HIGH alert when the month first reaches each of these levels:
 
 While a level lasts, the alert repeats every 24 hours (`utils/alert_reminder.py`).
 A projection alert re-arms once the projection falls below 95% of the quota. An
-actual-usage warning or exceeded alert clears when usage falls below its threshold
-after a quota increase, allowing a later projection breach to alert again. The check
-is skipped on the first day of the month. Missing previous daily or settled hourly
+actual-usage warning or exceeded alert re-arms once usage falls below 76% of the quota
+(95% of the 80% threshold), normally after a quota increase. The check is skipped on the first day of the month. Missing previous daily or settled hourly
 buckets fail it. For today, the monitor uses the larger of the daily total and the
 sum of settled hourly usage. Project breakdowns report incomplete attribution in
 the same way as spike alerts.

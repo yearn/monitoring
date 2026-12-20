@@ -29,6 +29,8 @@ BASELINE_HOURS = 24
 SPIKE_MULTIPLIER = 3
 MIN_EXTRA_TUS = 100_000
 TOP_PROJECTS = 3
+# Grouped usage is fetched after the total, so it can run slightly ahead of it.
+BREAKDOWN_TOLERANCE = 0.02
 # Alert history is served by the alerts API and the website, so it gets no usage figures.
 SPIKE_PUBLIC_MESSAGE = "Tenderly usage spike detected. Details are in the Yearn maintenance chat or Tenderly dashboard."
 
@@ -176,13 +178,15 @@ def top_projects(account: str, timespan: str, start: int, end: int, total: float
         timespan: The :func:`fetch_usage` timespan covering the window.
         start: First bucket timestamp to include.
         end: Bucket timestamp to stop before.
-        total: Organization-wide TUs in the window, the base for each share.
+        total: Organization-wide TUs in the window, the base for each share unless
+            the grouped usage is slightly ahead of it.
 
     Returns:
         A text block ending in a newline, or an empty string without a breakdown.
     """
     if total <= 0:
         return ""
+    max_reported = total * (1 + BREAKDOWN_TOLERANCE)
     try:
         totals = _project_totals(account, timespan, start, end)
         reported = math.fsum(totals.values())
@@ -192,19 +196,18 @@ def top_projects(account: str, timespan: str, start: int, end: int, total: float
             try:
                 daily_totals = _project_totals(account, "1d", start, end)
                 daily_reported = math.fsum(daily_totals.values())
-                if reported < daily_reported and (daily_reported <= total or math.isclose(daily_reported, total)):
+                if reported < daily_reported <= max_reported:
                     totals, reported = daily_totals, daily_reported
             except Exception as exc:  # noqa: BLE001 - keep the weekly breakdown on failure
                 logger.warning("Tenderly daily project breakdown unavailable: %s", type(exc).__name__)
-        if reported > total and not math.isclose(reported, total):
+        if reported > max_reported:
             return "Project breakdown differs from total usage. Check the Tenderly dashboard.\n"
         names = {str(project["id"]): str(project["slug"]) for project in _fetch(account, "projects")["projects"]}
         ranked = sorted(((tus, project) for project, tus in totals.items() if tus > 0), reverse=True)[:TOP_PROJECTS]
-        lines = [
-            f"- {names.get(project, 'unknown project')}: {tus:,.0f} ({tus / total:.0%})" for tus, project in ranked
-        ]
+        base = max(total, reported)
+        lines = [f"- {names.get(project, 'unknown project')}: {tus:,.0f} ({tus / base:.0%})" for tus, project in ranked]
         heading = "Top projects (TUs):"
-        if not math.isclose(reported, total):
+        if reported < total and not math.isclose(reported, total):
             heading = "Top reported projects (TUs; incomplete breakdown):"
             missing = total - reported
             lines.append(f"Usage absent from returned rows: {missing:,.0f} TUs ({missing / total:.0%}).")

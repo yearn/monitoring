@@ -35,8 +35,8 @@ DEFAULT_MONTHLY_TU_QUOTA = 1_000_000_000
 WARNING_RATIO = 0.8
 # Three days smooth out daily swings while still catching a sustained jump early.
 RATE_HOURS = 72
-# A projection warning clears only below this share of the quota, so a projection
-# hovering around the limit does not alert again on every crossing.
+# An alert clears only below this share of its threshold, so a value hovering
+# around the limit does not alert again on every crossing.
 RECOVERY_RATIO = 0.95
 SEVERITY = AlertSeverity.HIGH
 
@@ -171,10 +171,15 @@ def _process(account: str, check: QuotaCheck) -> None:
             store.state_set(STATE_NAMESPACE, state_key, str(int(check.level)))
         if reminder_due(reminder_key, SEVERITY) and _send(account, check, reminder=True):
             mark_alert_sent(reminder_key)
-    elif saved and (saved != QuotaLevel.PROJECTED or check.projected < check.quota * RECOVERY_RATIO):
-        # Only a projection warning uses hysteresis. Actual-usage thresholds can
-        # clear after a quota increase even with projected usage near the limit.
-        store.state_set(STATE_NAMESPACE, state_key, "0")
+    elif saved:
+        # Actual usage clears on its own threshold, so a quota increase re-arms
+        # projection alerts even with projected usage near the new limit.
+        if saved == QuotaLevel.PROJECTED:
+            recovered = check.projected < check.quota * RECOVERY_RATIO
+        else:
+            recovered = check.used < check.quota * WARNING_RATIO * RECOVERY_RATIO
+        if recovered:
+            store.state_set(STATE_NAMESPACE, state_key, "0")
 
 
 def check_quota(*, dry_run: bool = False) -> None:

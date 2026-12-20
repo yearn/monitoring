@@ -172,6 +172,13 @@ def test_raised_quota_rearms_projection(monitor: Monitor, monkeypatch: pytest.Mo
     assert monitor.mark.call_count == 2
 
 
+def test_usage_near_the_warning_threshold_does_not_flap(monitor: Monitor) -> None:
+    """A small downward correction in reported usage does not repeat the warning."""
+    assert monitor.run(2_490, per_day=25) == 1
+    assert monitor.run(2_470, per_day=25) == 0
+    assert monitor.run(2_490, per_day=25) == 0
+
+
 def test_failed_delivery_is_retried(monitor: Monitor) -> None:
     """A skipped or failed send does not latch the level."""
     monitor.send.return_value = False

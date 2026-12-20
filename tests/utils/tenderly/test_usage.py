@@ -395,6 +395,29 @@ def test_top_projects_keeps_weekly_breakdown_if_daily_fails(monkeypatch: pytest.
     assert "Usage absent from returned rows: 90 TUs (90%)." in text
 
 
+def test_top_projects_accepts_usage_slightly_above_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Usage that grows between the two requests keeps the project list."""
+    monkeypatch.setenv("TENDERLY_API_KEY", "test-key")
+    request = MagicMock()
+    request.return_value.json.side_effect = _breakdown([("a", 101)])
+    monkeypatch.setattr(usage, "request_with_retry", request)
+    text = usage.top_projects("test-account", "current_month", LATEST_HOUR, LATEST_HOUR + usage.HOUR_SECONDS, 100)
+    assert text == "Top projects (TUs):\n- alpha: 101 (100%)\n"
+
+
+def test_top_projects_accepts_daily_usage_slightly_above_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A small mismatch must not discard the daily rows that name the spike's project."""
+    monkeypatch.setenv("TENDERLY_API_KEY", "test-key")
+    monkeypatch.setattr(usage.time, "time", lambda: NOW)
+    weekly, names = _breakdown([("a", 10)])
+    daily, _ = _breakdown([("b", 91), ("a", 10)])
+    request = MagicMock()
+    request.return_value.json.side_effect = [weekly, daily, names]
+    monkeypatch.setattr(usage, "request_with_retry", request)
+    text = usage.top_projects("test-account", "1w", LATEST_HOUR, LATEST_HOUR + usage.HOUR_SECONDS, 100)
+    assert text == "Top projects (TUs):\n- beta: 91 (90%)\n- alpha: 10 (10%)\n"
+
+
 def test_top_projects_reports_inconsistent_total(monkeypatch: pytest.MonkeyPatch) -> None:
     """Independently fetched grouped usage should not produce impossible project shares."""
     monkeypatch.setenv("TENDERLY_API_KEY", "test-key")
