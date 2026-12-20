@@ -6,7 +6,9 @@ Monitors Tenderly usage spikes, the monthly TU quota, and unexpected changes to 
 
 `usage.py` runs in the hourly profile in [automation/jobs.yaml](../../automation/jobs.yaml).
 It checks organization-wide Tenderly Unit (TU) consumption using `TENDERLY_API_KEY`
-and `TENDERLY_ACCOUNT` (default: `yearn`). It makes one read-only usage API request per run, plus two per spike to name the top projects.
+and `TENDERLY_ACCOUNT` (default: `yearn`). It makes one read-only usage API request per
+run, plus two per spike to name the reported projects and one more when a recent spike's
+weekly breakdown is incomplete.
 
 ```bash
 uv run utils/tenderly/usage.py --dry-run
@@ -24,9 +26,15 @@ float timestamps are accepted and normalized to integer hourly timestamps. The m
 uses the dashboard's undocumented usage endpoint with `timespan=1w` to obtain
 hourly buckets; a Tenderly API change may require updating the parser.
 
-Spike messages go to `TELEGRAM_CHAT_ID_YEARN_MAINTENANCE` and list the three projects
-that used the most TUs that hour (see [Private Details](#private-details)). On first
-startup the monitor checkpoints the latest settled hour before requesting data. It then
+Spike messages go to `TELEGRAM_CHAT_ID_YEARN_MAINTENANCE` and list up to three projects
+from the grouped usage response (see [Private Details](#private-details)). The provider
+returns at most ten grouped rows across the requested period. For recent spikes with
+incomplete weekly attribution, the monitor also tries the one-day, 15-minute history
+and uses it if it accounts for more of the hour's TUs. When grouped rows still miss
+some usage, the alert reports the missing amount and labels the ranking incomplete.
+Grouped usage up to 2% above the total is accepted, because it is fetched slightly later.
+
+On first startup the monitor checkpoints the latest settled hour before requesting data. It then
 processes pending hours chronologically, advancing the checkpoint after a normal
 hour or a successfully delivered spike. API failures, missing data, and skipped
 or failed sends leave that hour pending for the next hourly run, even after the
@@ -63,9 +71,13 @@ It sends a HIGH alert when the month first reaches each of these levels:
 3. **Exceeded:** the quota is used up.
 
 While a level lasts, the alert repeats every 24 hours (`utils/alert_reminder.py`).
-A projection alert re-arms once the projection falls below 95% of the quota. The
-check is skipped on the first day of the month. Missing daily or hourly buckets
-fail it, because they would understate usage.
+A projection alert re-arms once the projection falls below 95% of the quota. Warning and
+exceeded alerts are sent once per month for a given quota, so small corrections in
+reported usage do not repeat them. Changing the quota re-arms every level, and a level
+that still applies under the new quota alerts again. The check is skipped on the first
+day of the month. Missing previous daily or settled hourly buckets fail it. For today, the monitor uses the larger of the daily total and the
+sum of settled hourly usage. Project breakdowns report incomplete attribution in
+the same way as spike alerts.
 
 ## Private Details
 

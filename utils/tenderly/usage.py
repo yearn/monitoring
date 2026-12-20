@@ -23,11 +23,14 @@ PROTOCOL = "yearn"
 ALERT_PROTOCOL = "yearn-internal"
 STATE_NAMESPACE = "tenderly_usage"
 HOUR_SECONDS = 3600
+QUARTER_HOUR_SECONDS = HOUR_SECONDS // 4
 SETTLE_SECONDS = 5 * 60
 BASELINE_HOURS = 24
 SPIKE_MULTIPLIER = 3
 MIN_EXTRA_TUS = 100_000
 TOP_PROJECTS = 3
+# Grouped usage is fetched after the total, so it can run slightly ahead of it.
+BREAKDOWN_TOLERANCE = 0.02
 # Alert history is served by the alerts API and the website, so it gets no usage figures.
 SPIKE_PUBLIC_MESSAGE = "Tenderly usage spike detected. Details are in the Yearn maintenance chat or Tenderly dashboard."
 
@@ -77,7 +80,8 @@ def fetch_usage(account: str, timespan: str = "1w", group_by: str | None = None)
 
     Args:
         account: Tenderly account slug.
-        timespan: ``1w`` for hourly buckets or ``current_month`` for daily ones.
+        timespan: ``1w`` for hourly buckets, ``1d`` for 15-minute buckets, or
+            ``current_month`` for daily ones.
         group_by: Optional label to split usage by. Grouped responses hold only
             the ten largest rows, so never use them as the organization's total.
     """
@@ -101,18 +105,18 @@ def _usage_points(payload: dict[str, Any]) -> list[Any]:
     return usages["TUsConsumed"]
 
 
-def _parse_timestamp(value: Any) -> int:
+def _parse_timestamp(value: Any, bucket_seconds: int = HOUR_SECONDS) -> int:
     """Normalize integer or whole-valued float timestamps without rounding."""
-    if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or value % HOUR_SECONDS:
-        raise ValueError("Tenderly usage history must contain UTC hourly bucket timestamps")
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or value % bucket_seconds:
+        raise ValueError("Tenderly usage history must contain aligned UTC bucket timestamps")
     return int(value)
 
 
-def _parse_point(point: Any) -> tuple[int, float]:
-    """Validate a TU value and its UTC hourly bucket timestamp."""
+def _parse_point(point: Any, bucket_seconds: int = HOUR_SECONDS) -> tuple[int, float]:
+    """Validate a TU value and its UTC bucket timestamp."""
     if not isinstance(point, dict):
         raise ValueError("Tenderly usage history contains a malformed point")
-    timestamp, tus = _parse_timestamp(point.get("timestamp")), point.get("value")
+    timestamp, tus = _parse_timestamp(point.get("timestamp"), bucket_seconds), point.get("value")
     if type(tus) not in (int, float) or not math.isfinite(tus) or tus < 0:
         raise ValueError("Tenderly usage history must contain finite, non-negative TU values")
     return timestamp, tus
@@ -152,8 +156,20 @@ def evaluate_usage(payload: dict[str, Any], hour: int) -> UsageCheck:
     return UsageCheck(hour, history[hour], max(history[timestamp] for timestamp in required[1:]))
 
 
+def _project_totals(account: str, timespan: str, start: int, end: int) -> dict[str, float]:
+    """Sum the returned project rows over the requested window."""
+    bucket_seconds = QUARTER_HOUR_SECONDS if timespan == "1d" else HOUR_SECONDS
+    totals: dict[str, float] = {}
+    for row in fetch_usage(account, timespan, group_by="project_id")["timeseries"]:
+        project = str(row["labels"]["project_id"])
+        points = [_parse_point(point, bucket_seconds) for point in row["usages"]["TUsConsumed"]]
+        # One project has a row per RPC type.
+        totals[project] = totals.get(project, 0) + sum(tus for ts, tus in points if start <= ts < end)
+    return totals
+
+
 def top_projects(account: str, timespan: str, start: int, end: int, total: float) -> str:
-    """Describe the projects that used the most TUs in a window, for private alerts only.
+    """Summarize reported projects and missing usage in a window, for private alerts only.
 
     Best effort: the breakdown is context, so a failure must not block the alert.
 
@@ -162,29 +178,43 @@ def top_projects(account: str, timespan: str, start: int, end: int, total: float
         timespan: The :func:`fetch_usage` timespan covering the window.
         start: First bucket timestamp to include.
         end: Bucket timestamp to stop before.
-        total: Organization-wide TUs in the window, the base for each share.
+        total: Organization-wide TUs in the window, the base for each share unless
+            the grouped usage is slightly ahead of it.
 
     Returns:
         A text block ending in a newline, or an empty string without a breakdown.
     """
+    if total <= 0:
+        return ""
+    max_reported = total * (1 + BREAKDOWN_TOLERANCE)
     try:
-        totals: dict[str, float] = {}
-        for row in fetch_usage(account, timespan, group_by="project_id")["timeseries"]:
-            project = str(row["labels"]["project_id"])
-            points = [_parse_point(point) for point in row["usages"]["TUsConsumed"]]
-            # One project has a row per RPC type.
-            totals[project] = totals.get(project, 0) + sum(tus for ts, tus in points if start <= ts < end)
+        totals = _project_totals(account, timespan, start, end)
+        reported = math.fsum(totals.values())
+        if timespan == "1w" and reported < total and start >= time.time() - 24 * HOUR_SECONDS:
+            # A project responsible for a recent spike can be outside the weekly
+            # top ten rows. The daily response ranks over a much shorter window.
+            try:
+                daily_totals = _project_totals(account, "1d", start, end)
+                daily_reported = math.fsum(daily_totals.values())
+                if reported < daily_reported <= max_reported:
+                    totals, reported = daily_totals, daily_reported
+            except Exception as exc:  # noqa: BLE001 - keep the weekly breakdown on failure
+                logger.warning("Tenderly daily project breakdown unavailable: %s", type(exc).__name__)
+        if reported > max_reported:
+            return "Project breakdown differs from total usage. Check the Tenderly dashboard.\n"
         names = {str(project["id"]): str(project["slug"]) for project in _fetch(account, "projects")["projects"]}
         ranked = sorted(((tus, project) for project, tus in totals.items() if tus > 0), reverse=True)[:TOP_PROJECTS]
-        if not ranked or total <= 0:
-            return ""
-        lines = [
-            f"- {names.get(project, 'unknown project')}: {tus:,.0f} ({tus / total:.0%})" for tus, project in ranked
-        ]
+        base = max(total, reported)
+        lines = [f"- {names.get(project, 'unknown project')}: {tus:,.0f} ({tus / base:.0%})" for tus, project in ranked]
+        heading = "Top projects (TUs):"
+        if reported < total and not math.isclose(reported, total):
+            heading = "Top reported projects (TUs; incomplete breakdown):"
+            missing = total - reported
+            lines.append(f"Usage absent from returned rows: {missing:,.0f} TUs ({missing / total:.0%}).")
     except Exception as exc:  # noqa: BLE001 - see docstring
         logger.warning("Tenderly project breakdown unavailable: %s", type(exc).__name__)
         return ""
-    return "Top projects (TUs):\n" + "\n".join(lines) + "\n"
+    return heading + "\n" + "\n".join(lines) + "\n"
 
 
 def usage_dashboard_url(account: str) -> str:

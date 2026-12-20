@@ -153,11 +153,14 @@ def _send(account: str, check: QuotaCheck, *, reminder: bool) -> bool:
 def _process(account: str, check: QuotaCheck) -> None:
     """Alert when the level rises, remind while it lasts, and re-arm on recovery.
 
+    State is kept per month and quota, so changing the quota starts over. Within one
+    quota, usage only grows: a drop below 80% or 100% is a data correction, not a recovery.
+
     Uses the reminder clock directly rather than ``remind_if_due``, whose
     ``send_alert`` would store the detailed message in alert history.
     """
     month = datetime.fromtimestamp(check.month_start, UTC).strftime("%Y-%m")
-    state_key = f"{account}:{month}"
+    state_key = f"{account}:{month}:{check.quota}"
     reminder_key = f"{STATE_NAMESPACE}_{account}"
     saved = int(store.state_get(STATE_NAMESPACE, state_key) or 0)
     if check.level > saved:
@@ -166,12 +169,9 @@ def _process(account: str, check: QuotaCheck) -> None:
         mark_alert_sent(reminder_key)
         store.state_set(STATE_NAMESPACE, state_key, str(int(check.level)))
     elif check.level:
-        # A raised quota can lower the level; a later rise must alert again.
-        if check.level < saved:
-            store.state_set(STATE_NAMESPACE, state_key, str(int(check.level)))
         if reminder_due(reminder_key, SEVERITY) and _send(account, check, reminder=True):
             mark_alert_sent(reminder_key)
-    elif saved and check.projected < check.quota * RECOVERY_RATIO:
+    elif saved == QuotaLevel.PROJECTED and check.projected < check.quota * RECOVERY_RATIO:
         store.state_set(STATE_NAMESPACE, state_key, "0")
 
 
