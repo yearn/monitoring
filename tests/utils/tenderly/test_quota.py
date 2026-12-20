@@ -161,22 +161,26 @@ def test_projection_near_the_limit_does_not_flap(monitor: Monitor) -> None:
     assert monitor.run(1_000, per_day=101) == 1
 
 
-@pytest.mark.parametrize("used", [2_500, 3_200])
-def test_raised_quota_rearms_projection(monitor: Monitor, monkeypatch: pytest.MonkeyPatch, used: float) -> None:
-    """Clearing an actual-usage breach re-arms projection alerts even near the new quota."""
+@pytest.mark.parametrize(("used", "raised"), [(2_500, 6_000), (3_200, 6_000), (2_635, 3_409)])
+def test_raised_quota_rearms_projection(
+    monitor: Monitor, monkeypatch: pytest.MonkeyPatch, used: float, raised: int
+) -> None:
+    """A raised quota starts over, even when usage stays just below its warning level."""
     assert monitor.run(used, per_day=0) == 1
-    monkeypatch.setenv("TENDERLY_MONTHLY_TU_QUOTA", "6000")
-    assert monitor.run(used, per_day=(5_800 - used) / 21) == 0
-    assert monitor.run(used, per_day=(6_100 - used) / 21) == 1
+    monkeypatch.setenv("TENDERLY_MONTHLY_TU_QUOTA", str(raised))
+    assert monitor.run(used, per_day=(raised * 0.97 - used) / 21) == 0
+    assert monitor.run(used, per_day=(raised * 1.02 - used) / 21) == 1
     assert quota.HEADLINES[quota.QuotaLevel.PROJECTED] in monitor.send.call_args.args[0]
     assert monitor.mark.call_count == 2
 
 
-def test_usage_near_the_warning_threshold_does_not_flap(monitor: Monitor) -> None:
-    """A small downward correction in reported usage does not repeat the warning."""
-    assert monitor.run(2_490, per_day=25) == 1
-    assert monitor.run(2_470, per_day=25) == 0
-    assert monitor.run(2_490, per_day=25) == 0
+@pytest.mark.parametrize("per_day", [0, 50])
+@pytest.mark.parametrize(("breach", "dip"), [(2_490, 2_470), (3_110, 3_090)])
+def test_usage_near_a_threshold_does_not_flap(monitor: Monitor, breach: float, dip: float, per_day: float) -> None:
+    """A downward correction in reported usage does not repeat the alert, whatever the projection."""
+    assert monitor.run(breach, per_day) == 1
+    assert monitor.run(dip, per_day) == 0
+    assert monitor.run(breach, per_day) == 0
 
 
 def test_failed_delivery_is_retried(monitor: Monitor) -> None:

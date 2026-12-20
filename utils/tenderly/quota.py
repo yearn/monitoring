@@ -35,8 +35,8 @@ DEFAULT_MONTHLY_TU_QUOTA = 1_000_000_000
 WARNING_RATIO = 0.8
 # Three days smooth out daily swings while still catching a sustained jump early.
 RATE_HOURS = 72
-# An alert clears only below this share of its threshold, so a value hovering
-# around the limit does not alert again on every crossing.
+# A projection warning clears only below this share of the quota, so a projection
+# hovering around the limit does not alert again on every crossing.
 RECOVERY_RATIO = 0.95
 SEVERITY = AlertSeverity.HIGH
 
@@ -153,11 +153,14 @@ def _send(account: str, check: QuotaCheck, *, reminder: bool) -> bool:
 def _process(account: str, check: QuotaCheck) -> None:
     """Alert when the level rises, remind while it lasts, and re-arm on recovery.
 
+    State is kept per month and quota, so changing the quota starts over. Within one
+    quota, usage only grows: a drop below 80% or 100% is a data correction, not a recovery.
+
     Uses the reminder clock directly rather than ``remind_if_due``, whose
     ``send_alert`` would store the detailed message in alert history.
     """
     month = datetime.fromtimestamp(check.month_start, UTC).strftime("%Y-%m")
-    state_key = f"{account}:{month}"
+    state_key = f"{account}:{month}:{check.quota}"
     reminder_key = f"{STATE_NAMESPACE}_{account}"
     saved = int(store.state_get(STATE_NAMESPACE, state_key) or 0)
     if check.level > saved:
@@ -166,20 +169,10 @@ def _process(account: str, check: QuotaCheck) -> None:
         mark_alert_sent(reminder_key)
         store.state_set(STATE_NAMESPACE, state_key, str(int(check.level)))
     elif check.level:
-        # A raised quota can lower the level; a later rise must alert again.
-        if check.level < saved:
-            store.state_set(STATE_NAMESPACE, state_key, str(int(check.level)))
         if reminder_due(reminder_key, SEVERITY) and _send(account, check, reminder=True):
             mark_alert_sent(reminder_key)
-    elif saved:
-        # Actual usage clears on its own threshold, so a quota increase re-arms
-        # projection alerts even with projected usage near the new limit.
-        if saved == QuotaLevel.PROJECTED:
-            recovered = check.projected < check.quota * RECOVERY_RATIO
-        else:
-            recovered = check.used < check.quota * WARNING_RATIO * RECOVERY_RATIO
-        if recovered:
-            store.state_set(STATE_NAMESPACE, state_key, "0")
+    elif saved == QuotaLevel.PROJECTED and check.projected < check.quota * RECOVERY_RATIO:
+        store.state_set(STATE_NAMESPACE, state_key, "0")
 
 
 def check_quota(*, dry_run: bool = False) -> None:
