@@ -22,10 +22,8 @@ Live delivery begins at the Envio cutover. Scheduled state checks continue.
 | `PriceSet` | Active iUSD oracle written below $1. |
 | `PortalUpdate` | Outland vault write-downs or unusually large asset increases. |
 | `UnwindingStarted` | A single unwind of at least $500k or a seven-day unwind wave over 10% of junior. |
-| `TokensSent`, `TokensWithdrawn`, `CallSuccess`, `WhitelistUpdated` | Escrow cash movements, large or unpriced router outflows and approvals decoded from receipt logs, and whitelist changes. |
 | `EmergencyWithdraw`, `RoleGranted`, `RoleRevoked`, `Paused`, `Unpaused` | Emergency farm withdrawals, direct fund-related role changes, and siUSD vault withdrawal or Gateway unstaking pauses and resumptions. |
-| `UnwindingCanceled`, `Withdrawal`, `TotalAssetsUpdated`, `AssetsUpdated` | Inputs to junior position tracking, escrow report freshness, and PT-reUSD withdrawal accounting. |
-| `FarmsAdded`, `OracleSet`, `VaultSet` | Discover new maturity escrows, iUSD oracles, and Outland vaults. |
+| `UnwindingCanceled`, `Withdrawal` | Inputs to junior position tracking. |
 | `CallScheduled` | Proposed short- and long-timelock changes. |
 
 ### Scheduled checks
@@ -36,7 +34,7 @@ Live delivery begins at the Envio cutover. Scheduled state checks continue.
 | Liquidity and redemptions | Withdrawable liquidity falls below 10% of free iUSD (supply outside locks and unwinds), or below 5% of TVL for seven days. Unfunded redemptions exceed 80% of liquidity (any demand at zero liquidity), or the on-chain queue or funded claims are nonempty. A liquid farm whose asset is not USDC, USDT, DAI, or USDS and that still holds liquidity is excluded and named on the errors channel. Coverage and redemption pressure do not emergency-dispatch while that sum is only a lower bound. |
 | Junior cover | Four-week slashable junior falls below 20% of the RWA book (LOW, silent, no emergency dispatch). |
 | Supply and allocation | iUSD supply grows over 5%, an eligible farm's allocation moves over 30%, or a farm with zero previous allocation rises above 3% of TVL. |
-| Escrow and Outland | Router accounting or tracked position-token balances fall, a funded escrow goes over 48 hours without a book report, an Outland report is stale over 50 hours, or a watched escrow's book diverges from its issuer price. |
+| Escrow and Outland | A funded escrow goes over 48 hours without an update, an Outland report is stale over 50 hours, or a watched escrow's book diverges from its issuer price. |
 | PT-reUSD unwind | After maturity, unexplained farm book loss exceeds 1% and is at least $10k, or at least 1,000 PT remains a week later. |
 
 ## RWA Monitoring Scope
@@ -166,7 +164,7 @@ Skipped share-price, 10% coverage, below-par oracle, backing, and redemption-pre
 
 Hourly delta baselines expire after 3 hours and initialize from the next valid observation. The 10% coverage breach and the iUSD oracle breach re-arm after that same gap. The seven-day liquidity streak restarts when the latest reading is more than 3 hours old, so downtime does not count as time below 5% of TVL. The siUSD share-price baseline does not expire. A redemption-pressure breach clears after a successful on-chain reading within the limit.
 
-While a breach lasts, HIGH alerts repeat every 24 hours and CRITICAL alerts every 6 hours. Reminders never trigger the emergency dispatch. Single unwinds, custody events, and losses are one-time events and do not repeat.
+While a breach lasts, HIGH alerts repeat every 24 hours and CRITICAL alerts every 6 hours. Reminders never trigger the emergency dispatch. Single unwinds and losses are one-time events and do not repeat.
 
 ### Emergency dispatch
 
@@ -195,79 +193,25 @@ sends the exact JSON body to `http://127.0.0.1:8080/webhook/emergency` with
 
 `escrow.py` runs hourly.
 
-- **Router transactions** (`custody.py`): one summary per router per transaction,
-  whichever of `CallSuccess`, `TokensSent`, and `TokensWithdrawn` it emits. The
-  receipt is read once and turned into the router's net position change:
+- **Stale book**: MEDIUM alert when a funded escrow's `lastUpdatedAt()` is more
+  than 48 hours old. Keeper book reports move it, and so do deposits,
+  withdrawals, and router calls, so any of those restarts the 48 hours. Books
+  are normally reported several times a day.
 
-  - ERC-20 flows per token, split between outside counterparties and the
-    router's own farm (resolved from the `FarmRegistry`). An outside leg has to
-    be matched by something coming back; a farm leg has to be matched by the
-    escrow book. The summary shows gross outside sends and receipts, and the
-    loss tolerance uses net outflows per token.
-  - USD values from the stable table (USDC, USDT, DAI, USDS, by address), the
-    issuer feeds in `ISSUER_CHECKS`, and share prices from
-    `TRUSTED_VAULT_ASSETS` (currently pALPHA with USDC as its asset).
-    Arbitrary vaults and trusted vaults with an unexpected asset stay unpriced.
-  - `totalAssets()` at the block before and at the block of the transaction.
-  - The allowances still outstanding at the end of the block, so an approval the
-    same transaction spent is not reported. Anything worth under $1 is dust.
-  - Every recipient's address, with its name when listed in
-    `KNOWN_COUNTERPARTIES` or when it is the router's own farm.
-
-  The message starts with the net dollar outflow or inflow, followed by the
-  estimated remaining position value and token balance when available. It
-  includes gross sends and receipts for exchanges, a position share for
-  one-way sends when available, and any change to the escrow book. The
-  unchanged book is shown when a position valuation is unavailable. The verdict
-  reports net movements to the cent even within the alert tolerance and displays
-  unknown value for unpriced tokens. Recipients outside the counterparty table
-  get a single destination link for review. Named routers are identified in the
-  heading, and trusted vault share prices are included beside the position value.
-
-  Severity follows the outcome. LOW and silent when any loss is within tolerance
-  and every counterparty is known, provided no other concern warrants an alert.
-  HIGH when value left with nothing equivalent back (tolerance: the larger of
-  0.5% of the sum of net outside outflows per token and `INFINIFI_ROUTER_CONSERVED_FLOOR_USD`,
-  default $1,000; farm movements and same-token round trips cannot widen that
-  slack), at least `INFINIFI_ROUTER_CONSERVED_FLOOR_USD` or an unpriced
-  amount went to a recipient outside the counterparty table, an open approval
-  is unlimited or to a spender outside that table, a redemption or subscription price is more than 1% worse
-  than the issuer price, farm cash and the book change disagree, or an unpriced
-  token moved at least one whole unit in either outside direction or on the net
-  farm leg. A priced send to a recipient outside the table below the floor notifies at
-  MEDIUM. Each such send notifies even when a withdrawal is split across multiple
-  transactions. Emergency dispatch is disabled throughout.
-
-  While the wording is being verified these summaries go to their own chat,
-  `TELEGRAM_CHAT_ID_INFINIFI_CUSTODY` (or `TELEGRAM_TOPIC_ID_INFINIFI_CUSTODY` for a
-  topic in the shared topics group). With neither set they go to the protocol's own
-  group, and so does any alert the custody chat rejects, with a note in the errors
-  chat. Setup and the switch to the protocol group are in the
-  [runbook](../../deploy/runbook.md#infinifi-custody-chat).
-- **Whitelist changes**: HIGH, with their own alert, since they change what a
-  router may call rather than what it moved.
-- **Position-token backstop**: the hourly balance check reports only the part of
-  a movement that no router transaction in the window explains, valued at the
-  issuer or trusted vault price. A drop a router transaction caused already has its own summary.
-  What the router's own transactions moved is subtracted as a *signed* net, so a
-  transaction that brought tokens in cannot net off an outflow that never emitted
-  a router event; the balance can even have risen while tokens were drained. An
-  unexplained outflow — for example a `transferFrom` through an allowance granted
-  in an earlier transaction — is HIGH, with the dollar value and the balance left.
-  The accounting asset is left out: a USDC decrease is a normal deposit or
-  withdrawal. The window comes from Envio, which fails loudly rather than
-  under-reporting when the index is behind the block being read, so neither
-  cursor advances and the next run reads the same window again.
-- **Stale book**: MEDIUM alert when an escrow funded for at least 48 hours has
-  no `TotalAssetsUpdated` report in that period. Deposits, withdrawals, and
-  router calls do not refresh report age. Reports come from Envio. Until the
-  index spans 48 hours, an escrow with no indexed report is not judged stale.
+Individual router transactions, whitelist changes, and position-token balances
+are not alerted. The per-transaction summaries were removed on 2026-12-21: the
+team Safe moves escrow assets between venues routinely, and new tokens have no
+price here, so the alerts could not tell a rebalance from a loss. Farm funding
+still shows up in the allocation-shift alert, and `setWhitelist` goes through the
+timelocks, which the timelock monitor reports when a call is scheduled. The gap
+is value leaving an escrow while its reported book stays the same. Only the
+issuer-price check below covers that, for GDADF, mF-ONE, and New Silver 2.
 
 `issuer_prices.py` runs daily. It values each escrow's position-token balance at the issuer feed and compares it with `totalAssets()`. GDADF alerts when the book is more than 5% above that value. mF-ONE and New Silver 2 alert when the two differ by more than 2% in either direction. HIGH, without emergency dispatch.
 
-Before the live cutover, the hourly custody and access jobs read finalized events from Envio and decode them from their receipts.
-After cutover, the Envio subscriber delivers custody and access events at
-inclusion. The hourly balance, report-freshness, and redemption checks continue.
+Before the live cutover, the hourly access job reads finalized events from Envio and decodes them from their receipts.
+After cutover, the Envio subscriber delivers access events at
+inclusion. The hourly escrow and redemption checks continue.
 
 - **Roles**: Core `RoleGranted` and `RoleRevoked` alert for direct changes,
   including team Safe changes to roles administered by `MINOR_ROLES_MANAGER`.
