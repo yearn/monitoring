@@ -1,7 +1,9 @@
 import unittest
 from decimal import Decimal
 from typing import Any
+from unittest.mock import MagicMock, patch
 
+from protocols.stables import oracles
 from protocols.stables.oracles import (
     OracleObservation,
     check_market_divergence,
@@ -14,7 +16,7 @@ from protocols.stables.oracles import (
 )
 from utils.alert import AlertSeverity
 from utils.chainlink import FeedReading, RoundData
-from utils.pegged_assets import ChainlinkFeed, PeggedAsset, PegTarget, RateOracle, get_asset
+from utils.pegged_assets import PEGGED_ASSETS, ChainlinkFeed, PeggedAsset, PegTarget, RateOracle, get_asset
 
 NOW = 2_000_000
 HEARTBEAT = 86_400  # matches registry _STABLE_HEARTBEAT
@@ -193,6 +195,30 @@ class TestQuoteConversion(unittest.TestCase):
         )
         self.assertEqual(obs.oracle_price_usd, Decimal("60240.000"))
         self.assertEqual(evaluate_chainlink_asset(obs), [])
+
+
+class TestMonitoredFeeds(unittest.TestCase):
+    def test_every_registered_chainlink_feed_is_read(self):
+        """No registry asset, LBTC included, is silently left out of the run."""
+        expected = {asset.chainlink_feed.address for asset in PEGGED_ASSETS if asset.chainlink_feed is not None}
+        client = MagicMock()
+        client.eth.get_block.return_value = {"timestamp": NOW}
+
+        def read_feeds(_client: Any, addresses: list[str]) -> dict[str, FeedReading]:
+            return {address: _reading(address, 10**8) for address in addresses}
+
+        with (
+            patch.object(oracles, "resolve_peg_prices", return_value={target: Decimal("1") for target in PegTarget}),
+            patch.object(oracles, "fetch_prices", return_value={}),
+            patch.object(oracles, "read_feeds", side_effect=read_feeds) as read,
+            patch.object(oracles, "evaluate_chainlink_asset", return_value=[]) as evaluate,
+            patch.object(oracles, "get_last_value_for_key_from_file", return_value=0),
+            patch.object(oracles, "write_last_value_to_file"),
+        ):
+            oracles._monitor_chainlink_assets(client)
+
+        self.assertEqual(set(read.call_args.args[1]), expected)
+        self.assertIn("LBTC", {call.args[0].asset.name for call in evaluate.call_args_list})
 
 
 class TestRateOracle(unittest.TestCase):

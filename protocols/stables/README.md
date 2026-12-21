@@ -10,4 +10,4 @@ Emergency dispatch needs confirmation. The first below-threshold sample still al
 
 Checks the Chainlink oracles that lending markets liquidate on: staleness, round sanity and monotonicity, deviation from peg, and divergence between the oracle and the DeFiLlama market price. Rate oracles are checked for monotonicity and large deltas.
 
-The LBTC/BTC market-rate feed is paused until the Pegs Telegram destination is configured.
+LBTC is checked against its Chainlink [LBTC/BTC market-rate feed](https://etherscan.io/address/0x5c29868C58b6e15e2b962943278969Ab6a7D3212), which alerts when LBTC falls more than 3% below BTC. This is separate from the RedStone redemption-rate feed used by Morpho markets, which does not follow the market price (see [LRT Pegs](../lrt-pegs/README.md#lombard-finance-lbtc)).
