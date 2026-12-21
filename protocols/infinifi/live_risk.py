@@ -5,13 +5,12 @@ import json
 import sqlite3
 import time
 from collections.abc import Callable
-from dataclasses import replace
 from typing import Any
 
 from eth_utils import keccak, to_checksum_address
 from web3.logs import DISCARD
 
-from protocols.infinifi import access, custody, junior, l2_vaults, losses
+from protocols.infinifi import access, junior, l2_vaults, losses
 from protocols.infinifi.common import (
     ACCOUNTING,
     CORE,
@@ -22,7 +21,6 @@ from protocols.infinifi.common import (
     UNWINDING_MODULE,
     WAD,
     address_link,
-    deliver_with_fallback,
     live_event_cutover_block,
     token_amount,
     tx_link,
@@ -57,26 +55,14 @@ CREATE TABLE IF NOT EXISTS infinifi_live_decisions (
   decided_at REAL NOT NULL,
   sent INTEGER NOT NULL,
   corrected INTEGER NOT NULL DEFAULT 0,
-  channel TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (block_hash, transaction_hash, event_group, mode)
 )
 """
-# Telegram channel that took the alert, so a reorg correction reaches the same chat.
-# Empty means the InfiniFi group. Added to inboxes created before the column existed.
-_CHANNEL_MIGRATION = "ALTER TABLE infinifi_live_decisions ADD COLUMN channel TEXT NOT NULL DEFAULT ''"
 
-# Loss waterfall legs share a transaction-level alert. Every router event that
-# describes a transaction shares one too, keyed per router so one router's movement
-# does not close another's decision, and so a redemption that emits CallSuccess and
-# TokensWithdrawn together yields a single summary instead of three pages.
+# Loss waterfall legs share a transaction-level alert. Every other event stands alone.
 _WATERFALL_EVENTS = frozenset({"LossesApplied", "CriticalLoss", "VaultLoss", "PriceSet"})
 _WATERFALL_SQL = ", ".join(f"'{name}'" for name in sorted(_WATERFALL_EVENTS))
-_ROUTER_SQL = ", ".join(f"'{name}'" for name in sorted(custody.TRANSACTION_EVENTS))
-_EVENT_GROUP = (
-    f"CASE WHEN e.event_name IN ({_WATERFALL_SQL}) "
-    f"THEN 'waterfall' WHEN e.event_name IN ({_ROUTER_SQL}) "
-    "THEN 'router:' || lower(json_extract(e.payload_json, '$.contractAddress')) ELSE e.event_id END"
-)
+_EVENT_GROUP = f"CASE WHEN e.event_name IN ({_WATERFALL_SQL}) THEN 'waterfall' ELSE e.event_id END"
 _ACCESS_EVENTS = {
     "RoleGranted": ((CORE,), access._ROLE_ABI),
     "RoleRevoked": ((CORE,), access._ROLE_ABI),
@@ -84,12 +70,8 @@ _ACCESS_EVENTS = {
     "Unpaused": (access.WITHDRAWAL_PAUSE_CONTRACTS, access._PAUSE_ABI),
     "EmergencyWithdraw": ((EMERGENCY_WITHDRAWAL,), access._EMERGENCY_ABI),
 }
-_ALERT_EVENTS = (
-    frozenset(_ACCESS_EVENTS)
-    | frozenset(custody.CASH_EVENTS)
-    | _WATERFALL_EVENTS
-    | {"PortalUpdate", "UnwindingStarted"}
-)
+_ALERT_EVENTS = frozenset(_ACCESS_EVENTS) | _WATERFALL_EVENTS | {"PortalUpdate", "UnwindingStarted"}
+_ALERT_SQL = ", ".join(f"'{name}'" for name in sorted(_ALERT_EVENTS))
 _AlertSource = Callable[[dict[str, Any]], Alert | None]
 _Publisher = Callable[[Alert, str], bool]
 
@@ -158,7 +140,7 @@ def _waterfall_messages(client: Web3Client, receipt: Any, event: dict[str, Any])
 def build_risk_alert(event: dict[str, Any]) -> Alert | None:
     """Check receipt provenance and render an inclusion-time alert with dispatch disabled.
 
-    A pause, cash movement, or other indexed log in a loss transaction keeps its
+    A pause or other indexed log in a loss transaction keeps its
     own alert. It does not rebuild the waterfall page.
     """
     name = event["eventName"]
@@ -177,11 +159,6 @@ def build_risk_alert(event: dict[str, Any]) -> Alert | None:
         log = indexed_log(client, receipt, event, access_source[1])
         if alert := access.build_access_alert(client, address, log):
             return Alert(alert.severity, alert.message, "infinifi", dispatch=False)
-        return None
-    if name in custody.CASH_EVENTS:
-        log = indexed_log(client, receipt, event, custody.ESCROW_ABI)
-        if alert := custody.build_custody_alert(client, address, log, receipt):
-            return replace(alert, dispatch=False)
         return None
     if name == "UnwindingStarted":
         if address != UNWINDING_MODULE:
@@ -249,9 +226,6 @@ class LiveRiskConsumer:
         self._events = inbox.stream.table("events")
         with self.inbox._connect(write=True) as conn:
             conn.execute(_SCHEMA)
-            columns = {column["name"] for column in conn.execute("PRAGMA table_info(infinifi_live_decisions)")}
-            if "channel" not in columns:
-                conn.execute(_CHANNEL_MIGRATION)
             status = inbox.stream.table("status")
             conn.execute(
                 f"INSERT OR IGNORE INTO {status} (key, value, updated_at) VALUES (?, ?, ?)",
@@ -312,21 +286,19 @@ class LiveRiskConsumer:
             try:
                 alert = self.build(json.loads(row["payload_json"]))
                 sent = alert is not None and self.mode != "observe"
-                delivered = self._deliver(alert) if sent and alert else None
-                if sent and delivered is None:
+                if sent and alert and not self.publish(alert, self.mode):
                     raise RuntimeError("Telegram skipped the InfiniFi live alert")
-                channel = delivered.channel if delivered else ""
                 with self.inbox._connect(write=True) as conn:
                     conn.execute(
                         """
                         INSERT INTO infinifi_live_decisions
-                            (block_hash, transaction_hash, event_group, mode, event_id, decided_at, sent, channel)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            (block_hash, transaction_hash, event_group, mode, event_id, decided_at, sent)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(block_hash, transaction_hash, event_group, mode) DO UPDATE SET
                             event_id = excluded.event_id, decided_at = excluded.decided_at,
-                            sent = excluded.sent, corrected = 0, channel = excluded.channel
+                            sent = excluded.sent, corrected = 0
                         """,
-                        (*key, self.mode, row["event_id"], self.now(), int(sent), channel),
+                        (*key, self.mode, row["event_id"], self.now(), int(sent)),
                     )
                 self._retry.pop(key, None)
                 decided += 1
@@ -342,25 +314,19 @@ class LiveRiskConsumer:
             self._health_at = self.now()
         return decided
 
-    def _deliver(self, alert: Alert) -> Alert | None:
-        """Publish in this mode and return the alert as delivered, or None when it was skipped.
-
-        In production a dedicated chat that does not take the alert falls back to the
-        InfiniFi group. Shadow delivery always goes to the errors chat, so it has no
-        second destination to try.
-        """
-        if self.mode != "production":
-            return alert if self.publish(alert, self.mode) else None
-        return deliver_with_fallback(alert, lambda candidate: self.publish(candidate, self.mode))
-
     def _correct_reorgs(self) -> None:
-        """Send a single correction, to the chat that took the alert, when its event is removed."""
+        """Send a single correction when reconciliation removes a delivered event.
+
+        Events that no longer alert are skipped. Once a stream stops covering a
+        contract, reconciliation marks its stored rows removed without any reorg.
+        """
         with self.inbox._connect() as conn:
             rows = conn.execute(
                 f"""
                 SELECT d.* FROM infinifi_live_decisions d
                 LEFT JOIN {self._events} e ON d.event_id = e.event_id
                 WHERE d.mode = 'production' AND d.sent = 1 AND d.corrected = 0 AND d.decided_at >= ?
+                  AND (e.event_name IS NULL OR e.event_name IN ({_ALERT_SQL}))
                   AND (e.event_id IS NULL OR e.status != 'active'
                        OR e.block_hash != d.block_hash OR e.transaction_hash != d.transaction_hash)
                 """,
@@ -377,8 +343,8 @@ class LiveRiskConsumer:
                 f"Transaction: {tx_link(row['transaction_hash'])}"
             )
             try:
-                correction = Alert(AlertSeverity.LOW, text, "infinifi", channel=row["channel"], dispatch=False)
-                if self._deliver(correction) is None:
+                correction = Alert(AlertSeverity.LOW, text, "infinifi", dispatch=False)
+                if not self.publish(correction, self.mode):
                     raise RuntimeError("Telegram skipped the InfiniFi reorg correction")
                 with self.inbox._connect(write=True) as conn:
                     conn.execute(

@@ -1,10 +1,9 @@
-"""Envio scope for the InfiniFi loss, junior, custody and access event stream."""
+"""Envio scope for the InfiniFi loss, junior, and access event stream."""
 
 from protocols.infinifi.common import (
     ACCOUNTING,
     CORE,
     EMERGENCY_WITHDRAWAL,
-    FARM_REGISTRY,
     GATEWAY,
     LOCKING_CONTROLLER,
     PORTAL_HUB,
@@ -39,7 +38,6 @@ def infinifi_risk_scope() -> StreamScope:
         PORTAL_HUB: "InfiniFi OutlandVaults",
         CORE: "InfiniFi Core",
         EMERGENCY_WITHDRAWAL: "InfiniFi EmergencyWithdrawal",
-        FARM_REGISTRY: "InfiniFi FarmRegistry",
     }
     return StreamScope(
         addresses={1: {address.lower() for address in contracts}},
