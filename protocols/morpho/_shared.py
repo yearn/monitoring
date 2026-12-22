@@ -57,6 +57,8 @@ class FailureLog:
 MORPHO_BLUE_ABI_PATH = "protocols/morpho/abi/morpho_blue.json"
 ABI_VAULT_V1 = load_abi("protocols/morpho/abi/morpho.json")
 ABI_VAULT_V2 = load_abi("protocols/morpho/abi/vault_v2.json")
+# Any V2 adapter exposes realAssets(); this ABI carries it.
+ABI_ADAPTER = load_abi("protocols/morpho/abi/morpho_vault_v1_adapter.json")
 
 # Morpho Blue SharesMathLib virtual offsets, used to convert supply shares to assets.
 VIRTUAL_SHARES = 10**6

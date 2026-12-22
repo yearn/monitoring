@@ -8,7 +8,7 @@ the oracle says: a depeg the oracle does not reflect shows up in neither number.
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
-from protocols.morpho._market_data import Market, fetch_market_state
+from protocols.morpho._market_data import Market, PricedToken, fetch_market_state
 from protocols.morpho._read_api import MorphoApiError, iter_pages, require_int, selector
 from protocols.morpho._shared import FailureLog
 from protocols.morpho.risk import BAD_DEBT_RATIO
@@ -45,6 +45,12 @@ class BadDebt:
 
     assets: int
     borrow_assets: int
+    is_complete: bool = True  # False when reading failed after the threshold was crossed
+
+    def describe(self, loan: PricedToken) -> str:
+        """Render the amount and its share of the debt; a partial amount reads ``at least``."""
+        qualifier = "" if self.is_complete else "at least "
+        return f"{qualifier}${loan.usd(self.assets):,.2f} ({self.assets / self.borrow_assets:.2%} of borrowed)"
 
 
 @dataclass(frozen=True)
@@ -123,11 +129,12 @@ def fetch_bad_debt(market: Market, price: int) -> BadDebt:
     Positions come largest first, so paging stops once the bad debt found plus all
     debt not read yet cannot exceed the threshold. The amount is then a lower bound,
     but one that cannot alert. When the threshold is crossed every page is read, so an
-    alert shows the full amount.
+    alert shows the full amount. A page that fails after that does not take back the bad
+    debt already found: it is returned as incomplete.
 
     Raises:
-        MorphoApiError: If the positions add up to too little of the market's debt
-            to rule out bad debt above the threshold.
+        MorphoApiError: If a page fails, or the positions add up to too little of the
+            market's debt, before bad debt above the threshold is found or ruled out.
     """
     borrowed = fetch_market_state(market.chain, market.market_id).borrow_assets
     if borrowed == 0:
@@ -136,17 +143,22 @@ def fetch_bad_debt(market: Market, price: int) -> BadDebt:
     threshold = borrowed * BAD_DEBT_RATIO
     bad_debt = 0
     unread = borrowed
-    for positions in iter_borrow_positions(market):
-        bad_debt += calculate_bad_debt(positions, price)
-        unread -= sum(position.borrow_assets for position in positions)
-        if bad_debt + max(unread, 0) <= threshold:
-            break
-    else:
+    try:
+        for positions in iter_borrow_positions(market):
+            bad_debt += calculate_bad_debt(positions, price)
+            unread -= sum(position.borrow_assets for position in positions)
+            if bad_debt + max(unread, 0) <= threshold:
+                return BadDebt(assets=bad_debt, borrow_assets=borrowed)
+    except MorphoApiError as e:
         if bad_debt <= threshold:
-            raise MorphoApiError(
-                f"borrow positions of market {market.market_id} on {market.chain.name} "
-                f"cover only {1 - unread / borrowed:.2%} of its debt"
-            )
+            raise
+        logger.warning("Bad debt of market %s on %s is incomplete: %s", market.market_id, market.chain.name, e)
+        return BadDebt(assets=bad_debt, borrow_assets=borrowed, is_complete=False)
+    if bad_debt <= threshold:
+        raise MorphoApiError(
+            f"borrow positions of market {market.market_id} on {market.chain.name} "
+            f"cover only {1 - unread / borrowed:.2%} of its debt"
+        )
     return BadDebt(assets=bad_debt, borrow_assets=borrowed)
 
 

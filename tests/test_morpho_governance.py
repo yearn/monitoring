@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 from protocols.morpho import governance
 from protocols.morpho._alerts import VaultDiff
+from protocols.morpho._market_data import fetch_market_metadata
 from protocols.morpho._shared import FailureLog, MorphoMonitoringError, read_v1_vault_queues
 from protocols.morpho.config import VaultConfig
 from protocols.morpho.governance import MarketGovernanceState
@@ -384,6 +385,15 @@ class TestMorphoV1GovernanceMain(unittest.TestCase):
         self.assertEqual([bodies for _, bodies in sent], [["roles"], ["roles"]])
         self.assertIn("First on MAINNET market caps and removals: ValueError: rpc down", error)
         self.assertNotIn("Second", error)
+
+    def test_unreadable_market_name_fails_the_run(self) -> None:
+        with (
+            FakeMorphoApi().serve(),
+            patch.object(governance, "get_data_for_chain"),
+            self.assertRaisesRegex(MorphoMonitoringError, "metadata of market 0xab on MAINNET"),
+        ):
+            fetch_market_metadata("0xab", Chain.MAINNET)
+            governance.main()
 
     def test_main_checks_every_configured_chain_and_continues_after_failure(self) -> None:
         checked: list[Chain] = []

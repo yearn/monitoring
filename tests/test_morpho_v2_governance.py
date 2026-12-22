@@ -8,6 +8,7 @@ from web3 import Web3
 
 from protocols.morpho import governance_v2
 from protocols.morpho._alerts import LOSS_PREFIX
+from protocols.morpho._market_data import fetch_market_metadata
 from protocols.morpho._shared import ABI_VAULT_V2, MorphoV2MonitoringError
 from protocols.morpho._vault_data import AdapterKind
 from protocols.morpho.config import VaultConfig
@@ -465,6 +466,19 @@ class TestMorphoV2GovernanceFetch(unittest.TestCase):
                 self.assertIsNotNone(snapshot.adapters)
                 self.assertEqual(snapshot.pending_error, "")
 
+    def _snapshot_without_api_assets(self, **real_assets: Any) -> V2GovernanceSnapshot:
+        """Fetch a snapshot whose adapter the API cannot value; ``realAssets()`` is mocked on-chain."""
+        (row,) = self.api.routes[f"{self.PATH}/allocations"]["data"]["allocations"]
+        row["caps"][-1]["real_assets"] = None
+        client = _rpc_client()
+        client.get_contract.return_value.functions.realAssets.return_value.call.configure_mock(**real_assets)
+        return _fetch_snapshots(self.api, client, VAULT)[VAULT]
+
+    def test_adapter_the_api_cannot_value_is_read_on_chain(self) -> None:
+        snapshot = self._snapshot_without_api_assets(return_value=5_000_000)
+        self.assertEqual(list(snapshot.adapter_assets.values()), [5_000_000])
+        self.assertEqual((snapshot.read_failures, snapshot.pending_error), ([], ""))
+
     def test_unknown_adapters_skip_the_pending_diff(self) -> None:
         """Without adapter assets, removing a funded adapter would look routine."""
         self.api.routes[f"{self.PATH}/allocations"] = {"data": {}}
@@ -474,11 +488,9 @@ class TestMorphoV2GovernanceFetch(unittest.TestCase):
         self.assertEqual(len(snapshot.read_failures), 1)
 
         self.api.add_v2_vault(1, Web3.to_checksum_address(VAULT))
-        (row,) = self.api.routes[f"{self.PATH}/allocations"]["data"]["allocations"]
-        row["caps"][-1]["real_assets"] = None
-        snapshot = self._snapshot()
+        snapshot = self._snapshot_without_api_assets(side_effect=ValueError("execution reverted"))
         self.assertEqual(len(snapshot.adapters or []), 1)
-        self.assertIn("no real_assets", snapshot.pending_error)
+        self.assertIn("are unknown: ValueError: execution reverted", snapshot.pending_error)
 
     def test_unknown_adapter_kind_is_reported_and_still_diffed(self) -> None:
         self.api.add_v2_vault(1, Web3.to_checksum_address(VAULT), kind="unknown")
@@ -789,6 +801,15 @@ class TestMorphoV2LossDelivery(unittest.TestCase):
 
 
 class TestMorphoV2GovernanceMainAdapters(unittest.TestCase):
+    def test_unreadable_market_name_fails_the_run(self) -> None:
+        with (
+            FakeMorphoApi().serve(),
+            patch.object(governance_v2, "fetch_governance_snapshots", return_value={}),
+            self.assertRaisesRegex(MorphoV2MonitoringError, "metadata of market 0xab on MAINNET"),
+        ):
+            fetch_market_metadata("0xab", Chain.MAINNET)
+            governance_v2.main()
+
     def test_adapter_read_failure_still_runs_the_snapshot_diff_and_fails_the_run(self) -> None:
         snapshot = _loss_snapshot([], 1)
         diffed: list[Any] = []

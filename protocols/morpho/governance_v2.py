@@ -41,6 +41,7 @@ from protocols.morpho._alerts import LiveExpectation, VaultDiff, due_loss_notice
 from protocols.morpho._market_data import take_metadata_failures
 from protocols.morpho._read_api import MorphoApiError, get_list, iter_pages, require_int, require_key, selector
 from protocols.morpho._shared import (
+    ABI_ADAPTER,
     ABI_VAULT_V2,
     PROTOCOL,
     FailureLog,
@@ -53,6 +54,7 @@ from protocols.morpho._shared import (
 from protocols.morpho._vault_data import (
     MARKET_ADAPTER_KINDS,
     AdapterKind,
+    V2Adapter,
     fetch_v2_adapters,
     fetch_v2_config,
     fetch_v2_state,
@@ -301,6 +303,14 @@ def _fetch_role_set(chain: Chain, address: str, role: str) -> List[str]:
     return sorted(_checksum_or_empty(require_key(row, "role_address", context)) for row in rows)
 
 
+def _read_real_assets(chain: Chain, adapter: V2Adapter) -> int:
+    """Return what an adapter holds, read on-chain when the Morpho API cannot value it yet."""
+    if adapter.real_assets is not None:
+        return adapter.real_assets
+    contract = ChainManager.get_client(chain).get_contract(_checksum_or_empty(adapter.address), ABI_ADAPTER)
+    return int(contract.functions.realAssets().call())
+
+
 def _load_adapters(snapshot: V2GovernanceSnapshot, reads: FailureLog) -> None:
     """Fill in the vault's adapters, what they hold, and which have their own timelock.
 
@@ -319,9 +329,9 @@ def _load_adapters(snapshot: V2GovernanceSnapshot, reads: FailureLog) -> None:
         with reads.guard("adapter kinds"):
             snapshot.adapter_kinds[address] = adapter.kind
         try:
-            snapshot.adapter_assets[address] = adapter.require_real_assets()
-        except MorphoApiError as e:
-            snapshot.pending_error = str(e)
+            snapshot.adapter_assets[address] = _read_real_assets(snapshot.chain, adapter)
+        except Exception as e:  # noqa: BLE001 - reported as the vault's pending error
+            snapshot.pending_error = f"assets of adapter {address} are unknown: {type(e).__name__}: {e}"
 
 
 def _fetch_snapshot(chain: Chain, config: VaultConfig) -> V2GovernanceSnapshot:

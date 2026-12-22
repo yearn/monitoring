@@ -204,7 +204,7 @@ class TestVaultData(unittest.TestCase):
     def test_v2_adapter_is_valued_with_accrued_interest(self) -> None:
         (adapter,) = self._v2_adapters(v2_allocation())
         self.assertEqual(adapter.kind, AdapterKind.MARKET_V1_V2)
-        self.assertEqual(adapter.require_real_assets(), 7)
+        self.assertEqual(adapter.real_assets, 7)
         self.assertEqual([(p.market_id, p.supply_assets) for p in adapter.positions], [(MARKET, 7)])
 
     def test_zero_expected_supply_falls_back_to_the_allocated_amount(self) -> None:
@@ -214,8 +214,7 @@ class TestVaultData(unittest.TestCase):
     def test_unknown_values_are_not_zero(self) -> None:
         (adapter,) = self._v2_adapters(v2_allocation(expected_supply_assets=None, real_assets=None))
         self.assertIsNone(adapter.positions[0].supply_assets)
-        with self.assertRaisesRegex(MorphoApiError, "no real_assets"):
-            adapter.require_real_assets()
+        self.assertIsNone(adapter.real_assets)
 
     def test_unknown_adapter_kind_raises(self) -> None:
         for kind in ("unknown", "MorphoMarketV1"):

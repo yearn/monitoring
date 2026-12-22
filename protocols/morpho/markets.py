@@ -111,8 +111,7 @@ def check_bad_debt(vault: V1Vault, bad_debts: dict[str, BadDebt], alerted_market
         message = (
             f"🚨 Bad debt detected in {_vault_link(vault)} on {vault.chain.name}\n"
             f"💹 Market: {format_market_link(market_id, vault.chain)}\n"
-            f"💸 Bad debt: ${vault.asset.usd(bad_debt.assets):,.2f} "
-            f"({bad_debt.assets / bad_debt.borrow_assets:.2%} of borrowed)\n"
+            f"💸 Bad debt: {bad_debt.describe(vault.asset)}\n"
         )
         send_alert(Alert(AlertSeverity.HIGH, message, PROTOCOL))
         alerted_markets.add(market_id)
@@ -232,18 +231,28 @@ def get_yv_collateral_price_shock(lltv: int) -> float:
     return YV_COLLATERAL_FALLBACK_PRICE_SHOCK
 
 
-def load_yv_collateral_markets(chain: Chain, market_ids: tuple[str, ...]) -> list[YvCollateralMarket]:
-    """Load configured YV-collateral markets that have material borrows, valued on-chain."""
+def load_yv_collateral_markets(
+    chain: Chain, market_ids: tuple[str, ...], failures: FailureLog
+) -> list[YvCollateralMarket]:
+    """Load configured YV-collateral markets that have material borrows, valued on-chain.
+
+    A market that cannot be read is recorded on ``failures`` and left out.
+    """
     markets = fetch_markets(chain, market_ids)
     active = []
     for market_id in market_ids:
-        market = markets[market_id.lower()]
-        loan = fetch_priced_token(chain, market.loan_token)
-        borrow_usd = loan.usd(fetch_market_state(chain, market.market_id).borrow_assets)
-        if borrow_usd >= YV_COLLATERAL_MIN_BORROW_USD:
-            active.append((market, loan))
+        with failures.guard(f"YV collateral market {market_id} on {chain.name}"):
+            market = markets[market_id.lower()]
+            loan = fetch_priced_token(chain, market.loan_token)
+            borrow_usd = loan.usd(fetch_market_state(chain, market.market_id).borrow_assets)
+            if borrow_usd >= YV_COLLATERAL_MIN_BORROW_USD:
+                active.append((market, loan))
     prices = read_oracle_prices(chain, (market.oracle for market, _ in active))
-    return [YvCollateralMarket(market, loan, require_price(prices, market)) for market, loan in active]
+    valued = []
+    for market, loan in active:
+        with failures.guard(f"YV collateral market {market.market_id} on {chain.name}"):
+            valued.append(YvCollateralMarket(market, loan, require_price(prices, market)))
+    return valued
 
 
 def assess_yv_collateral_market(yv_market: YvCollateralMarket) -> MarketAtRisk | None:
@@ -406,15 +415,20 @@ def check_yv_collateral_vault(chain: Chain, asset_address: str, markets: list[Ma
 
 
 def check_yv_collateral_liquidity(failures: FailureLog) -> None:
-    """Check every configured YV-collateral market, grouped by the Yearn vault that backs it."""
+    """Check every configured YV-collateral market, grouped by the Yearn vault that backs it.
+
+    A market that cannot be read is recorded on ``failures``. The others of its vault are
+    still checked: they need less liquidity without it, so an alert is never a false one.
+    """
     for chain, markets_by_asset in YV_COLLATERAL_MARKETS_BY_ASSET.items():
         for asset, market_ids in markets_by_asset.items():
             with failures.guard(f"YV collateral markets of {asset} on {chain.name}"):
                 markets_by_vault: dict[str, list[MarketAtRisk]] = defaultdict(list)
-                for yv_market in load_yv_collateral_markets(chain, market_ids):
-                    at_risk = assess_yv_collateral_market(yv_market)
-                    if at_risk is not None:
-                        markets_by_vault[(yv_market.market.collateral_token or "").lower()].append(at_risk)
+                for yv_market in load_yv_collateral_markets(chain, market_ids, failures):
+                    with failures.guard(f"YV collateral market {yv_market.market.market_id} on {chain.name}"):
+                        at_risk = assess_yv_collateral_market(yv_market)
+                        if at_risk is not None:
+                            markets_by_vault[(yv_market.market.collateral_token or "").lower()].append(at_risk)
                 for markets in markets_by_vault.values():
                     check_yv_collateral_vault(chain, asset.lower(), markets)
 

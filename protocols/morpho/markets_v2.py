@@ -306,10 +306,7 @@ def _assess_market(
 
     bad_debt_alert = None
     if bad_debt and assessment.bad_debt_exceeded:
-        bad_debt_alert = (
-            f"- {format_market_link(market_id, vault.chain)}: ${vault.asset.usd(bad_debt.assets):,.2f} "
-            f"({assessment.bad_debt_ratio:.2%} of borrowed)"
-        )
+        bad_debt_alert = f"- {format_market_link(market_id, vault.chain)}: {bad_debt.describe(vault.asset)}"
 
     return MarketAssessment(
         risk_score=assessment.risk_score,

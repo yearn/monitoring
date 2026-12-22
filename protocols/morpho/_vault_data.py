@@ -87,12 +87,6 @@ class V2Adapter:
         except ValueError as exc:
             raise MorphoApiError(f"adapter {self.address} has unsupported kind {self.raw_kind!r}") from exc
 
-    def require_real_assets(self) -> int:
-        """Return the assets the adapter holds, or raise when the API cannot value them."""
-        if self.real_assets is None:
-            raise MorphoApiError(f"Morpho API returned no real_assets for adapter {self.address}")
-        return self.real_assets
-
 
 def fetch_v1_allocations(chain: Chain, vault_address: str) -> tuple[V1Allocation, ...]:
     """Fetch every market with a current or pending relationship to a Vault V1."""

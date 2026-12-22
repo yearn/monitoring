@@ -28,12 +28,12 @@ def http_error(status: int, headers: dict[str, str] | None = None) -> requests.H
 class FakeMorphoApi:
     """Routes by path. A list-of-pages route is served page by page through its cursor.
 
-    A route holding an exception raises it, and an unknown route is a 404.
+    A route or page holding an exception raises it, and an unknown route is a 404.
     """
 
     def __init__(self) -> None:
         self.routes: dict[str, Any] = {}
-        self.pages: dict[str, list[list[dict[str, Any]]]] = {}
+        self.pages: dict[str, list[Any]] = {}
         self.requests: list[str] = []
 
     def request(self, _method: str, url: str, *, params: dict[str, Any] | None = None, **_kwargs: Any) -> Any:
@@ -42,6 +42,8 @@ class FakeMorphoApi:
         if path in self.pages:
             index = int((params or {}).get("cursor", 0))
             pages = self.pages[path]
+            if isinstance(pages[index], Exception):
+                raise pages[index]
             return _Response({"data": pages[index], "cursor": str(index + 1) if index + 1 < len(pages) else None})
         payload = self.routes.get(path, http_error(404))
         if isinstance(payload, Exception):

@@ -53,6 +53,17 @@ class TestBadDebt(unittest.TestCase):
         self.assertEqual(_positions.fetch_bad_debt(market, PAR).assets, 100_000)
         self.assertEqual(self._position_reads(), 3)
 
+    def test_failed_page_keeps_bad_debt_that_already_crossed_the_threshold(self) -> None:
+        market = self._market(100_000, [[(60_000, 0)], [(40_000, 0)]])
+        self.api.pages[f"/v0/blue/markets/1:{MARKET}/borrow-positions"][1] = http_error(503)
+        self.assertEqual(_positions.fetch_bad_debt(market, PAR), _positions.BadDebt(60_000, 100_000, is_complete=False))
+
+    def test_failed_page_raises_while_the_threshold_is_undecided(self) -> None:
+        market = self._market(100_000, [[(60_000, 90_000)], [(40_000, 0)]])
+        self.api.pages[f"/v0/blue/markets/1:{MARKET}/borrow-positions"][1] = http_error(503)
+        with self.assertRaisesRegex(MorphoApiError, "Failed to fetch borrow positions"):
+            _positions.fetch_bad_debt(market, PAR)
+
     def test_positions_that_do_not_cover_the_debt_raise(self) -> None:
         for pages in ([[]], [[(500, 5_000)]]):
             with self.subTest(pages=pages):

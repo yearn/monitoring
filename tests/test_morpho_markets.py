@@ -101,6 +101,20 @@ class TestMorphoV1Markets(MorphoApiTestCase):
         self.assertIn("80.0%", messages[0])
         self.assertIn("High risk level", messages[1])
 
+    def test_alert_with_an_unreadable_market_name_is_sent_and_fails_the_run(self) -> None:
+        self._healthy_market(MARKET_A)
+        self.api.add_v1_vault(1, VAULT_A, total=10**12, withdrawable=10**12, allocations={MARKET_A: 8 * 10**11})
+        self.api.routes[f"/v0/tokens/1:{WETH}"] = http_error(503)
+        messages, error = self._run(_config())
+        self.assertEqual(len(messages), 2)
+        self.assertIn(f"[{MARKET_A}](https://app.morpho.org", messages[0])
+        self.assertIn(f"metadata of market {MARKET_A} on MAINNET", error)
+
+    def test_market_without_a_cap_is_not_checked(self) -> None:
+        self.api.add_market(1, MARKET_A, supply=10**12, borrow=10**12, positions=[[(10**12, 0)]])
+        self.api.add_v1_vault(1, VAULT_A, total=10**12, withdrawable=10**12, allocations={MARKET_A: 8 * 10**11}, cap=0)
+        self.assertEqual(self._run(_config()), ([], ""))
+
     def test_idle_market_carries_no_risk_and_needs_no_oracle(self) -> None:
         self.api.add_market(1, IDLE, collateral=ZERO_ADDRESS, supply=10**12)
         self.api.add_v1_vault(1, VAULT_A, total=10**12, withdrawable=10**12, allocations={IDLE: 10**12})
@@ -123,6 +137,13 @@ class TestMorphoV1Markets(MorphoApiTestCase):
         self.assertEqual(len(messages), 1)
         self.assertIn("Bad debt detected in [A]", messages[0])
         self.assertIn("Bad debt: $100.00 (10.00% of borrowed)", messages[0])
+
+    def test_bad_debt_still_alerts_when_reading_the_full_amount_fails(self) -> None:
+        self.api.add_market(1, MARKET_A, supply=1_000 * M, borrow=1_000 * M, positions=[[(600 * M, 500 * M)], []])
+        self.api.pages[f"/v0/blue/markets/1:{MARKET_A}/borrow-positions"][1] = http_error(503)
+        self.api.add_v1_vault(1, VAULT_A, total=10**12, withdrawable=10**12, allocations={MARKET_A: 10**9})
+        (message,), _ = self._run(_config())
+        self.assertIn("Bad debt: at least $100.00 (10.00% of borrowed)", message)
 
     def test_dust_position_skips_bad_debt_but_not_the_market_checks(self) -> None:
         self.api.add_market(1, MARKET_A, supply=99 * M, borrow=99 * M, positions=[[(99 * M, 0)]])
@@ -194,6 +215,22 @@ class TestMorphoV2Markets(MorphoApiTestCase):
         self.assertIn("$100,000.00 (10.00% of borrowed)", messages[1])
         self.assertIn("V2 high risk", messages[2])
         self.assertIn("Low liquidity", messages[3])
+
+    def test_alert_with_an_unreadable_market_name_is_sent_and_fails_the_run(self) -> None:
+        self._risky_vault()
+        self.api.routes[f"/v0/tokens/1:{WETH}"] = http_error(503)
+        messages, error = self._run(_config())
+        self.assertEqual(len(messages), 4)
+        self.assertIn(f"[{MARKET_A}](https://app.morpho.org", messages[0])
+        self.assertIn(f"metadata of market {MARKET_A} on MAINNET", error)
+
+    def test_position_without_a_value_fails_the_vault(self) -> None:
+        self._risky_vault()
+        (row,) = self.api.routes[f"/v0/vaults-v2/1:{VAULT_A}/allocations"]["data"]["allocations"]
+        row["caps"][0]["expected_supply_assets"] = None
+        messages, error = self._run(_config())
+        self.assertEqual(messages, [])
+        self.assertIn(f"no expected_supply_assets for adapter {ADAPTER} in market {MARKET_A}", error)
 
     def test_undelivered_alert_does_not_skip_remaining_checks(self) -> None:
         self._risky_vault()
@@ -339,14 +376,18 @@ class TestYvCollateral(MorphoApiTestCase):
             positions=[[(debt * M, held * M) for debt, held in positions]],
         )
 
-    def _run(self, redeemable_usd: int | None, *, fallback_usd: float = 0) -> tuple[list[Any], str]:
+    def _run(
+        self, redeemable_usd: int | None, *, fallback_usd: float = 0, other_markets: tuple[str, ...] = ()
+    ) -> tuple[list[Any], str]:
         """Run the unwind check; ``None`` makes the ``maxRedeem`` read fail."""
         client = MagicMock()
         call = client.get_contract.return_value.functions.maxRedeem.return_value.call
         call.side_effect = ValueError("rpc unavailable") if redeemable_usd is None else [redeemable_usd * M]
         failures = FailureLog()
         with (
-            patch.object(markets, "YV_COLLATERAL_MARKETS_BY_ASSET", {self.chain: {USDC: (self.MARKET,)}}),
+            patch.object(
+                markets, "YV_COLLATERAL_MARKETS_BY_ASSET", {self.chain: {USDC: (*other_markets, self.MARKET)}}
+            ),
             patch("protocols.morpho.markets.ChainManager.get_client", return_value=client),
             patch.object(markets, "load_morpho_vault_liquidity_usd", return_value=fallback_usd) as fallback,
             patch.object(markets, "send_alert") as send,
@@ -398,7 +439,21 @@ class TestYvCollateral(MorphoApiTestCase):
         self.api.pages[f"/v0/blue/markets/747474:{self.MARKET}/borrow-positions"] = [[]]
         alerts, error = self._run(0)
         self.assertEqual(alerts, [])
-        self.assertIn(f"YV collateral markets of {USDC} on KATANA: MorphoApiError", error)
+        self.assertIn(f"YV collateral market {self.MARKET} on KATANA: MorphoApiError", error)
+
+    def test_failed_market_does_not_stop_the_others_of_its_vault(self) -> None:
+        self._serve_market([(85_000, 100_000), (10_000, 100_000)])
+        unknown, broken_oracle, broken_positions = MARKET_A, MARKET_B, "0x" + "cd" * 32
+        for market_id, oracle in ((broken_oracle, "0xbad"), (broken_positions, "0xgood")):
+            self.api.add_market(747474, market_id, collateral=self.YV_VAULT, borrow=20_000 * M)
+            self.api.pages["/v0/blue/markets"][0][-1]["oracle_address"] = oracle
+        prices = lambda _chain, oracles: {o: ValueError("reverted") if o == "0xbad" else PAR for o in oracles}  # noqa: E731
+        with patch("protocols.morpho.markets.read_oracle_prices", side_effect=prices):
+            alerts, error = self._run(124_000, other_markets=(unknown, broken_oracle, broken_positions))
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(error.count("YV collateral market "), 3)
+        for market_id in (unknown, broken_oracle, broken_positions):
+            self.assertIn(f"YV collateral market {market_id} on KATANA: MorphoApiError", error)
 
     def test_alert_goes_to_curation_chat_or_falls_back_to_morpho(self) -> None:
         self._serve_market([(85_000, 100_000)])
