@@ -374,6 +374,62 @@ def test_address_missing_from_one_bytecode_is_not_a_removal(sourcify: dict[str, 
     assert diff.storage_status is StorageCompatibility.UNKNOWN
 
 
+def test_records_sharing_a_stale_address_do_not_hide_a_relink(sourcify: dict[str, Any]) -> None:
+    """Agreement between two records is not evidence: both can name the same old deployment."""
+    for address in (OLD_BRIDGE, NEW_BRIDGE):
+        sourcify["contracts"][address] = _declared_stale_bridge()
+    diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
+    assert diff is not None and diff.settings is not None
+    assert diff.settings.unconfirmed_libraries == ["Deposit"]
+    assert diff.storage_status is StorageCompatibility.UNKNOWN
+    with patch("utils.upgrade_diff.upload_to_gist", return_value="https://gist.wavey.info/x") as upload:
+        publish_upgrade_diff(OLD_BRIDGE, NEW_BRIDGE, 1)
+    assert "linked library Deposit: deployed address unconfirmed" in upload.call_args.args[0]
+
+
+def test_records_that_agree_stay_unchecked_without_bytecode(sourcify: dict[str, Any]) -> None:
+    """When the bytecode is unavailable, matching addresses do not support COMPATIBLE."""
+    sourcify["codes"].clear()
+    sourcify["contracts"][NEW_BRIDGE] = _bridge(OLD_DEPOSIT)
+    diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
+    assert diff is not None
+    assert diff.libraries == []
+    assert diff.storage_status is StorageCompatibility.UNKNOWN
+    assert "may be stale; the runtime bytecode was unavailable" in format_impl_diff(diff)
+
+
+@pytest.mark.parametrize("constant", [False, True])
+def test_stale_address_used_as_a_value_is_not_a_link(sourcify: dict[str, Any], constant: bool) -> None:
+    """An immutable or a constant holding the stale address does not show that it is linked."""
+    payload = _declared_stale_bridge()
+    value = b"\x7f" + bytes(12) + bytes.fromhex(STALE_DEPOSIT[2:])
+    if constant:
+        value = _code(STALE_DEPOSIT)
+        source = BRIDGE_SOURCE + f"address constant PREVIOUS = {STALE_DEPOSIT};"
+        payload["sources"] = {**payload["sources"], BRIDGE_FILE: {"content": source}}
+    sourcify["contracts"][NEW_BRIDGE] = payload
+    sourcify["codes"][NEW_BRIDGE] += value
+    diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
+    assert diff is not None and diff.settings is not None
+    assert diff.libraries == []
+    assert diff.settings.unconfirmed_libraries == ["Deposit"]
+    assert STALE_DEPOSIT not in sourcify["requested"]
+    assert "validateVin" not in format_impl_diff(diff)
+    assert diff.storage_status is StorageCompatibility.UNKNOWN
+
+
+def test_proven_removal_is_reported(sourcify: dict[str, Any]) -> None:
+    """With every pushed address accounted for, a configured library that is absent is unused."""
+    sourcify["contracts"][NEW_BRIDGE] = _declared_stale_bridge()
+    sourcify["codes"][NEW_BRIDGE] = _code(SWEEP, WALLETS)
+    diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
+    assert diff is not None and diff.settings is not None
+    assert [(lib.name, lib.old_address, lib.new_address) for lib in diff.libraries] == [
+        ("Deposit", OLD_DEPOSIT, NOT_LINKED)
+    ]
+    assert diff.settings.unconfirmed_libraries == []
+
+
 def test_creation_only_library_source_is_not_diffed(sourcify: dict[str, Any]) -> None:
     """Source that was never matched to the running code cannot show what changed."""
     unverified = {**_deposit(DEPOSIT_SOURCE), "runtimeMatch": None}
@@ -423,6 +479,7 @@ def test_newly_reached_function_of_an_unchanged_library(
     payload = _bridge(OLD_DEPOSIT)
     payload["sources"] = {**payload["sources"], BRIDGE_FILE: {"content": changed}}
     sourcify["contracts"][NEW_BRIDGE] = payload
+    sourcify["codes"][NEW_BRIDGE] = sourcify["codes"][OLD_BRIDGE]
     if verified:
         sourcify["contracts"][WALLETS] = _payload(
             "Wallets", WALLETS_FILE, {WALLETS_FILE: SOURCES[WALLETS_FILE]}, {"evmVersion": "london"}, None

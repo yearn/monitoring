@@ -170,7 +170,7 @@ class ImplDiffTestCase(unittest.TestCase):
             patch("utils.library_diff.fetch_verified_contract", fetch),
             patch(
                 "utils.linked_libraries._runtime_codes",
-                return_value=(bytes.fromhex(OLD_LIB[2:]), bytes.fromhex(NEW_LIB[2:])),
+                return_value=(b"\x73" + bytes.fromhex(OLD_LIB[2:]), b"\x73" + bytes.fromhex(NEW_LIB[2:])),
             ),
             patch("utils.impl_diff.fetch_storage_layout", side_effect=layouts),
         ):

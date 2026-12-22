@@ -270,7 +270,7 @@ def _format_deployment_changes(old: VerifiedContract, new: VerifiedContract, lin
     changes.extend(
         f"linked library {name}: deployed address unconfirmed, not compared" for name in settings.unconfirmed_libraries
     )
-    if links.relinked and not links.checked_on_chain:
+    if links.unchecked:
         changes.append(UNCHECKED_ADDRESSES_NOTE)
     args = (old.constructor_arguments, new.constructor_arguments)
     if None not in args and args[0] != args[1]:

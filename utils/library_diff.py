@@ -69,8 +69,8 @@ def diff_linked_libraries(
         old_addr, new_addr = link.old_address, link.new_address
         if not links.checked_on_chain:
             # The addresses may be stale, so what is deployed there proves nothing.
-            gap = f"{_RUNS_ON_PROXY.format(link.name)} its address could not be confirmed against the runtime bytecode"
-            changes.append(LibraryChange(link.name, old_addr, new_addr, storage_gaps=[gap], ambiguous=link.ambiguous))
+            gaps = [_unchecked_gap(link.name)]
+            changes.append(LibraryChange(link.name, old_addr, new_addr, storage_gaps=gaps, ambiguous=link.ambiguous))
             continue
         old_lib = None if old_addr == NOT_LINKED else fetch_verified_contract(chain_id, old_addr)
         new_lib = None if new_addr == NOT_LINKED else fetch_verified_contract(chain_id, new_addr)
@@ -85,7 +85,8 @@ def diff_linked_libraries(
         change = LibraryChange(link.name, old_addr, new_addr, ambiguous=link.ambiguous)
         if old_lib and new_lib and _is_runtime_verified(old_lib) and _is_runtime_verified(new_lib):
             nested = compare_deployed_libraries(chain_id, (old_addr, old_lib), (new_addr, new_lib))
-            names = sorted({*(item.name for item in nested.relinked), *nested.unconfirmed})
+            unsettled = [*nested.relinked, *(nested.unchanged if nested.unchecked else [])]
+            names = sorted({*(item.name for item in unsettled), *nested.unconfirmed})
             if names:
                 gaps.append(
                     f"{_RUNS_ON_PROXY.format(link.name)} its own linked libraries changed or are unconfirmed "
@@ -121,8 +122,16 @@ def library_storage_gaps(
     """
     gaps = [gap for lib in libraries for gap in lib.storage_gaps]
     gaps.extend(f"{_RUNS_ON_PROXY.format(name)} its deployed address is unconfirmed" for name in links.unconfirmed)
+    if links.unchecked:
+        # Records that agree can both be stale, so even an unchanged address proves nothing.
+        gaps.extend(_unchecked_gap(lib.name) for lib in links.unchanged)
     gaps.extend(_newly_reached_gaps(links, old, new, chain_id, caller="the new implementation"))
     return gaps
+
+
+def _unchecked_gap(name: str) -> str:
+    """The storage gap left by a library whose address rests on metadata alone."""
+    return f"{_RUNS_ON_PROXY.format(name)} its address could not be confirmed against the runtime bytecode"
 
 
 def unvalidated_libraries(links: LibraryLinks, libraries: list[LibraryChange]) -> list[str]:
@@ -150,7 +159,7 @@ def unvalidated_libraries(links: LibraryLinks, libraries: list[LibraryChange]) -
         "not compared"
         for name in links.unconfirmed
     )
-    if links.relinked and not links.checked_on_chain:
+    if links.unchecked:
         notes.append(UNCHECKED_ADDRESSES_NOTE)
     return notes
 
@@ -177,7 +186,7 @@ def _newly_reached_gaps(
     Code at an unchanged address is not new, but a function called for the first
     time has not run against this proxy's storage before.
     """
-    if not links.unchanged or old.sources == new.sources:
+    if links.unchecked or not links.unchanged or old.sources == new.sources:
         return []
     before, after = _reached_functions(old), _reached_functions(new)
     gaps: list[str] = []
