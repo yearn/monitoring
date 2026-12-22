@@ -165,6 +165,36 @@ protocols:
       - name: "Timelock"
         description: "InstaTimelock events via Envio"
 
+  fx:
+    display_name: "f(x) Protocol"
+    description: "fxUSD and fxSAVE backing, oracle, liquidity, and governance monitoring on Mainnet"
+    cadence: "Hourly / Every 10 minutes (price) / 20 minutes (Safes) / 30 minutes (timelock)"
+    tasks:
+      - protocols/fx/main.py
+    monitors:
+      - name: "Pool Price Oracles"
+        description: "CRITICAL if any of the four pools reads an oracle other than the reviewed address, repeated every 6h"
+      - name: "Unbacked Supply"
+        description: "CRITICAL if legacy fxUSD supply exceeds 74, or total supply exceeds long-pool debt plus legacy supply by more than 1 fxUSD, repeated every 6h"
+      - name: "Collateral Ratio"
+        description: "xstETH and xWBTC pools at Chainlink prices: <120% HIGH, <105% CRITICAL; repeated every 24h while HIGH and every 6h while CRITICAL"
+      - name: "fxSAVE Share Rate"
+        description: "Any convertToAssets decrease is HIGH; CRITICAL once it is 1% below its peak"
+      - name: "fxSAVE NAV"
+        description: "nav() at least 0.25% below its 24h high is HIGH, repeated every 24h"
+      - name: "Stability Pool Mix"
+        description: "fxUSD share of the pool behind fxSAVE: >80% HIGH, >90% CRITICAL; repeated every 24h while HIGH and every 6h while CRITICAL"
+      - name: "Curve USDC/fxUSD"
+        description: "EMA price outside 0.995-1.005 or USDC side <2M is HIGH, repeated every 24h"
+      - name: "Pauses"
+        description: "Paused managers, pool borrowing, or pool redemptions are HIGH, repeated every 24h"
+      - name: "Stablecoin Price"
+        description: "fxUSD price < $0.99 via stables monitor"
+      - name: "Timelock"
+        description: "3-day timelock CallScheduled events via Envio"
+      - name: "Safe Multisig"
+        description: "Emergency, Operational, and fxSAVE-admin Safe queues"
+
   infinifi:
     display_name: "Infinifi"
     description: "Infinifi iUSD reserves, backing, and farm monitoring. Live event receipts are recorded, with Telegram notifications for evaluated risks and subscriber diagnostics"

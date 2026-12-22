@@ -1,0 +1,40 @@
+# f(x) Protocol: fxUSD and fxSAVE
+
+Monitors backing, price oracles, exit liquidity and governance of fxUSD and fxSAVE on Ethereum.
+Reference report: https://curation.yearn.fi/report/fx-fxusd/
+
+## Hourly checks
+
+[main.py](./main.py) reads one block with batched `eth_call`s and scans no events. Alerts go to the `fx` channel and do not trigger emergency dispatch, because `fx` is not in `DISPATCHABLE_PROTOCOLS`.
+
+| Check | Alert |
+|---|---|
+| `priceOracle()` of the xstETH, xWBTC, stETH short and WBTC short pools differs from the reviewed address | CRITICAL |
+| fxUSD `legacyTotalSupply()` above 74 (73.7 today) | CRITICAL |
+| fxUSD `totalSupply()` exceeds long-pool debt plus legacy supply by more than 1 fxUSD | CRITICAL |
+| Collateral ratio of the xstETH or xWBTC pool | HIGH below 120%, CRITICAL below 105% |
+| fxSAVE `convertToAssets(1e18)` falls | HIGH, CRITICAL at 1% or more below its peak |
+| fxSAVE `nav()` at least 0.25% below its 24-hour high | HIGH |
+| fxUSD share of the Stability Pool behind fxSAVE | HIGH above 80%, CRITICAL above 90% |
+| Curve USDC/fxUSD EMA price outside 0.995–1.005, or USDC side below 2M | HIGH |
+| PoolManager, ShortPoolManager, pool borrowing or pool redemptions paused | HIGH |
+
+Each breach alerts once, again if it gets worse, and then repeats while it lasts: every 24 hours for HIGH and every 6 hours for CRITICAL. Checks with a limit need a small recovery past it before they re-arm. Each fall in the fxSAVE share rate is its own alert and does not repeat.
+
+Notes:
+
+- **Oracles bypass the timelock.** `updatePriceOracle` is gated by `EMERGENCY_ROLE`, which the Emergency Safe (3/4) and the Operational Safe (6/9) hold directly. After a reviewed replacement, update `expected_oracle` in [state.py](./state.py); the alert repeats until then.
+- **Collateral ratios use Chainlink** ETH/USD, BTC/USD and WBTC/BTC, not the pools' own oracles, so a replaced oracle cannot hide a shortfall. stETH is priced as ETH.
+- **The supply check cannot see an oracle attack.** fxUSD minted against a false price is recorded as debt. The oracle and collateral-ratio checks cover that case.
+- **The Stability Pool mix is often high.** In 301 daily samples to December 22, 2026 the fxUSD share was above 80% on 171 days and above 90% on 140.
+- **`nav()` reverts when Chainlink USDC/USD is stale.** It is read separately so the other checks still run.
+
+## Shared monitors
+
+- **Price:** [stables](../stables/README.md) sends CRITICAL when DeFiLlama prices fxUSD below $0.99, every 10 minutes.
+- **Safes:** [safe](../safe/README.md) alerts on every queued transaction of the [Emergency Safe](https://etherscan.io/address/0x28c921adAC4c1072658eB01a28DA06b5F651eF62), the [Operational Safe](https://etherscan.io/address/0x26B2ec4E02ebe2F54583af25b647b1D619e67BbF) and the [fxSAVE-admin Safe](https://etherscan.io/address/0xA0FB1b11ccA5871fb0225B64308e249B97804E99). This covers role grants, legacy treasury caps, Router facets and signer changes.
+- **Timelock:** [timelock](../timelock/README.md) alerts on calls scheduled in the [3-day timelock](https://etherscan.io/address/0x68863fb8855b04509a835082478D6E3D0bE4E61a), which covers upgrades, its own delay, and the Stability Pool exit fee and cooldown.
+
+## Not covered
+
+TODO: fxSAVE `Claim(owner, receiver)` with a receiver that is neither the owner nor the Router. It is only visible in events, which `yearn-envio` does not index.

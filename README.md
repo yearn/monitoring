@@ -17,6 +17,7 @@ Live status for every monitor is on [curation.yearn.fi/monitoring](https://curat
 - [Ethena](./protocols/ethena/README.md)
 - [Euler](./protocols/euler/README.md) — _monitoring disabled_
 - [Fluid](./protocols/fluid/README.md)
+- [f(x) Protocol - fxUSD & fxSAVE](./protocols/fx/README.md)
 - [Infinifi](./protocols/infinifi/README.md)
 - [Lido](./protocols/lido/README.md)
 - [LRTs](./protocols/lrt-pegs/README.md)

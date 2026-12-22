@@ -49,6 +49,8 @@ MONITORED_TOKENS: list[tuple[str, str, str, Decimal]] = [
     ("iUSD", "ethereum:0x48f9e38f3070AD8945DFEae3FA70987722E3D89c", "infinifi", Decimal("0.97")),
     # ustb (superstate)
     ("USTB", "ethereum:0x43415eB6ff9DB7E26A15b704e7A3eDCe97d31C4e", "ustb", Decimal("10.5")),
+    # f(x) Protocol. fxSAVE is left out: DeFiLlama prices it at its own NAV.
+    ("fxUSD", "ethereum:0x085780639CC2cACd35E474e71f4d000e2405d8f6", "fx", Decimal("0.99")),
     # cap
     # (
     #     "cUSD",
