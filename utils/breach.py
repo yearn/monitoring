@@ -1,4 +1,8 @@
-"""Latched alerts for the f(x) monitor: alert once per breach, on escalation, and as reminders."""
+"""Latched alerts: alert once per breach, again when it gets worse or changes, then as reminders.
+
+Builds on :mod:`utils.alert_reminder`. A check passes :func:`update_breach` the alert
+for its current state, or None when healthy, on every run.
+"""
 
 from decimal import Decimal
 
@@ -16,7 +20,7 @@ def deliver(alert: Alert) -> None:
         RuntimeError: Telegram did not take the alert.
     """
     if not send_alert(alert):
-        raise RuntimeError("Telegram skipped the f(x) alert")
+        raise RuntimeError(f"Telegram skipped the {alert.protocol} alert")
 
 
 def latched(key: str) -> tuple[AlertSeverity | None, str]:

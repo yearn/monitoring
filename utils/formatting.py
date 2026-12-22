@@ -5,10 +5,28 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from urllib.parse import urlsplit
 
+from utils.chains import Chain
+
 # Any http(s)/ws(s) URL embedded in free text, up to the next whitespace or quote.
 _URL_PATTERN = re.compile(r"\b(?:https?|wss?)://[^\s'\"<>]+")
 # The request path urllib3 reports without a scheme: "Max retries exceeded with url: /v2/<key> (Caused by ...)".
 _BARE_REQUEST_PATH_PATTERN = re.compile(r"\burl: /\S*", re.IGNORECASE)
+
+
+def address_link(address: str, chain: Chain = Chain.MAINNET, *, label: str = "") -> str:
+    """Render an address as a Markdown link to its chain's block explorer.
+
+    Args:
+        address: Full address to link.
+        chain: Chain the address is on.
+        label: Link text. The full address is shown when empty.
+
+    Returns:
+        The Markdown link, or the plain text when the chain has no explorer.
+    """
+    text = label or address
+    explorer = chain.explorer_url
+    return f"[{text}]({explorer}/address/{address})" if explorer else text
 
 
 def format_decimal_amount(value: Decimal) -> str:

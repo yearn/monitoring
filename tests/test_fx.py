@@ -8,8 +8,8 @@ from typing import Any
 
 import pytest
 
-from protocols.fx import breach, main, state
-from utils import alert_reminder
+from protocols.fx import main, state
+from utils import alert_reminder, breach
 from utils.alert import Alert, AlertSeverity
 
 LOW, HIGH, CRITICAL = AlertSeverity.LOW, AlertSeverity.HIGH, AlertSeverity.CRITICAL

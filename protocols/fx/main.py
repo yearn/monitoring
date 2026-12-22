@@ -4,7 +4,6 @@ import time
 from collections.abc import Callable
 from decimal import Decimal
 
-from protocols.fx.breach import band_severity, deliver, latched, update_breach
 from protocols.fx.state import (
     CURVE_USDC_FXUSD,
     FXSAVE,
@@ -12,15 +11,17 @@ from protocols.fx.state import (
     POOLS,
     PROTOCOL,
     STABILITY_POOL,
-    WAD,
+    WAD_DECIMALS,
     FxState,
     load_nav,
     load_state,
 )
 from utils.alert import Alert, AlertSeverity
+from utils.breach import band_severity, deliver, latched, update_breach
 from utils.cache import cache_filename, get_last_value_for_key_from_file, write_last_value_to_file
 from utils.chains import Chain
 from utils.drawdown import peak_drawdown_dispatch_eligible
+from utils.formatting import address_link, normalize_token_amount
 from utils.logger import get_logger
 from utils.web3_wrapper import ChainManager
 
@@ -64,11 +65,6 @@ class StaleCollateralPriceError(Exception):
     """A Chainlink feed behind a collateral ratio has stopped updating."""
 
 
-def link(address: str, label: str = "") -> str:
-    """Markdown Etherscan link, showing the full address unless a label is given."""
-    return f"[{label or address}](https://etherscan.io/address/{address})"
-
-
 def check_oracles(state: FxState) -> None:
     """Alert when a pool reads an oracle other than the reviewed one."""
     for pool in POOLS:
@@ -80,9 +76,9 @@ def check_oracles(state: FxState) -> None:
                 f"*f(x) {pool.name} Price Oracle Replaced*\n"
                 "A false price can mint unbacked fxUSD or liquidate healthy positions. "
                 "The Emergency and Operational Safes can do this with no delay.\n"
-                f"Pool: {link(pool.address)}\n"
-                f"Expected: {link(pool.expected_oracle)}\n"
-                f"Current: {link(current)}",
+                f"Pool: {address_link(pool.address)}\n"
+                f"Expected: {address_link(pool.expected_oracle)}\n"
+                f"Current: {address_link(current)}",
                 PROTOCOL,
             )
         update_breach(f"FX_ORACLE_{pool.address.lower()}", alert, current.lower() if alert else "")
@@ -98,7 +94,7 @@ def check_supply(state: FxState) -> None:
             "fxUSD was minted through the legacy V1 treasuries, which can mint without collateral.\n"
             f"Legacy supply: {state.legacy_supply:,.2f} fxUSD (limit {LEGACY_SUPPLY_MAX:,.0f})\n"
             f"Total supply: {state.fxusd_supply:,.2f} fxUSD\n"
-            f"Token: {link(FXUSD)}",
+            f"Token: {address_link(FXUSD)}",
             PROTOCOL,
         )
     update_breach("FX_LEGACY_SUPPLY", legacy_alert)
@@ -115,7 +111,7 @@ def check_supply(state: FxState) -> None:
             f"Long pool debt: {debt:,.2f} fxUSD\n"
             f"Legacy supply: {state.legacy_supply:,.2f} fxUSD\n"
             f"Unexplained: {unexplained:,.2f} fxUSD\n"
-            f"Token: {link(FXUSD)}",
+            f"Token: {address_link(FXUSD)}",
             PROTOCOL,
         )
     update_breach("FX_UNEXPLAINED_SUPPLY", supply_alert)
@@ -156,7 +152,7 @@ def check_collateral_ratios(state: FxState) -> None:
             f"CRITICAL below {COLLATERAL_RATIO_CRITICAL:.0%})\n"
             f"Collateral: ${long_pool.collateral * long_pool.price_usd:,.0f} at Chainlink prices\n"
             f"Debt: {long_pool.debt:,.0f} fxUSD\n"
-            f"Pool: {link(long_pool.pool.address)}",
+            f"Pool: {address_link(long_pool.pool.address)}",
             PROTOCOL,
         )
         update_breach(key, alert or None)
@@ -187,10 +183,10 @@ def check_fxsave_rate(rate: int) -> None:
             Alert(
                 AlertSeverity.CRITICAL if critical else AlertSeverity.HIGH,
                 "*fxSAVE Share Rate Decreased*\n"
-                f"Previous: {Decimal(previous) / WAD:.8f}\n"
-                f"Current: {Decimal(rate) / WAD:.8f}\n"
+                f"Previous: {normalize_token_amount(previous, WAD_DECIMALS):.8f}\n"
+                f"Current: {normalize_token_amount(rate, WAD_DECIMALS):.8f}\n"
                 f"Below peak: {Decimal(peak - rate) / peak:.4%}\n"
-                f"Vault: {link(FXSAVE)}",
+                f"Vault: {address_link(FXSAVE)}",
                 PROTOCOL,
             )
         )
@@ -232,7 +228,7 @@ def check_nav(nav: Decimal) -> None:
             f"Reference high: ${high:.6f}\n"
             f"Current: ${nav:.6f}\n"
             f"Drop: {drop:.3%} (limit {NAV_MAX_DAILY_DROP:.2%})\n"
-            f"Vault: {link(FXSAVE)}",
+            f"Vault: {address_link(FXSAVE)}",
             PROTOCOL,
         )
     write_last_value_to_file(cache_filename, KEY_NAV_SAMPLES, ";".join(f"{ts}={value}" for ts, value in samples))
@@ -264,7 +260,7 @@ def check_pool_mix(state: FxState) -> None:
         f"fxUSD share: {share:.1%} (info above {POOL_FXUSD_SHARE_LOW:.0%}, HIGH above {POOL_FXUSD_SHARE_HIGH:.0%}, "
         f"CRITICAL above {POOL_FXUSD_SHARE_CRITICAL:.0%})\n"
         f"Curve USDC side: {state.curve_usdc:,.0f} USDC\n"
-        f"Stability Pool: {link(STABILITY_POOL)}",
+        f"Stability Pool: {address_link(STABILITY_POOL)}",
         PROTOCOL,
     )
     update_breach(key, alert or None)
@@ -286,7 +282,7 @@ def check_curve(state: FxState) -> None:
         "*fxUSD Curve Price Off Peg*\n"
         f"EMA price: {state.curve_ema:.5f} USDC (limit ±{CURVE_EMA_MAX_DEVIATION:.1%})\n"
         "This price gates redemptions and feeds fxSAVE's NAV.\n"
-        f"Curve pool: {link(CURVE_USDC_FXUSD)}",
+        f"Curve pool: {address_link(CURVE_USDC_FXUSD)}",
         PROTOCOL,
     )
     update_breach(ema_key, ema_alert or None)
@@ -297,7 +293,7 @@ def check_curve(state: FxState) -> None:
         "*fxUSD Exit Liquidity Low*\n"
         f"Curve USDC side: {state.curve_usdc:,.0f} USDC (limit {CURVE_USDC_MIN:,.0f})\n"
         f"fxUSD supply: {state.fxusd_supply:,.0f}\n"
-        f"Curve pool: {link(CURVE_USDC_FXUSD)}",
+        f"Curve pool: {address_link(CURVE_USDC_FXUSD)}",
         PROTOCOL,
     )
     update_breach(usdc_key, usdc_alert or None)
@@ -312,7 +308,7 @@ def check_pauses(state: FxState) -> None:
             "*f(x) Protocol Paused*\n"
             + "\n".join(f"- {name}" for name in state.paused)
             + "\nPools: "
-            + ", ".join(link(pool.address, pool.name) for pool in POOLS),
+            + ", ".join(address_link(pool.address, label=pool.name) for pool in POOLS),
             PROTOCOL,
         )
     update_breach("FX_PAUSED", alert, ", ".join(state.paused))

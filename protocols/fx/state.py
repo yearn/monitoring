@@ -5,6 +5,7 @@ from decimal import Decimal
 from typing import Any
 
 from utils.chainlink import read_feeds
+from utils.formatting import normalize_token_amount
 from utils.logger import get_logger
 from utils.web3_wrapper import Web3Client
 
@@ -12,7 +13,8 @@ PROTOCOL = "fx"
 logger = get_logger(PROTOCOL)
 
 WAD = 10**18
-USDC_UNIT = 10**6
+WAD_DECIMALS = 18
+USDC_DECIMALS = 6
 
 FXUSD = "0x085780639CC2cACd35E474e71f4d000e2405d8f6"
 FXSAVE = "0x7743e50F534a7f9F1791DdE7dCD89F7783Eefc39"
@@ -116,10 +118,6 @@ _ABI = [
 ]
 
 
-def _amount(raw: int, unit: int = WAD) -> Decimal:
-    return Decimal(raw) / unit
-
-
 def _collateral_prices(client: Web3Client, block_number: int) -> dict[str, tuple[Decimal, tuple[str, ...]]]:
     """Return the USD price of each long pool's collateral from Chainlink.
 
@@ -199,10 +197,21 @@ def load_state(client: Web3Client, block_number: int) -> FxState:
     for pool in (WSTETH_POOL, WBTC_POOL):
         info = values[f"info:{pool.name}"]
         price_usd, stale_feeds = prices[pool.address]
-        long_pools.append(LongPool(pool, _amount(info[2]), price_usd, _amount(info[4]), stale_feeds))
+        long_pools.append(
+            LongPool(
+                pool,
+                normalize_token_amount(info[2], WAD_DECIMALS),
+                price_usd,
+                normalize_token_amount(info[4], WAD_DECIMALS),
+                stale_feeds,
+            )
+        )
 
     fxusd_out, usdc_out = values["mix"]
-    fxusd_leg, usdc_leg = _amount(fxusd_out), _amount(usdc_out, USDC_UNIT)
+    fxusd_leg, usdc_leg = (
+        normalize_token_amount(fxusd_out, WAD_DECIMALS),
+        normalize_token_amount(usdc_out, USDC_DECIMALS),
+    )
     if fxusd_leg + usdc_leg <= 0:
         raise ValueError("Stability Pool previewRedeem returned no assets")
 
@@ -210,12 +219,12 @@ def load_state(client: Web3Client, block_number: int) -> FxState:
         oracles={pool.address: values[f"oracle:{pool.name}"] for pool in POOLS},
         paused=tuple(key.removeprefix("pause:") for key, value in values.items() if key.startswith("pause:") and value),
         long_pools=tuple(long_pools),
-        fxusd_supply=_amount(values["supply"]),
-        legacy_supply=_amount(values["legacy"]),
+        fxusd_supply=normalize_token_amount(values["supply"], WAD_DECIMALS),
+        legacy_supply=normalize_token_amount(values["legacy"], WAD_DECIMALS),
         fxsave_rate=int(values["rate"]),
         pool_fxusd_share=fxusd_leg / (fxusd_leg + usdc_leg),
-        curve_ema=_amount(values["ema"]),
-        curve_usdc=_amount(values["curve_usdc"], USDC_UNIT),
+        curve_ema=normalize_token_amount(values["ema"], WAD_DECIMALS),
+        curve_usdc=normalize_token_amount(values["curve_usdc"], USDC_DECIMALS),
     )
 
 
@@ -226,4 +235,6 @@ def load_nav(client: Web3Client, block_number: int) -> Decimal:
     stale, which must not stop the other checks.
     """
     contract = client.get_contract(FXSAVE, _ABI)
-    return _amount(client.execute(contract.functions.nav().call, block_identifier=block_number))
+    return normalize_token_amount(
+        client.execute(contract.functions.nav().call, block_identifier=block_number), WAD_DECIMALS
+    )
