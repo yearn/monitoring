@@ -177,13 +177,26 @@ def test_incident_reports_only_the_real_relink(sourcify: dict[str, Any]) -> None
 
 
 def test_incident_gist_reports_the_same_relink(sourcify: dict[str, Any]) -> None:
-    """The published diff shows the same address pair and says the library is not compared."""
+    """The published diff opens with the same address pair and says that the source is missing."""
     with patch("utils.upgrade_diff.upload_to_gist", return_value="https://gist.wavey.info/x") as upload:
         assert publish_upgrade_diff(OLD_BRIDGE, NEW_BRIDGE, 1)
     body = upload.call_args.args[0]
-    assert body.count("linked library ") == 1
-    assert f"linked library Deposit: {OLD_DEPOSIT} → {NEW_DEPOSIT}" in body
-    assert "changed library addresses is not compared here" in body
+    libraries, source = body.split("## Verified source")
+    assert (
+        f"- Deposit: [`{OLD_DEPOSIT}`](https://etherscan.io/address/{OLD_DEPOSIT}) → "
+        f"[`{NEW_DEPOSIT}`](https://etherscan.io/address/{NEW_DEPOSIT}) (**no verified source found**)"
+    ) in libraries
+    assert "DepositSweep" not in libraries
+    assert "No source file changes." in source
+    assert f"[`{NEW_BRIDGE}`](https://repo.sourcify.dev/1/{NEW_BRIDGE}) (Sourcify, match)" in libraries
+
+
+def test_gist_links_a_verified_library_to_its_source(sourcify: dict[str, Any]) -> None:
+    """A verified new library links to the provider that has its source."""
+    sourcify["contracts"][NEW_DEPOSIT] = _deposit(DEPOSIT_SOURCE)
+    with patch("utils.upgrade_diff.upload_to_gist", return_value="https://gist.wavey.info/x") as upload:
+        assert publish_upgrade_diff(OLD_BRIDGE, NEW_BRIDGE, 1)
+    assert f"[`{NEW_DEPOSIT}`](https://repo.sourcify.dev/1/{NEW_DEPOSIT}) (Sourcify, match)" in upload.call_args.args[0]
 
 
 def test_verified_library_change_is_diffed(sourcify: dict[str, Any]) -> None:

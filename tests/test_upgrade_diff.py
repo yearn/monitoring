@@ -110,7 +110,7 @@ def test_matching_sources_show_deployment_changes() -> None:
     )
     codes = tuple(b"\x73" + bytes.fromhex(address[2:]) for address in (OLD_IMPL, NEW_IMPL))
     with (
-        patch("utils.upgrade_diff.fetch_verified_contract", side_effect=[old, new]),
+        patch("utils.upgrade_diff.fetch_verified_contract", side_effect=[old, new, None]),
         patch("utils.linked_libraries._runtime_codes", return_value=codes),
         patch("utils.upgrade_diff.upload_to_gist", return_value=GIST_URL) as upload,
     ):
@@ -119,7 +119,7 @@ def test_matching_sources_show_deployment_changes() -> None:
     assert "No source file changes." in body
     assert body.index("## Verified source") < body.index("## Deployment changes")
     assert "compiler: v0.8.28 → v0.8.29" in body
-    assert f"linked library Lib: {OLD_IMPL} → {NEW_IMPL}" in body
+    assert body.index("## Changed linked libraries") < body.index("## Verified source")
     assert "constructor arguments: differ" in body
 
 

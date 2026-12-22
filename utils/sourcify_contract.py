@@ -12,6 +12,7 @@ from utils.verified_contract import ContractLookup, VerifiedContract
 logger = get_logger("utils.sourcify_contract")
 
 SOURCIFY_V2_API_URL = "https://sourcify.dev/server/v2/contract"
+SOURCIFY_REPO_URL = "https://repo.sourcify.dev"
 _USER_AGENT = "yearn-monitoring (+https://github.com/yearn/monitoring)"
 _LOOKUP_TIMEOUT = 5.0
 _MATCHES = ("match", "exact_match")
