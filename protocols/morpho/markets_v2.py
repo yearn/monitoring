@@ -1,39 +1,54 @@
 """Morpho VaultV2 markets / allocation / risk monitor.
 
-Fetches every configured V2 vault from Morpho GraphQL in one query (TVL,
-liquidity, ``MorphoMarketV1`` adapter positions), then batches market state /
-bad debt per chain. No RPC.
+Reads each configured V2 vault from the Morpho Read API (TVL, liquidity adapter,
+market adapter positions). Bad debt is calculated from borrow positions and the
+market oracle's on-chain price, see ``_positions.py``.
 
-Applies the shared [risk.py](./risk.py) policy against each market's
-``supplyAssetsUsd``. Withdrawable liquidity is derived from the vault's active
-liquidity adapter: idle assets plus the vault's position in the adapter's market,
-capped by that market's free cash, checked against ``V2_LIQUIDITY_THRESHOLD`` for
-every monitored vault (YV-collateral vaults also get the combined v1/v2 coverage
-check in ``markets.py``).
+Applies the shared [risk.py](./risk.py) policy against the vault's supply to each
+market. Withdrawable liquidity is derived from the vault's active liquidity
+adapter: idle assets plus the vault's position in the adapter's market, capped by
+that market's free cash, checked against ``V2_LIQUIDITY_THRESHOLD`` for every
+monitored vault (YV-collateral vaults also get the coverage check in
+``markets.py``).
+
+A vault, market, or chain that cannot be read does not stop the other checks: the
+run raises once they are done.
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
 
 from web3 import Web3
 
+from protocols.morpho._market_data import (
+    MarketConfigs,
+    PricedToken,
+    fetch_market_state,
+    fetch_markets,
+    fetch_priced_token,
+    format_market_link,
+    take_metadata_failures,
+)
+from protocols.morpho._positions import BadDebt, load_bad_debt
+from protocols.morpho._read_api import MorphoApiError, guard, require_int, require_key
 from protocols.morpho._shared import (
     PROTOCOL,
-    MarketMetrics,
+    FailureLog,
     MorphoV2MonitoringError,
-    execute_graphql,
-    fetch_market_metrics,
     format_low_liquidity_message,
-    get_market_url,
     get_vault_url,
-    require_configured_keys,
 )
-from protocols.morpho.config import (
-    VAULTS_V2_BY_CHAIN,
-    get_vault_query_config,
+from protocols.morpho._vault_data import (
+    MARKET_ADAPTER_KINDS,
+    V2Adapter,
+    fetch_v2_adapters,
+    fetch_v2_config,
+    fetch_v2_state,
 )
+from protocols.morpho.config import VAULTS_V2_BY_CHAIN, VaultConfig, iter_vaults
 from protocols.morpho.risk import (
     MAX_RISK_THRESHOLDS,
+    MIN_BAD_DEBT_POSITION_USD,
     MIN_VAULT_ASSETS_USD,
     V2_LIQUIDITY_THRESHOLD,
     assess_exposure,
@@ -47,17 +62,12 @@ from utils.telegram import TelegramError
 
 logger = get_logger("morpho.markets_v2")
 
-ADAPTER_TYPE_MARKET = "MorphoMarketV1"
-# GraphQL complexity scales with these `first` args — keep headroom under 1M.
-MAX_ADAPTERS_PER_VAULT = 3
-MAX_POSITIONS_PER_ADAPTER = 20
-
 
 @dataclass(frozen=True)
 class LiquidityMarket:
     """Morpho Blue market the vault's liquidity adapter withdraws from."""
 
-    label: str
+    market_id: str
     available_usd: float
     utilization: float
     vault_supply_usd: float
@@ -70,19 +80,22 @@ class LiquidityMarket:
 
 @dataclass
 class V2Vault:
-    """Yearn-curated V2 vault declared in ``VAULTS_V2_BY_CHAIN``."""
+    """Yearn-curated V2 vault declared in ``VAULTS_V2_BY_CHAIN``.
+
+    Every USD amount is a raw amount of the vault's asset at one price, so ratios
+    between them do not depend on the price.
+    """
 
     name: str
     address: str
     chain: Chain
-    asset_address: str
-    asset_symbol: str
+    asset: PricedToken
     risk_level: int
     total_assets_usd: float = 0.0
     idle_assets_usd: float = 0.0
     liquidity_adapter: Optional[str] = None
     liquidity_market: Optional[LiquidityMarket] = None
-    # market_id (lowercase) -> vault supply USD from MorphoMarketV1Adapter positions
+    # market_id (lowercase) -> vault supply USD across its market adapters
     market_allocations_usd: Dict[str, float] = field(default_factory=dict)
 
     @property
@@ -102,183 +115,101 @@ class MarketAssessment:
 
 
 # ----------------------------------------------------------------------------
-# Vault state fetch (static list → GraphQL)
+# Vault state fetch
 # ----------------------------------------------------------------------------
 
 
-_STATE_QUERY = f"""
-query VaultV2State($addresses: [String!]!) {{
-  vaultV2s(first: 200, where: {{ address_in: $addresses }}) {{
-    items {{
-      address
-      name
-      chain {{ id }}
-      asset {{ address symbol }}
-      totalAssetsUsd
-      idleAssetsUsd
-      liquidityAdapter {{ address }}
-      liquidityData {{
-        ... on MarketV1LiquidityData {{
-          market {{
-            marketId
-            loanAsset {{ symbol }}
-            collateralAsset {{ symbol }}
-            state {{ liquidityAssetsUsd utilization }}
-          }}
-        }}
-      }}
-      adapters(first: {MAX_ADAPTERS_PER_VAULT}) {{
-        items {{
-          address
-          type
-          ... on MorphoMarketV1Adapter {{
-            positions(first: {MAX_POSITIONS_PER_ADAPTER}) {{
-              items {{
-                state {{ supplyAssetsUsd }}
-                market {{ marketId }}
-              }}
-            }}
-          }}
-        }}
-      }}
-    }}
-  }}
-}}
-"""
+def load_v2_vault(chain: Chain, config: VaultConfig) -> V2Vault:
+    """Load totals, liquidity adapter, and market allocations of one configured vault.
 
-
-def discover_v2_vaults_by_chain() -> Dict[Chain, List[V2Vault]]:
-    """Load state + market allocations for every vault in ``VAULTS_V2_BY_CHAIN``.
-
-    Issues a single GraphQL ``vaultV2s`` query with adapter positions, then joins
-    back to the static list for risk level. Vaults with ``monitor_markets=False``
-    are skipped. Raises if the API omits a configured vault, returns a non-market
-    adapter, or hits the positions page size.
+    Raises:
+        MorphoApiError: If any part cannot be read or valued, or if the vault uses an
+            adapter that does not supply to Morpho Blue markets.
     """
-    market_vaults_by_chain = {
-        chain: tuple(vault for vault in vaults if vault.monitor_markets) for chain, vaults in VAULTS_V2_BY_CHAIN.items()
-    }
-    addr_to_meta, addresses, _chain_ids = get_vault_query_config(market_vaults_by_chain)
-
-    if not addresses:
-        return {}
-
-    data = execute_graphql(
-        _STATE_QUERY,
-        {"addresses": addresses},
-        "Vault V2 state",
-        error_type=MorphoV2MonitoringError,
-    )
-    items = data.get("vaultV2s", {}).get("items") or []
-    by_addr: dict[str, dict[str, Any]] = {item["address"].lower(): item for item in items}
-    require_configured_keys(
-        addr_to_meta,
-        by_addr,
-        "Vault V2 addresses",
-        error_type=MorphoV2MonitoringError,
+    context = f"vault V2 {config.address} on {chain.name}"
+    vault = fetch_v2_config(chain, config.address)
+    state = fetch_v2_state(chain, config.address)
+    adapters = fetch_v2_adapters(chain, config.address)
+    asset = fetch_priced_token(chain, require_key(require_key(vault, "asset", context), "address", context))
+    liquidity_adapter = require_key(vault, "liquidity_adapter", context)
+    return V2Vault(
+        name=config.name,
+        address=str(Web3.to_checksum_address(config.address)),
+        chain=chain,
+        asset=asset,
+        risk_level=config.risk_level,
+        total_assets_usd=asset.usd(require_int(state, "total_assets", context)),
+        idle_assets_usd=asset.usd(require_int(state, "idle_assets", context)),
+        liquidity_adapter=liquidity_adapter,
+        liquidity_market=_load_liquidity_market(
+            chain, asset, adapters, liquidity_adapter, require_key(vault, "liquidity_data", context)
+        ),
+        market_allocations_usd=_market_allocations_usd(asset, adapters),
     )
 
-    result: Dict[Chain, List[V2Vault]] = {chain: [] for chain, vaults in market_vaults_by_chain.items() if vaults}
-    for addr_lc, (chain, config) in addr_to_meta.items():
-        item = by_addr[addr_lc]
-        result.setdefault(chain, []).append(
-            V2Vault(
-                name=config.name,
-                address=Web3.to_checksum_address(item["address"]),
-                chain=chain,
-                asset_address=item["asset"]["address"],
-                asset_symbol=item["asset"]["symbol"],
-                risk_level=config.risk_level,
-                total_assets_usd=float(item.get("totalAssetsUsd") or 0),
-                idle_assets_usd=float(item.get("idleAssetsUsd") or 0),
-                liquidity_adapter=(item.get("liquidityAdapter") or {}).get("address"),
-                liquidity_market=_parse_liquidity_market(item, config.name, chain),
-                market_allocations_usd=_parse_market_allocations(item, config.name, chain),
+
+def _market_positions(adapter: V2Adapter) -> Dict[str, int]:
+    """Return a market adapter's supply by market ID, in raw units.
+
+    Raises:
+        MorphoApiError: If the adapter does not supply to Morpho Blue markets, or a
+            position has no value. Treating it as zero would hide its exposure.
+    """
+    if adapter.kind not in MARKET_ADAPTER_KINDS:
+        raise MorphoApiError(f"adapter {adapter.address} of kind {adapter.kind} has no Morpho Blue markets to check")
+    positions: Dict[str, int] = {}
+    for position in adapter.positions:
+        if position.supply_assets is None:
+            raise MorphoApiError(
+                f"Morpho API returned no expected_supply_assets for adapter {adapter.address} "
+                f"in market {position.market_id}"
             )
-        )
-
-    for chain, chain_vaults in result.items():
-        logger.info("Loaded %d V2 vault(s) on %s", len(chain_vaults), chain.name)
-    return result
+        positions[position.market_id] = positions.get(position.market_id, 0) + position.supply_assets
+    return positions
 
 
-def _parse_liquidity_market(item: Dict[str, Any], vault_name: str, chain: Chain) -> Optional[LiquidityMarket]:
-    """Resolve the active liquidity adapter's market and the vault's position in it.
-
-    Returns None when no liquidity adapter is set (only idle assets are withdrawable).
-    Raises if an adapter is set but its market or adapter positions cannot be resolved,
-    since treating unknown liquidity as zero would page on a data gap.
-    """
-    adapter_address = ((item.get("liquidityAdapter") or {}).get("address") or "").lower()
-    if not adapter_address:
-        return None
-
-    market = (item.get("liquidityData") or {}).get("market")
-    if not market:
-        raise MorphoV2MonitoringError(
-            f"Vault V2 {vault_name} on {chain.name} liquidity adapter {adapter_address} has no recognized market"
-        )
-    adapters = (item.get("adapters") or {}).get("items") or []
-    adapter = next((a for a in adapters if (a.get("address") or "").lower() == adapter_address), None)
-    if adapter is None:
-        raise MorphoV2MonitoringError(
-            f"Vault V2 {vault_name} on {chain.name} liquidity adapter {adapter_address} missing from adapters"
-        )
-
-    market_id = market["marketId"]
-    vault_supply_usd = sum(
-        float((position.get("state") or {}).get("supplyAssetsUsd") or 0)
-        for position in (adapter.get("positions") or {}).get("items") or []
-        if ((position.get("market") or {}).get("marketId") or "").lower() == market_id.lower()
-    )
-    loan = (market.get("loanAsset") or {}).get("symbol") or "?"
-    coll = (market.get("collateralAsset") or {}).get("symbol") or "idle"
-    state = market.get("state") or {}
-    return LiquidityMarket(
-        label=f"[{coll}/{loan}]({get_market_url(market_id, chain)})",
-        available_usd=float(state.get("liquidityAssetsUsd") or 0),
-        utilization=float(state.get("utilization") or 0),
-        vault_supply_usd=vault_supply_usd,
-    )
-
-
-def _parse_market_allocations(item: Dict[str, Any], vault_name: str, chain: Chain) -> Dict[str, float]:
-    """Aggregate MorphoMarketV1 position supply USD by market id."""
-    adapters = (item.get("adapters") or {}).get("items") or []
-    if len(adapters) >= MAX_ADAPTERS_PER_VAULT:
-        raise MorphoV2MonitoringError(
-            f"Vault V2 {vault_name} on {chain.name} returned {len(adapters)} adapters; "
-            f"raise MAX_ADAPTERS_PER_VAULT (currently {MAX_ADAPTERS_PER_VAULT})"
-        )
-
+def _market_allocations_usd(asset: PricedToken, adapters: tuple[V2Adapter, ...]) -> Dict[str, float]:
+    """Aggregate the vault's non-zero supply by market ID across its adapters."""
     allocations: Dict[str, float] = {}
     for adapter in adapters:
-        adapter_type = adapter.get("type")
-        if adapter_type != ADAPTER_TYPE_MARKET:
-            raise MorphoV2MonitoringError(
-                f"Vault V2 {vault_name} on {chain.name} has unsupported adapter type "
-                f"{adapter_type!r} at {adapter.get('address')} (expected {ADAPTER_TYPE_MARKET})"
-            )
-
-        positions = (adapter.get("positions") or {}).get("items") or []
-        if len(positions) >= MAX_POSITIONS_PER_ADAPTER:
-            raise MorphoV2MonitoringError(
-                f"Vault V2 {vault_name} on {chain.name} adapter {adapter.get('address')} "
-                f"returned {len(positions)} positions; raise MAX_POSITIONS_PER_ADAPTER "
-                f"(currently {MAX_POSITIONS_PER_ADAPTER})"
-            )
-
-        for position in positions:
-            market_id = ((position.get("market") or {}).get("marketId") or "").lower()
-            supply_usd = float((position.get("state") or {}).get("supplyAssetsUsd") or 0)
-            # Skip dust/idle positions (same idea as v1's >$10k active-market filter):
-            # zero vault supply means no allocation/risk contribution and no vault-level
-            # bad-debt alert for that market.
-            if not market_id or supply_usd <= 0:
-                continue
-            allocations[market_id] = allocations.get(market_id, 0.0) + supply_usd
-
+        for market_id, supply in _market_positions(adapter).items():
+            if supply > 0:
+                allocations[market_id] = allocations.get(market_id, 0.0) + asset.usd(supply)
     return allocations
+
+
+def _load_liquidity_market(
+    chain: Chain,
+    asset: PricedToken,
+    adapters: tuple[V2Adapter, ...],
+    liquidity_adapter: Optional[str],
+    liquidity_data: Optional[str],
+) -> Optional[LiquidityMarket]:
+    """Resolve the active liquidity adapter's market and the vault's position in it.
+
+    ``liquidity_data`` is the ID of the market the adapter withdraws from.
+
+    Returns None when no liquidity adapter is set (only idle assets are withdrawable).
+    Raises if an adapter is set but it or its market cannot be resolved, since
+    treating unknown liquidity as zero would page on a data gap.
+    """
+    if liquidity_adapter is None:
+        return None
+    adapter = next((a for a in adapters if a.address.lower() == liquidity_adapter.lower()), None)
+    if adapter is None:
+        raise MorphoApiError(f"liquidity adapter {liquidity_adapter} is missing from the vault's adapters")
+    market_id = (liquidity_data or "").lower()
+    positions = _market_positions(adapter)
+    if market_id not in positions:
+        raise MorphoApiError(f"liquidity adapter {liquidity_adapter} has no recognized market: {liquidity_data}")
+
+    state = fetch_market_state(chain, market_id)
+    return LiquidityMarket(
+        market_id=market_id,
+        available_usd=asset.usd(state.liquidity),
+        utilization=state.utilization,
+        vault_supply_usd=asset.usd(positions[market_id]),
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -308,14 +239,25 @@ def _send_vault_alert(alert: Alert) -> Optional[str]:
 
 def score_market_allocations(
     vault: V2Vault,
-    metrics: Dict[str, MarketMetrics],
+    markets: MarketConfigs,
+    bad_debts: Dict[str, BadDebt],
 ) -> List[str]:
     """Score every market allocation on a vault and emit consolidated alerts.
 
+    Args:
+        vault: The vault to score.
+        markets: Configuration of every allocated market. Idle markets carry no risk.
+        bad_debts: Bad debt by market ID. A market is absent when the vault's position
+            is negligible or the read failed; its allocation is scored all the same.
+
     Returns:
         Alerts that could not be delivered (see ``_send_vault_alert``).
+
+    Raises:
+        MorphoApiError: If a market's configuration is missing: idle funds would be
+            scored as an unknown risk-5 market.
     """
-    # TVL floor is enforced in analyze_v2_vault; empty allocations are a no-op.
+    # TVL floor is enforced in check_chain; empty allocations are a no-op.
     if not vault.market_allocations_usd:
         return []
 
@@ -324,9 +266,9 @@ def score_market_allocations(
     bad_debt_alerts: list[str] = []
 
     for market_id, allocation_usd in vault.market_allocations_usd.items():
-        assessment = _assess_market(vault, market_id, allocation_usd, metrics)
-        if assessment is None:
+        if markets[market_id].is_idle:
             continue
+        assessment = _assess_market(vault, market_id, allocation_usd, bad_debts.get(market_id))
         total_risk_score += assessment.risk_score
         if assessment.allocation_violation is not None:
             allocation_violations.append(assessment.allocation_violation)
@@ -344,35 +286,30 @@ def _assess_market(
     vault: V2Vault,
     market_id: str,
     allocation_usd: float,
-    metrics: Dict[str, MarketMetrics],
-) -> Optional[MarketAssessment]:
+    bad_debt: Optional[BadDebt],
+) -> MarketAssessment:
     """Calculate risk and alert details for one market exposure."""
-    market = metrics.get(market_id)
-    if market is None:
-        logger.info("No GraphQL data for market %s; skipping", market_id)
-        return None
-
-    allocation_ratio = min(allocation_usd / vault.total_assets_usd, 1.0)
     risk_level = get_market_risk_level(market_id, vault.chain)
     assessment = assess_exposure(
-        allocation_ratio,
+        allocation_usd / vault.total_assets_usd,
         risk_level,
         vault.risk_level,
-        bad_debt_usd=market.bad_debt.usd,
-        borrow_assets_usd=market.state.borrow_assets_usd,
+        bad_debt=bad_debt.assets if bad_debt else 0,
+        borrow_assets=bad_debt.borrow_assets if bad_debt else 0,
     )
-    market_label = _market_label(market, market_id, vault.chain)
     allocation_violation = None
     if assessment.allocation_exceeded:
         allocation_violation = (
-            f"- {market_label} (risk {risk_level}): {assessment.allocation_ratio:.1%} "
+            f"- {format_market_link(market_id, vault.chain)} (risk {risk_level}): {assessment.allocation_ratio:.1%} "
             f"(max: {assessment.allocation_threshold:.1%})"
         )
 
-    bad_debt_usd = market.bad_debt.usd
     bad_debt_alert = None
-    if assessment.bad_debt_exceeded:
-        bad_debt_alert = f"- {market_label}: ${bad_debt_usd:,.2f} ({assessment.bad_debt_ratio:.2%} of borrowed)"
+    if bad_debt and assessment.bad_debt_exceeded:
+        bad_debt_alert = (
+            f"- {format_market_link(market_id, vault.chain)}: ${vault.asset.usd(bad_debt.assets):,.2f} "
+            f"({assessment.bad_debt_ratio:.2%} of borrowed)"
+        )
 
     return MarketAssessment(
         risk_score=assessment.risk_score,
@@ -427,36 +364,22 @@ def _alert_vault_risk(vault: V2Vault, total_risk_score: float) -> List[str]:
     return [failure] if failure else []
 
 
-def _market_label(market: MarketMetrics, market_id: str, chain: Chain) -> str:
-    """Render a clickable Markdown label for a Morpho Blue market."""
-    loan = market.loan_asset.symbol or "?"
-    coll = market.collateral_asset.symbol if market.collateral_asset else "idle"
-    return f"[{coll}/{loan}]({get_market_url(market_id, chain)})"
+def analyze_v2_vault(
+    vault: V2Vault, markets: MarketConfigs, bad_debts: Dict[str, BadDebt], failures: FailureLog
+) -> None:
+    """Run all v2 monitoring checks for a single vault above the TVL minimum.
 
-
-def analyze_v2_vault(vault: V2Vault, metrics: Dict[str, MarketMetrics]) -> None:
-    """Run all v2 monitoring checks for a single vault.
-
-    An alert that cannot be delivered does not stop the remaining checks.
-
-    Raises:
-        MorphoV2MonitoringError: After every check has run, if any alert could not
-            be delivered, so ``main`` reports the vault as failed.
+    A check that fails, or an alert that cannot be delivered, is recorded on
+    ``failures`` and does not stop the remaining checks.
     """
-    if vault.total_assets_usd < MIN_VAULT_ASSETS_USD:
-        logger.info(
-            "Skipping V2 vault %s on %s: TVL $%s below $%s min",
-            vault.name,
-            vault.chain.name,
-            f"{vault.total_assets_usd:,.2f}",
-            f"{MIN_VAULT_ASSETS_USD:,.0f}",
-        )
-        return
-
-    undelivered = score_market_allocations(vault, metrics)
-    undelivered += check_low_liquidity(vault)
-    if undelivered:
-        raise MorphoV2MonitoringError(f"Undelivered alerts for {vault.address}: " + "; ".join(undelivered))
+    label = f"{vault.name} on {vault.chain.name}"
+    undelivered: List[str] = []
+    with failures.guard(f"{label} allocations"):
+        undelivered += score_market_allocations(vault, markets, bad_debts)
+    with failures.guard(f"{label} liquidity"):
+        undelivered += check_low_liquidity(vault)
+    for failure in undelivered:
+        failures.record(f"{label} undelivered alert", failure)
 
 
 def check_low_liquidity(vault: V2Vault) -> List[str]:
@@ -497,7 +420,7 @@ def _format_liquidity_source(vault: V2Vault) -> str:
     adapter_url = f"{vault.chain.explorer_url}/address/{vault.liquidity_adapter}"
     return lines + (
         f"🔌 Liquidity adapter: [{vault.liquidity_adapter}]({adapter_url})\n"
-        f"🏦 Liquidity market: {market.label}: vault supply ${market.vault_supply_usd:,.2f}, "
+        f"🏦 Liquidity market: {format_market_link(market.market_id, vault.chain)}: vault supply ${market.vault_supply_usd:,.2f}, "
         f"market cash ${market.available_usd:,.2f} ({market.utilization:.1%} utilized)\n"
     )
 
@@ -507,36 +430,55 @@ def _format_liquidity_source(vault: V2Vault) -> str:
 # ----------------------------------------------------------------------------
 
 
+def load_vaults(failures: FailureLog) -> Dict[Chain, List[V2Vault]]:
+    """Load every monitored vault above the TVL minimum, recording those that cannot be read.
+
+    Vaults with ``monitor_markets=False`` are skipped.
+    """
+    vaults: Dict[Chain, List[V2Vault]] = {}
+    for chain, config in iter_vaults(VAULTS_V2_BY_CHAIN):
+        if not config.monitor_markets:
+            continue
+        with failures.guard(f"{config.name} on {chain.name}"):
+            vault = load_v2_vault(chain, config)
+            if vault.total_assets_usd < MIN_VAULT_ASSETS_USD:
+                logger.info(
+                    "Skipping V2 vault %s on %s: TVL $%s below $%s min",
+                    vault.name,
+                    chain.name,
+                    f"{vault.total_assets_usd:,.2f}",
+                    f"{MIN_VAULT_ASSETS_USD:,.0f}",
+                )
+                continue
+            vaults.setdefault(chain, []).append(vault)
+    return vaults
+
+
+def check_chain(chain: Chain, vaults: List[V2Vault], failures: FailureLog) -> None:
+    """Run every check for one chain's vaults, reading each shared market once."""
+    supplied = [allocation for vault in vaults for allocation in vault.market_allocations_usd.items()]
+    markets = MarketConfigs()
+    bad_debts: Dict[str, BadDebt] = {}
+    with failures.guard(f"markets on {chain.name}"):
+        markets = fetch_markets(chain, (market_id for market_id, _ in supplied))
+        material = {market_id for market_id, supply_usd in supplied if supply_usd >= MIN_BAD_DEBT_POSITION_USD}
+        # A market without configuration fails the vaults that hold it, in score_market_allocations.
+        bad_debts = load_bad_debt(chain, (markets[m] for m in sorted(material) if m in markets), failures)
+
+    for vault in vaults:
+        analyze_v2_vault(vault, markets, bad_debts, failures)
+
+
 def main() -> None:
-    """Discover Yearn-relevant V2 vaults and run allocation/risk monitoring on each."""
+    """Run allocation, risk, bad debt, and liquidity monitoring on every configured V2 vault."""
     logger.info("Checking Morpho V2 vaults...")
-    vaults_by_chain = discover_v2_vaults_by_chain()
-    if not any(vaults_by_chain.values()):
-        logger.info("No matching V2 vaults found yet.")
-        return
+    failures = FailureLog()
+    for chain, vaults in load_vaults(failures).items():
+        check_chain(chain, vaults, failures)
 
-    failures: List[str] = []
-    for chain, vaults in vaults_by_chain.items():
-        if not vaults:
-            continue
-
-        market_ids = sorted({market_id for vault in vaults for market_id in vault.market_allocations_usd})
-        try:
-            metrics = fetch_market_metrics(market_ids, chain)
-        except Exception as e:
-            logger.exception("Failed to fetch market metrics on %s", chain.name)
-            failures.append(f"markets on {chain.name}: {type(e).__name__}: {e}")
-            continue
-
-        for vault in vaults:
-            try:
-                analyze_v2_vault(vault, metrics)
-            except Exception as e:
-                logger.exception("Failed to analyze V2 vault %s on %s", vault.address, chain.name)
-                failures.append(f"{vault.name} on {chain.name}: {type(e).__name__}: {e}")
-
-    if failures:
-        raise MorphoV2MonitoringError("Failed Morpho Vault V2 analyses: " + "; ".join(failures))
+    logger.info("Morpho V2 markets run used %d API requests", guard.requests_in_window)
+    failures.failures.extend(take_metadata_failures())
+    failures.raise_if_any("Failed Morpho Vault V2 analyses", MorphoV2MonitoringError)
 
 
 if __name__ == "__main__":

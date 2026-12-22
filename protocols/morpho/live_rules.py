@@ -189,7 +189,7 @@ def evaluate_v1(client: Any, chain: Chain, vault: VaultConfig, events: list[Gove
 def load_v2_snapshot(client: Any, chain: Chain, vault: VaultConfig, block: int) -> V2GovernanceSnapshot:
     """Read the parts of a V2 vault's governance snapshot the live rules need, on-chain.
 
-    The Morpho API lags the chain, so the daily job's GraphQL snapshot cannot be
+    The Morpho API lags the chain, so the daily job's snapshot cannot be
     used for a seconds-old event. Sentinels and allocators are mappings (not
     enumerable on-chain) and are not needed: no indexed event changes them.
     """

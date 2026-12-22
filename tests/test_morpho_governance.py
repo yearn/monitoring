@@ -6,8 +6,10 @@ from unittest.mock import MagicMock, patch
 
 from protocols.morpho import governance
 from protocols.morpho._alerts import VaultDiff
-from protocols.morpho._shared import MorphoMonitoringError, read_v1_vault_queues
+from protocols.morpho._shared import FailureLog, MorphoMonitoringError, read_v1_vault_queues
+from protocols.morpho.config import VaultConfig
 from protocols.morpho.governance import MarketGovernanceState
+from tests.morpho_api_fakes import FakeMorphoApi, http_error
 from utils.alert import AlertSeverity
 from utils.chains import Chain
 
@@ -26,30 +28,6 @@ def _state(market_id: str, **overrides: int) -> MarketGovernanceState:
 
 
 class TestMorphoV1GovernanceAlerts(unittest.TestCase):
-    def test_discovers_pending_caps_from_decoded_config_type(self) -> None:
-        """Recover unqueued cap targets and skip other pending config types."""
-        market_id = "0x" + "ab" * 32
-        response = {
-            "vaultByAddress": {
-                "state": {
-                    "pendingConfigs": {
-                        "items": [
-                            {"decodedData": {"__typename": "VaultSetGuardianPendingData"}},
-                            {
-                                "decodedData": {
-                                    "__typename": "VaultSetCapPendingData",
-                                    "market": {"marketId": market_id},
-                                }
-                            },
-                        ]
-                    }
-                }
-            }
-        }
-        with patch.object(governance, "execute_graphql", return_value=response) as execute:
-            self.assertEqual(governance.fetch_pending_cap_market_ids(VAULT, Chain.MAINNET), [market_id])
-        self.assertNotIn("functionName", execute.call_args.args[0])
-
     def test_new_pending_cap_alert_uses_shared_market_metadata(self) -> None:
         state = _state("0x" + "ab" * 32)
         diff = VaultDiff()
@@ -322,18 +300,102 @@ class TestMorphoV1GovernanceGrouping(unittest.TestCase):
         self.assertEqual(message.count("Adding new market"), 2)
 
 
+class TestMorphoV1PendingMarkets(unittest.TestCase):
+    QUEUED = b"\x01" * 32
+    PENDING = "0x" + "ab" * 32
+
+    def setUp(self) -> None:
+        self.api = FakeMorphoApi()
+        self.enterContext(self.api.serve())
+        self.api.add_v1_vault(1, VAULT, total=0, withdrawable=0, allocations={"0x" + "01" * 32: 0, self.PENDING: 0})
+        self.rows = self.api.routes[f"/v0/vaults-v1/1:{VAULT}/allocations"]["data"]["allocations"]
+
+    def _load(self, failures: FailureLog) -> list[bytes]:
+        contract = MagicMock(address=VAULT)
+        with patch.object(governance, "read_v1_vault_queues", return_value=[[self.QUEUED]]):
+            return governance._load_vault_market_ids(contract, Chain.MAINNET, MagicMock(), 1, failures)
+
+    def test_unqueued_market_with_a_pending_change_is_checked(self) -> None:
+        for change in ("supply_cap", "removal"):
+            with self.subTest(change):
+                failures = FailureLog()
+                self.rows[1]["pending"] = {"supply_cap": None, "removal": None, change: {"valid_at": 1}}
+                self.assertCountEqual(self._load(failures), [self.QUEUED, bytes.fromhex(self.PENDING[2:])])
+                self.assertEqual(failures.failures, [])
+
+    def test_failed_pending_read_is_recorded_and_queued_markets_are_still_checked(self) -> None:
+        self.api.routes[f"/v0/vaults-v1/1:{VAULT}/allocations"] = http_error(503)
+        failures = FailureLog()
+        self.assertEqual(self._load(failures), [self.QUEUED])
+        (failure,) = failures.failures
+        self.assertIn(f"pending caps of {VAULT} on MAINNET: MorphoApiError", failure)
+
+
 class TestMorphoV1GovernanceMain(unittest.TestCase):
+    OTHER = "0x" + "22" * 20
+
+    def _run_main(self, **patches: Any) -> tuple[list[tuple[str, list[str]]], str]:
+        """Run ``main`` for two mainnet vaults; return the findings sent per vault and the final error."""
+        configs = (VaultConfig("First", VAULT, 1), VaultConfig("Second", self.OTHER, 1))
+        client = MagicMock()
+        client.eth.contract.side_effect = lambda address, abi: MagicMock(address=address)
+        sent: list[tuple[str, list[str]]] = []
+        checks: dict[str, Any] = {
+            "read_v1_vault_queues": MagicMock(return_value=[[b"\x01" * 32]]),
+            "load_market_governance_states": lambda contract, ids, _client, _block: [
+                MarketGovernanceState(contract.address, market_id.hex(), 0, 0, 0, 0) for market_id in ids
+            ],
+            "check_market_governance_state": lambda _name, _state, _chain, diff: diff.alert(
+                AlertSeverity.LOW, "market"
+            ),
+            "check_timelock_and_guardian": lambda _contract, _client, diff, _block: diff.alert(
+                AlertSeverity.LOW, "roles"
+            ),
+        } | patches
+        error = ""
+        with (
+            patch.multiple(governance, VAULTS_V1_BY_CHAIN={Chain.MAINNET: configs}, **checks),
+            patch.object(governance.ChainManager, "get_client", return_value=client),
+            patch.object(governance, "record_daily_findings"),
+            patch.object(
+                governance,
+                "send_vault_alerts",
+                side_effect=lambda header, alerts, _protocol: sent.append((header, [a.body for a in alerts])),
+            ),
+        ):
+            try:
+                governance.main()
+            except MorphoMonitoringError as e:
+                error = str(e)
+        return sent, error
+
+    def test_failed_pending_reads_do_not_skip_any_on_chain_check(self) -> None:
+        """An API outage must leave removal, timelock, and guardian checks of every vault running."""
+        with FakeMorphoApi().serve():
+            sent, error = self._run_main()
+        self.assertEqual([bodies for _, bodies in sent], [["market", "roles"], ["market", "roles"]])
+        self.assertIn(f"pending caps of {VAULT} on MAINNET", error)
+        self.assertIn(f"pending caps of {self.OTHER} on MAINNET", error)
+
+    def test_failed_market_check_keeps_the_vaults_other_findings_and_the_next_vault(self) -> None:
+        states = MagicMock(side_effect=[ValueError("rpc down"), []])
+        with patch.object(governance, "fetch_pending_market_ids", return_value=[]):
+            sent, error = self._run_main(load_market_governance_states=states)
+        self.assertEqual([bodies for _, bodies in sent], [["roles"], ["roles"]])
+        self.assertIn("First on MAINNET market caps and removals: ValueError: rpc down", error)
+        self.assertNotIn("Second", error)
+
     def test_main_checks_every_configured_chain_and_continues_after_failure(self) -> None:
         checked: list[Chain] = []
 
-        def fake_get_data_for_chain(chain: Chain) -> None:
+        def fake_get_data_for_chain(chain: Chain, _failures: FailureLog) -> None:
             checked.append(chain)
             if chain == Chain.MAINNET:
                 raise RuntimeError("rpc down")
 
         with (
             patch("protocols.morpho.governance.get_data_for_chain", side_effect=fake_get_data_for_chain),
-            self.assertRaisesRegex(governance.MorphoMonitoringError, "MAINNET: RuntimeError: rpc down"),
+            self.assertRaisesRegex(MorphoMonitoringError, "MAINNET: RuntimeError: rpc down"),
         ):
             governance.main()
 

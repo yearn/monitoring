@@ -111,17 +111,6 @@ def iter_vaults(vaults_by_chain: dict[Chain, tuple[VaultConfig, ...]]) -> Iterab
             yield chain, vault
 
 
-def get_vault_query_config(
-    vaults_by_chain: dict[Chain, tuple[VaultConfig, ...]],
-) -> tuple[dict[str, tuple[Chain, VaultConfig]], list[str], list[int]]:
-    """Flatten vault configuration for GraphQL queries and response joins."""
-    entries = list(iter_vaults(vaults_by_chain))
-    metadata = {vault.address.lower(): (chain, vault) for chain, vault in entries}
-    addresses = [vault.address for _, vault in entries]
-    chain_ids = sorted({chain.chain_id for chain, _ in entries})
-    return metadata, addresses, chain_ids
-
-
 def get_vault_config(vault_address: str, chain: Chain, *, version: int) -> VaultConfig:
     """Return a configured vault or fail for an unknown address/version."""
     vaults_by_chain = _get_vaults_by_version(version)

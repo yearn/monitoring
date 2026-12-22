@@ -18,7 +18,8 @@ from eth_abi import decode as abi_decode
 from eth_utils import to_checksum_address
 from web3 import Web3
 
-from protocols.morpho._shared import fetch_asset_metadata, fetch_market_metadata, get_market_url
+from protocols.morpho._market_data import fetch_asset_metadata, fetch_market_metadata
+from protocols.morpho._shared import get_market_url
 from utils.calldata.decoder import resolve_selector
 from utils.chains import Chain
 from utils.formatting import format_token_amount, format_with_suffix

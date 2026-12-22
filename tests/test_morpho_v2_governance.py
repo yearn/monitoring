@@ -9,9 +9,11 @@ from web3 import Web3
 from protocols.morpho import governance_v2
 from protocols.morpho._alerts import LOSS_PREFIX
 from protocols.morpho._shared import ABI_VAULT_V2, MorphoV2MonitoringError
+from protocols.morpho._vault_data import AdapterKind
 from protocols.morpho.config import VaultConfig
 from protocols.morpho.governance_v2 import PendingConfig, V2GovernanceSnapshot
 from protocols.morpho.v2_decoders import submit_data_key
+from tests.morpho_api_fakes import FakeMorphoApi, http_error
 from utils.alert import AlertSeverity
 from utils.chains import Chain
 from utils.telegram import MAX_MESSAGE_LENGTH
@@ -63,9 +65,9 @@ def _submit_log(address: str, data: bytes, deadline: int, index: int, tx_hash: s
     }
 
 
-def _pending(*tx_hashes: str, deadline: int = DEADLINE) -> dict[str, Any]:
-    items = [{"validAt": deadline, "txHash": tx_hash} for tx_hash in tx_hashes]
-    return {"items": items, "pageInfo": {"countTotal": len(items)}}
+def _pending(*tx_hashes: str, deadline: int = DEADLINE) -> list[dict[str, Any]]:
+    """Build the Read API's rows for operations submitted in ``tx_hashes``."""
+    return [{"submitted_transaction_hash": tx_hash, "executable_at_timestamp": str(deadline)} for tx_hash in tx_hashes]
 
 
 def _rpc_client() -> MagicMock:
@@ -77,12 +79,22 @@ def _rpc_client() -> MagicMock:
     return client
 
 
-def _fetch_snapshots(items: list[dict[str, Any]], client: MagicMock) -> dict[str, V2GovernanceSnapshot]:
-    """Run ``fetch_governance_snapshots`` for mainnet vaults built from GraphQL ``items``."""
-    configs = tuple(VaultConfig(f"Vault {index}", item["address"], 1) for index, item in enumerate(items))
+def _serve_vaults(pending: dict[str, list[dict[str, Any]]]) -> FakeMorphoApi:
+    """Serve mainnet vaults with the given pending operations by vault address."""
+    api = FakeMorphoApi()
+    for address, rows in pending.items():
+        checksummed = Web3.to_checksum_address(address)
+        api.add_v2_vault(1, checksummed)
+        api.pages[f"/v0/vaults-v2/1:{checksummed}/pending-governance-actions"] = [rows]
+    return api
+
+
+def _fetch_snapshots(api: FakeMorphoApi, client: MagicMock, *addresses: str) -> dict[str, V2GovernanceSnapshot]:
+    """Run ``fetch_governance_snapshots`` for mainnet vaults served by ``api``."""
+    configs = tuple(VaultConfig(f"Vault {index}", address, 1) for index, address in enumerate(addresses or (VAULT,)))
     with (
+        api.serve(),
         patch.object(governance_v2, "VAULTS_V2_BY_CHAIN", {Chain.MAINNET: configs}),
-        patch.object(governance_v2, "execute_graphql", return_value={"vaultV2s": {"items": items}}),
         patch.object(governance_v2.ChainManager, "get_client", return_value=client),
     ):
         snapshots = governance_v2.fetch_governance_snapshots()
@@ -240,7 +252,7 @@ class TestMorphoV2GovernanceVaultGrouping(unittest.TestCase):
         old = "0x" + "ee" * 20
         state = {
             governance_v2.morpho_key(VAULT.lower(), "owner", governance_v2.ROLE_TYPE): "0x" + "ff" * 20,
-            governance_v2.morpho_key(VAULT.lower(), "curator", governance_v2.ROLE_TYPE): snapshot.curator.lower(),
+            governance_v2.morpho_key(VAULT.lower(), "curator", governance_v2.ROLE_TYPE): str(snapshot.curator).lower(),
             governance_v2.morpho_key(VAULT.lower(), "sentinels", governance_v2.SET_TYPE): old.lower(),
             governance_v2.morpho_key(VAULT.lower(), "allocators", governance_v2.SET_TYPE): old.lower(),
             governance_v2.morpho_key(VAULT.lower(), "adapters", governance_v2.SET_TYPE): old.lower(),
@@ -274,8 +286,8 @@ class TestMorphoV2GovernanceVaultGrouping(unittest.TestCase):
             pending_configs=[],
         )
         state = {
-            governance_v2.morpho_key(VAULT.lower(), "owner", governance_v2.ROLE_TYPE): snapshot.owner.lower(),
-            governance_v2.morpho_key(VAULT.lower(), "curator", governance_v2.ROLE_TYPE): snapshot.curator.lower(),
+            governance_v2.morpho_key(VAULT.lower(), "owner", governance_v2.ROLE_TYPE): str(snapshot.owner).lower(),
+            governance_v2.morpho_key(VAULT.lower(), "curator", governance_v2.ROLE_TYPE): str(snapshot.curator).lower(),
         }
 
         self.assertEqual(self._run(snapshot, state), [])
@@ -293,8 +305,8 @@ class TestMorphoV2GovernanceVaultGrouping(unittest.TestCase):
             pending_configs=[],
         )
         state = {
-            governance_v2.morpho_key(VAULT.lower(), "owner", governance_v2.ROLE_TYPE): snapshot.owner.lower(),
-            governance_v2.morpho_key(VAULT.lower(), "curator", governance_v2.ROLE_TYPE): snapshot.curator.lower(),
+            governance_v2.morpho_key(VAULT.lower(), "owner", governance_v2.ROLE_TYPE): str(snapshot.owner).lower(),
+            governance_v2.morpho_key(VAULT.lower(), "curator", governance_v2.ROLE_TYPE): str(snapshot.curator).lower(),
             # Non-empty baseline so the allocator diff is not silent seeding.
             governance_v2.morpho_key(VAULT.lower(), "allocators", governance_v2.SET_TYPE): "0x" + "ee" * 20,
         }
@@ -419,15 +431,87 @@ class TestMorphoV2GovernanceVaultGrouping(unittest.TestCase):
 
 
 class TestMorphoV2GovernanceFetch(unittest.TestCase):
-    def test_fetch_fails_if_api_omits_configured_vaults(self) -> None:
-        response = MagicMock()
-        response.json.return_value = {"data": {"vaultV2s": {"items": []}}}
+    PATH = f"/v0/vaults-v2/1:{Web3.to_checksum_address(VAULT)}"
 
+    def setUp(self) -> None:
+        self.api = _serve_vaults({VAULT: []})
+
+    def _snapshot(self) -> V2GovernanceSnapshot:
+        return _fetch_snapshots(self.api, _rpc_client())[VAULT]
+
+    def test_reads_roles_adapters_and_assets(self) -> None:
+        self.api.add_v2_vault(1, Web3.to_checksum_address(VAULT), total=9, allocations={"0x" + "ab" * 32: 7})
+        self.api.routes[f"{self.PATH}/allocators"] = {"data": [{"role_address": VAULT2}, {"role_address": A1}]}
+        snapshot = self._snapshot()
+        adapter = Web3.to_checksum_address("0x" + "33" * 20)
+        self.assertEqual(snapshot.owner, Web3.to_checksum_address("0x" + "44" * 20))
+        self.assertEqual(snapshot.curator, "")
+        self.assertEqual(snapshot.sentinels, [])
+        self.assertEqual(snapshot.allocators, [A1, Web3.to_checksum_address(VAULT2)])
+        self.assertEqual(snapshot.adapters, [adapter])
+        self.assertEqual(snapshot.adapter_assets, {adapter: 7})
+        self.assertEqual(snapshot.market_v1_adapters, [adapter])
+        self.assertEqual((snapshot.asset_symbol, snapshot.asset_decimals, snapshot.total_assets), ("USDC", 6, 9))
+        self.assertEqual((snapshot.read_failures, snapshot.pending_error), ([], ""))
+
+    def test_failed_part_is_unknown_and_the_others_are_still_read(self) -> None:
+        for suffix, attribute in (("", "owner"), ("/sentinels", "sentinels"), ("/allocators", "allocators")):
+            with self.subTest(attribute):
+                self.setUp()
+                self.api.routes[self.PATH + suffix] = http_error(400)
+                snapshot = self._snapshot()
+                self.assertIsNone(getattr(snapshot, attribute))
+                self.assertEqual(len(snapshot.read_failures), 1)
+                self.assertIsNotNone(snapshot.adapters)
+                self.assertEqual(snapshot.pending_error, "")
+
+    def test_unknown_adapters_skip_the_pending_diff(self) -> None:
+        """Without adapter assets, removing a funded adapter would look routine."""
+        self.api.routes[f"{self.PATH}/allocations"] = {"data": {}}
+        snapshot = self._snapshot()
+        self.assertIsNone(snapshot.adapters)
+        self.assertIn("adapter assets are unknown", snapshot.pending_error)
+        self.assertEqual(len(snapshot.read_failures), 1)
+
+        self.api.add_v2_vault(1, Web3.to_checksum_address(VAULT))
+        (row,) = self.api.routes[f"{self.PATH}/allocations"]["data"]["allocations"]
+        row["caps"][-1]["real_assets"] = None
+        snapshot = self._snapshot()
+        self.assertEqual(len(snapshot.adapters or []), 1)
+        self.assertIn("no real_assets", snapshot.pending_error)
+
+    def test_unknown_adapter_kind_is_reported_and_still_diffed(self) -> None:
+        self.api.add_v2_vault(1, Web3.to_checksum_address(VAULT), kind="unknown")
+        snapshot = self._snapshot()
+        self.assertEqual(len(snapshot.adapters or []), 1)
+        self.assertEqual(snapshot.market_v1_adapters, [])
+        self.assertIn("unsupported kind 'unknown'", snapshot.read_failures[0])
+
+    def test_unread_roles_keep_the_cache_and_do_not_alert(self) -> None:
+        state: dict[str, str] = {}
+        sent: list[Any] = []
+        known = _snapshot([])
+        known.owner, known.allocators = A1, [A1]
         with (
-            patch("protocols.morpho._shared.request_with_retry", return_value=response),
-            self.assertRaisesRegex(MorphoV2MonitoringError, "omitted configured Vault V2 governance"),
+            patch(
+                "protocols.morpho.governance_v2.get_last_value_for_key_from_file",
+                side_effect=lambda _filename, key: state.get(key, 0),
+            ),
+            patch(
+                "protocols.morpho.governance_v2.write_last_value_to_file",
+                side_effect=lambda _filename, key, value: state.__setitem__(key, str(value)),
+            ),
+            patch("protocols.morpho._alerts.send_alert", side_effect=sent.append),
         ):
-            governance_v2.fetch_governance_snapshots()
+            governance_v2.diff_and_alert(known)
+            cached = dict(state)
+            governance_v2.diff_and_alert(V2GovernanceSnapshot(known.name, known.address, known.chain))
+            self.assertEqual((sent, state), ([], cached))
+            changed = _snapshot([])
+            changed.owner, changed.allocators = Web3.to_checksum_address(VAULT2), [A1]
+            governance_v2.diff_and_alert(changed)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Owner changed", sent[0].message)
 
 
 class TestMorphoV2PendingVerification(unittest.TestCase):
@@ -446,7 +530,7 @@ class TestMorphoV2PendingVerification(unittest.TestCase):
         client = _rpc_client()
         client.execute_batch.side_effect = [[{"logs": logs, "blockNumber": BLOCK}], [DEADLINE, DEADLINE, 0]]
 
-        snapshot = _fetch_snapshots([{"address": VAULT, "pendingConfigs": _pending(TX1, TX1)}], client)[VAULT]
+        snapshot = _fetch_snapshots(_serve_vaults({VAULT: _pending(TX1, TX1)}), client)[VAULT]
 
         client.eth.get_transaction_receipt.assert_called_once_with(TX1)
         self.assertEqual(snapshot.pending_error, "")
@@ -464,12 +548,9 @@ class TestMorphoV2PendingVerification(unittest.TestCase):
         receipts = [{"logs": [_submit_log(VAULT, self.ADD, DEADLINE, 0, TX1)], "blockNumber": BLOCK}]
         receipts.append({"logs": [], "blockNumber": BLOCK})
         client.execute_batch.side_effect = [receipts, [DEADLINE]]
-        items = [
-            {"address": VAULT, "pendingConfigs": _pending(TX1)},
-            {"address": VAULT2, "pendingConfigs": _pending(TX2)},
-        ]
 
-        snapshots = _fetch_snapshots(items, client)
+        api = _serve_vaults({VAULT: _pending(TX1), VAULT2: _pending(TX2)})
+        snapshots = _fetch_snapshots(api, client, VAULT, VAULT2)
 
         self.assertEqual(client.execute_batch.call_count, 2)
         self.assertEqual(snapshots[VAULT].pending_configs, [PendingConfig(DEADLINE, "addAdapter", self.ADD, TX1)])
@@ -480,12 +561,8 @@ class TestMorphoV2PendingVerification(unittest.TestCase):
     def test_rpc_failure_marks_only_vaults_with_submissions(self) -> None:
         client = _rpc_client()
         client.execute_batch.side_effect = ValueError("receipt batch timed out")
-        items = [
-            {"address": VAULT, "pendingConfigs": _pending(TX1)},
-            {"address": VAULT2, "pendingConfigs": _pending()},
-        ]
 
-        snapshots = _fetch_snapshots(items, client)
+        snapshots = _fetch_snapshots(_serve_vaults({VAULT: _pending(TX1), VAULT2: []}), client, VAULT, VAULT2)
 
         self.assertIn("ValueError: receipt batch timed out", snapshots[VAULT].pending_error)
         self.assertEqual(snapshots[VAULT2].pending_error, "")
@@ -498,24 +575,46 @@ class TestMorphoV2PendingVerification(unittest.TestCase):
             [{"logs": [_submit_log(VAULT, self.ADD, DEADLINE, 0, TX1)], "blockNumber": BLOCK}]
         ]
 
-        snapshot = _fetch_snapshots([{"address": VAULT, "pendingConfigs": _pending(TX1)}], client)[VAULT]
+        snapshot = _fetch_snapshots(_serve_vaults({VAULT: _pending(TX1)}), client)[VAULT]
 
         self.assertIn("RPC head precedes a Submit receipt", snapshot.pending_error)
         self.assertEqual(client.execute_batch.call_count, 1)
 
     def test_invalid_pending_lists_fail_the_vault_without_rpc(self) -> None:
-        cases = {
-            "null list": None,
-            "incomplete page": {"items": [{"validAt": DEADLINE, "txHash": TX1}], "pageInfo": {"countTotal": 2}},
-            "missing count": {"items": [], "pageInfo": None},
-            "null txHash": {"items": [{"validAt": DEADLINE, "txHash": None}], "pageInfo": {"countTotal": 1}},
+        checksummed = Web3.to_checksum_address(VAULT)
+        path = f"/v0/vaults-v2/1:{checksummed}/pending-governance-actions"
+        cases: dict[str, Any] = {
+            "failed read": http_error(400),
+            "null list": {"data": None, "cursor": None},
+            "missing cursor": {"data": _pending(TX1)},
+            "null hash": {"data": [{**_pending(TX1)[0], "submitted_transaction_hash": None}], "cursor": None},
+            "null deadline": {"data": [{**_pending(TX1)[0], "executable_at_timestamp": None}], "cursor": None},
         }
-        for name, pending in cases.items():
+        for name, response in cases.items():
             with self.subTest(name):
+                api = _serve_vaults({VAULT: []})
+                del api.pages[path]
+                api.routes[path] = response
                 client = _rpc_client()
-                snapshot = _fetch_snapshots([{"address": VAULT, "pendingConfigs": pending}], client)[VAULT]
-                self.assertIn(VAULT, snapshot.pending_error)
+                snapshot = _fetch_snapshots(api, client)[VAULT]
+                self.assertIn(checksummed, snapshot.pending_error)
                 client.execute_batch.assert_not_called()
+
+    def test_operations_on_every_page_are_verified(self) -> None:
+        api = _serve_vaults({VAULT: []})
+        path = f"/v0/vaults-v2/1:{Web3.to_checksum_address(VAULT)}/pending-governance-actions"
+        api.pages[path] = [_pending(TX1), _pending(TX2)]
+        remove = _build("removeAdapter(address)", ["address"], [A1])
+        client = _rpc_client()
+        client.execute_batch.side_effect = [
+            [
+                {"logs": [_submit_log(VAULT, data, DEADLINE, 0, tx_hash)], "blockNumber": BLOCK}
+                for data, tx_hash in ((self.ADD, TX1), (remove, TX2))
+            ],
+            [DEADLINE, DEADLINE],
+        ]
+        snapshot = _fetch_snapshots(api, client)[VAULT]
+        self.assertEqual([pc.function_name for pc in snapshot.pending_configs], ["addAdapter", "removeAdapter"])
 
     def test_unverified_pending_list_does_not_resolve_cached_operations(self) -> None:
         state: dict[str, str] = {}
@@ -575,7 +674,7 @@ def _loss_snapshot(pending_configs: list[PendingConfig], adapter_assets: int) ->
     snapshot.asset_decimals = 6
     snapshot.total_assets = 4_000_000 * 10**6
     snapshot.adapter_assets = {ADAPTER: adapter_assets}
-    snapshot.adapter_types = {ADAPTER: "MorphoMarketV1"}
+    snapshot.adapter_kinds = {ADAPTER: AdapterKind.MARKET_V1_V2}
     return snapshot
 
 
@@ -690,7 +789,7 @@ class TestMorphoV2LossDelivery(unittest.TestCase):
 
 
 class TestMorphoV2GovernanceMainAdapters(unittest.TestCase):
-    def test_adapter_read_failure_still_runs_graphql_diff_and_fails_the_run(self) -> None:
+    def test_adapter_read_failure_still_runs_the_snapshot_diff_and_fails_the_run(self) -> None:
         snapshot = _loss_snapshot([], 1)
         diffed: list[Any] = []
 
@@ -712,13 +811,5 @@ class TestMorphoV2GovernanceMainAdapters(unittest.TestCase):
             governance_v2.main()
 
         load.assert_called_once_with(Chain.MAINNET, [ADAPTER])
-        # The GraphQL diff still ran, with the adapter diff skipped.
+        # The snapshot diff still ran, with the adapter diff skipped.
         self.assertEqual(diffed, [(snapshot, None)])
-
-
-class TestMorphoV2GovernanceQuery(unittest.TestCase):
-    def test_configured_vaults_fit_in_one_page(self) -> None:
-        """The query fetches a single page; outgrowing it would fail every run."""
-        from protocols.morpho.config import VAULTS_V2_BY_CHAIN, iter_vaults
-
-        self.assertLessEqual(len(list(iter_vaults(VAULTS_V2_BY_CHAIN))), governance_v2.GOVERNANCE_PAGE_SIZE)

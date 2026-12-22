@@ -1,20 +1,15 @@
 """Shared helpers used by both v1 and v2 Morpho monitors."""
 
-import time
-from dataclasses import dataclass
+from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Optional, Sequence
-
-import requests
+from typing import Any, Sequence
 
 from utils.abi import load_abi
 from utils.chains import Chain
-from utils.config import Config
 from utils.formatting import format_duration, format_token_amount, format_with_suffix
-from utils.http_client import request_with_retry
 from utils.logger import get_logger
 
-API_URL = "https://api.morpho.org/graphql"
 MORPHO_URL = "https://app.morpho.org"
 PROTOCOL = "morpho"
 
@@ -29,59 +24,34 @@ class MorphoV2MonitoringError(MorphoMonitoringError):
     """Raised when configured Morpho Vault V2 monitoring is incomplete."""
 
 
-def _is_retryable_graphql_error(error: dict[str, Any]) -> bool:
-    """Return True for transient GraphQL error statuses that may resolve on retry."""
-    return error.get("status") == "INTERNAL_SERVER_ERROR"
+class FailureLog:
+    """Collects failures so one broken read does not stop the unrelated checks after it.
 
-
-def execute_graphql(
-    query: str,
-    variables: dict[str, Any],
-    context: str,
-    *,
-    error_type: type[MorphoMonitoringError] = MorphoMonitoringError,
-) -> dict[str, Any]:
-    """Execute a strict Morpho GraphQL request and return its data object.
-
-    Retries on transient GraphQL body-level errors (e.g. INTERNAL_SERVER_ERROR)
-    in addition to the HTTP-level retries performed by ``request_with_retry``.
+    Nothing recorded here is reported until ``raise_if_any``, which every monitor
+    must call once all of its checks have run.
     """
-    retries = Config.get_retry_count()
-    backoff_factor = Config.get_backoff_factor()
 
-    for attempt in range(retries + 1):
+    def __init__(self) -> None:
+        self.failures: list[str] = []
+
+    def record(self, label: str, error: Exception | str) -> None:
+        """Record one failure under a label naming what could not be checked."""
+        detail = f"{type(error).__name__}: {error}" if isinstance(error, Exception) else error
+        self.failures.append(f"{label}: {detail}")
+
+    @contextmanager
+    def guard(self, label: str) -> Generator[None]:
+        """Record an exception raised in the block and continue after it."""
         try:
-            response = request_with_retry("post", API_URL, json={"query": query, "variables": variables})
-        except requests.RequestException as exc:
-            raise error_type(f"Failed to fetch {context}: {exc}") from exc
+            yield
+        except Exception as e:  # noqa: BLE001 - reported by raise_if_any after the other checks ran
+            logger.exception("Failed Morpho check: %s", label)
+            self.record(label, e)
 
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise error_type(f"Morpho returned invalid JSON while fetching {context}") from exc
-
-        errors = payload.get("errors")
-        if errors:
-            if all(_is_retryable_graphql_error(e) for e in errors) and attempt < retries:
-                wait_time = backoff_factor * (2**attempt)
-                logger.warning(
-                    "Morpho GraphQL transient error (attempt %d/%d): %s. Retrying in %.1fs...",
-                    attempt + 1,
-                    retries + 1,
-                    errors,
-                    wait_time,
-                )
-                time.sleep(wait_time)
-                continue
-            raise error_type(f"Morpho GraphQL errors fetching {context}: {errors}")
-
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise error_type(f"Morpho GraphQL returned no data while fetching {context}")
-        return data
-
-    # Unreachable — loop always returns or raises.
-    raise error_type(f"Morpho GraphQL failed after {retries + 1} attempts for {context}")
+    def raise_if_any(self, headline: str, error_type: type[MorphoMonitoringError] = MorphoMonitoringError) -> None:
+        """Raise one error naming every recorded failure."""
+        if self.failures:
+            raise error_type(f"{headline}: " + "; ".join(self.failures))
 
 
 MORPHO_BLUE_ABI_PATH = "protocols/morpho/abi/morpho_blue.json"
@@ -203,19 +173,6 @@ def format_amount_at_risk(raw: int, decimals: int | None, symbol: str | None, to
     return amount
 
 
-def require_configured_keys(
-    expected: Iterable[str],
-    found: Iterable[str],
-    context: str,
-    *,
-    error_type: type[MorphoMonitoringError] = MorphoMonitoringError,
-) -> None:
-    """Raise when a GraphQL collection omits any configured key."""
-    missing = sorted({key.lower() for key in expected} - {key.lower() for key in found})
-    if missing:
-        raise error_type(f"Morpho API omitted configured {context}: " + ", ".join(missing))
-
-
 def get_chain_name(chain: Chain) -> str:
     """Return the chain segment used in Morpho frontend URLs."""
     if chain == Chain.MAINNET:
@@ -253,180 +210,3 @@ def format_low_liquidity_message(
         f"💰 Liquidity: ${liquidity_usd:,.2f} ({liquidity_ratio:.1%} of ${total_assets_usd:,.2f})\n"
         f"📊 Min threshold: {threshold:.1%}\n"
     )
-
-
-def fetch_market_metadata(market_id: str, chain: Chain) -> dict[str, Any] | None:
-    """Fetch symbols and loan decimals for a Morpho market.
-
-    Returns None on error so alert rendering can fall back to decoded calldata.
-    """
-    query = """
-    query GetMarket($marketId: String!, $chainId: Int!) {
-        marketById(marketId: $marketId, chainId: $chainId) {
-            lltv
-            loanAsset { symbol, decimals }
-            collateralAsset { symbol }
-        }
-    }
-    """
-    try:
-        data = execute_graphql(
-            query,
-            {"marketId": market_id, "chainId": chain.chain_id},
-            f"market metadata for {market_id} on {chain.name}",
-        )
-        market = data["marketById"]
-        collateral_symbol = market["collateralAsset"]["symbol"] if market.get("collateralAsset") else "idle"
-        loan_asset = market["loanAsset"]
-        return {
-            "name": f"{collateral_symbol}/{loan_asset['symbol']}",
-            "loan_symbol": loan_asset["symbol"],
-            "loan_decimals": int(loan_asset["decimals"]),
-            "lltv": int(market.get("lltv") or 0),
-        }
-    except Exception as e:
-        logger.warning("Failed to fetch market metadata for %s: %s", market_id, e)
-        return None
-
-
-def fetch_asset_metadata(address: str, chain: Chain) -> dict[str, Any] | None:
-    """Fetch the symbol and decimals for an ERC-20 token by address.
-
-    Uses Morpho's ``assetByAddress`` query. Returns None on error so alert
-    rendering can fall back to the raw address.
-    """
-    query = """
-    query GetAsset($address: String!, $chainId: Int!) {
-        assetByAddress(address: $address, chainId: $chainId) {
-            symbol
-            decimals
-        }
-    }
-    """
-    try:
-        data = execute_graphql(
-            query,
-            {"address": address, "chainId": chain.chain_id},
-            f"asset metadata for {address} on {chain.name}",
-        )
-        asset = data.get("assetByAddress")
-        if not asset:
-            return None
-        return {"symbol": asset["symbol"], "decimals": int(asset["decimals"])}
-    except Exception as e:
-        logger.warning("Failed to fetch asset metadata for %s: %s", address, e)
-        return None
-
-
-@dataclass(frozen=True)
-class Asset:
-    """Token metadata as returned by Morpho GraphQL."""
-
-    address: str
-    symbol: str
-    decimals: Optional[int] = None
-
-
-@dataclass(frozen=True)
-class MarketState:
-    """Per-market borrow/supply balances at the time of query."""
-
-    utilization: float
-    borrow_assets: int
-    supply_assets: int
-    borrow_assets_usd: float
-    supply_assets_usd: float
-
-
-@dataclass(frozen=True)
-class BadDebt:
-    """Bad debt accrued on a market."""
-
-    underlying: int
-    usd: float
-
-
-@dataclass(frozen=True)
-class MarketMetrics:
-    """State + bad debt for a single Morpho Blue market."""
-
-    market_id: str
-    loan_asset: Asset
-    collateral_asset: Optional[Asset]
-    state: MarketState
-    bad_debt: BadDebt
-
-
-def _parse_asset(raw: Optional[Dict[str, Any]]) -> Optional[Asset]:
-    if not raw:
-        return None
-    return Asset(
-        address=raw.get("address", ""),
-        symbol=raw.get("symbol", ""),
-        decimals=raw.get("decimals"),
-    )
-
-
-def _parse_market_metrics(raw: Dict[str, Any]) -> MarketMetrics:
-    state_raw = raw.get("state") or {}
-    bad_debt_raw = raw.get("badDebt") or {}
-    loan_asset = _parse_asset(raw.get("loanAsset")) or Asset(address="", symbol="")
-    return MarketMetrics(
-        market_id=raw["marketId"],
-        loan_asset=loan_asset,
-        collateral_asset=_parse_asset(raw.get("collateralAsset")),
-        state=MarketState(
-            utilization=float(state_raw.get("utilization") or 0),
-            borrow_assets=int(state_raw.get("borrowAssets") or 0),
-            supply_assets=int(state_raw.get("supplyAssets") or 0),
-            borrow_assets_usd=float(state_raw.get("borrowAssetsUsd") or 0),
-            supply_assets_usd=float(state_raw.get("supplyAssetsUsd") or 0),
-        ),
-        bad_debt=BadDebt(
-            underlying=int(bad_debt_raw.get("underlying") or 0),
-            usd=float(bad_debt_raw.get("usd") or 0),
-        ),
-    )
-
-
-def fetch_market_metrics(market_ids: List[str], chain: Chain) -> Dict[str, MarketMetrics]:
-    """Fetch state + bad debt for a batch of market IDs.
-
-    Returns a dict keyed by lowercase market_id mapping to a ``MarketMetrics``
-    dataclass. Raises if Morpho returns errors or omits a requested market.
-    """
-    if not market_ids:
-        return {}
-
-    query = """
-    query GetMarkets($keys: [String!]!, $chainId: Int!) {
-        markets(where: { uniqueKey_in: $keys, chainId_in: [$chainId] }) {
-            items {
-                marketId
-                loanAsset { address, symbol, decimals }
-                collateralAsset { address, symbol }
-                state {
-                    utilization
-                    borrowAssets
-                    supplyAssets
-                    borrowAssetsUsd
-                    supplyAssetsUsd
-                }
-                badDebt { underlying, usd }
-            }
-        }
-    }
-    """
-    keys = [mid.lower() for mid in market_ids]
-    data = execute_graphql(
-        query,
-        {"keys": keys, "chainId": chain.chain_id},
-        f"market metrics on {chain.name}",
-        error_type=MorphoV2MonitoringError,
-    )
-    items = data.get("markets", {}).get("items", []) or []
-    metrics = {item["marketId"].lower(): _parse_market_metrics(item) for item in items}
-    missing_market_ids = sorted(set(keys) - set(metrics))
-    if missing_market_ids:
-        raise MorphoV2MonitoringError("Morpho API omitted configured market IDs: " + ", ".join(missing_market_ids))
-    return metrics
