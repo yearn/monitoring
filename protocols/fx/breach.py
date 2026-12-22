@@ -6,7 +6,7 @@ from utils.alert import Alert, AlertSeverity, send_alert
 from utils.alert_reminder import mark_alert_sent, remind_if_due
 from utils.cache import cache_filename, get_last_value_for_key_from_file, write_last_value_to_file
 
-_RANK = {None: 0, AlertSeverity.HIGH: 1, AlertSeverity.CRITICAL: 2}
+_RANK = {None: 0, AlertSeverity.LOW: 1, AlertSeverity.HIGH: 2, AlertSeverity.CRITICAL: 3}
 
 
 def deliver(alert: Alert) -> None:
@@ -56,6 +56,7 @@ def band_severity(
     *,
     high: Decimal,
     critical: Decimal | None = None,
+    low: Decimal | None = None,
     margin: Decimal = Decimal(0),
     above: bool = False,
 ) -> AlertSeverity | None:
@@ -69,10 +70,12 @@ def band_severity(
         previous: Severity currently latched for this check.
         high: HIGH limit.
         critical: CRITICAL limit, if any.
+        low: LOW (informational) limit, if any.
         margin: Recovery needed to leave a level.
         above: True when values above the limit are bad, False when values below are.
     """
-    for severity, limit in ((AlertSeverity.CRITICAL, critical), (AlertSeverity.HIGH, high)):
+    limits = ((AlertSeverity.CRITICAL, critical), (AlertSeverity.HIGH, high), (AlertSeverity.LOW, low))
+    for severity, limit in limits:
         if limit is None:
             continue
         slack = margin if _RANK[previous] >= _RANK[severity] else Decimal(0)

@@ -183,7 +183,7 @@ protocols:
       - name: "fxSAVE NAV"
         description: "nav() at least 0.25% below its 24h high is HIGH, repeated every 24h"
       - name: "Stability Pool Mix"
-        description: "fxUSD share of the pool behind fxSAVE: >80% HIGH, >90% CRITICAL; repeated every 24h while HIGH and every 6h while CRITICAL"
+        description: "fxUSD share of the pool behind fxSAVE: >90% LOW, >95% HIGH, >98% CRITICAL; repeated every 24h while HIGH and every 6h while CRITICAL"
       - name: "Curve USDC/fxUSD"
         description: "EMA price outside 0.995-1.005 or USDC side <2M is HIGH, repeated every 24h"
       - name: "Pauses"

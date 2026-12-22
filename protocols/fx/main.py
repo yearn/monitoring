@@ -39,9 +39,10 @@ FXSAVE_RATE_CRITICAL_DROP_BPS = 100
 NAV_MAX_DAILY_DROP = Decimal("0.0025")
 NAV_WINDOW_SECONDS = 24 * 60 * 60
 
-POOL_FXUSD_SHARE_HIGH = Decimal("0.80")
-POOL_FXUSD_SHARE_CRITICAL = Decimal("0.90")
-POOL_FXUSD_SHARE_MARGIN = Decimal("0.02")
+POOL_FXUSD_SHARE_LOW = Decimal("0.90")
+POOL_FXUSD_SHARE_HIGH = Decimal("0.95")
+POOL_FXUSD_SHARE_CRITICAL = Decimal("0.98")
+POOL_FXUSD_SHARE_MARGIN = Decimal("0.01")
 
 CURVE_EMA_MAX_DEVIATION = Decimal("0.005")
 CURVE_EMA_MARGIN = Decimal("0.0005")
@@ -219,6 +220,7 @@ def check_pool_mix(state: FxState) -> None:
         latched(key)[0],
         high=POOL_FXUSD_SHARE_HIGH,
         critical=POOL_FXUSD_SHARE_CRITICAL,
+        low=POOL_FXUSD_SHARE_LOW,
         margin=POOL_FXUSD_SHARE_MARGIN,
         above=True,
     )
@@ -226,7 +228,7 @@ def check_pool_mix(state: FxState) -> None:
         severity,
         "*fxSAVE Stability Pool Mostly fxUSD*\n"
         "fxSAVE redemptions pay out this mix, so exits to USDC depend on the Curve pool.\n"
-        f"fxUSD share: {share:.1%} (HIGH above {POOL_FXUSD_SHARE_HIGH:.0%}, "
+        f"fxUSD share: {share:.1%} (info above {POOL_FXUSD_SHARE_LOW:.0%}, HIGH above {POOL_FXUSD_SHARE_HIGH:.0%}, "
         f"CRITICAL above {POOL_FXUSD_SHARE_CRITICAL:.0%})\n"
         f"Curve USDC side: {state.curve_usdc:,.0f} USDC\n"
         f"Stability Pool: {link(STABILITY_POOL)}",

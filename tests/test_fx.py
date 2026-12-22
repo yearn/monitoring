@@ -12,7 +12,7 @@ from protocols.fx import breach, main, state
 from utils import alert_reminder
 from utils.alert import Alert, AlertSeverity
 
-HIGH, CRITICAL = AlertSeverity.HIGH, AlertSeverity.CRITICAL
+LOW, HIGH, CRITICAL = AlertSeverity.LOW, AlertSeverity.HIGH, AlertSeverity.CRITICAL
 D = Decimal
 
 
@@ -150,15 +150,26 @@ def test_pool_mix_levels_and_hysteresis(fx: Harness) -> None:
         main.check_pool_mix(replace(healthy(), pool_fxusd_share=D(share)))
         return fx.severities()
 
-    assert check("0.80") == []
-    assert check("0.81") == [HIGH]
-    assert check("0.91") == [CRITICAL]
-    assert check("0.89") == []
-    assert check("0.91") == []
-    assert check("0.85") == []  # back to HIGH, no new alert
-    assert check("0.91") == [CRITICAL]
+    assert check("0.90") == []
+    assert check("0.91") == [LOW]
+    assert check("0.96") == [HIGH]
+    assert check("0.985") == [CRITICAL]
+    assert check("0.975") == []  # still CRITICAL: recovery needs 97%
+    assert check("0.985") == []
+    assert check("0.96") == []  # back to HIGH, no new alert
+    assert check("0.985") == [CRITICAL]
     assert check("0.50") == []
-    assert check("0.81") == [HIGH]
+    assert check("0.96") == [HIGH]
+
+
+@pytest.mark.parametrize(("share", "reminders"), [("0.92", 0), ("0.96", 2), ("0.99", 8)])
+def test_pool_mix_hourly_runs_only_remind(fx: Harness, share: str, reminders: int) -> None:
+    breached = replace(healthy(), pool_fxusd_share=D(share))
+    for _ in range(49):  # two days of hourly runs
+        main.check_pool_mix(breached)
+        fx.now += 3600
+    assert len(fx.sent) == 1 + reminders
+    assert all(alert.message.startswith(alert_reminder.REMINDER_PREFIX) for alert in fx.sent[1:])
 
 
 def test_curve_checks(fx: Harness) -> None:
@@ -218,7 +229,7 @@ def test_nav_compares_with_the_rolling_24h_high(fx: Harness) -> None:
 
 
 def test_undelivered_breach_stays_pending(fx: Harness) -> None:
-    breached = replace(healthy(), pool_fxusd_share=D("0.95"))
+    breached = replace(healthy(), pool_fxusd_share=D("0.99"))
     fx.deliver = False
     with pytest.raises(RuntimeError):
         main.check_pool_mix(breached)
