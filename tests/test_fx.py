@@ -152,11 +152,31 @@ def test_stale_price_fails_the_check_and_keeps_the_latch(fx: Harness) -> None:
     assert fx.severities() == [HIGH, HIGH]
 
     # xstETH looks recovered, but from a stale price: it is not judged and stays latched.
-    stale = replace(low, collateral=D("1.50"), stale_feeds=(state.ETH_USD_FEED,))
-    with pytest.raises(main.StaleCollateralPriceError, match=state.ETH_USD_FEED):
+    stale = replace(low, collateral=D("1.50"), unusable_feeds=(state.ETH_USD_FEED,))
+    with pytest.raises(main.CollateralPriceError, match=state.ETH_USD_FEED):
         main.check_collateral_ratios(replace(healthy(), long_pools=(stale, replace(other, collateral=D("1.04")))))
     assert fx.severities() == [CRITICAL]  # the pool after the stale one is still checked
     assert fx.cache[f"FX_COLLATERAL_RATIO_{state.WSTETH_POOL.address.lower()}"] == "HIGH|"
+
+
+def test_breach_keeps_reminding_while_its_price_is_unusable(fx: Harness) -> None:
+    low = state.LongPool(state.WSTETH_POOL, D("1.00"), D(1000), D(1000))
+    main.check_collateral_ratios(replace(healthy(), long_pools=(low,)))
+    assert fx.severities() == [CRITICAL]
+    unusable = replace(healthy(), long_pools=(replace(low, unusable_feeds=(state.ETH_USD_FEED,)),))
+    for _ in range(12):
+        fx.now += 3600
+        with pytest.raises(main.CollateralPriceError, match="ETH/USD"):
+            main.check_collateral_ratios(unusable)
+    assert "Ratio Unknown" in fx.sent[0].message
+    assert fx.severities() == [CRITICAL, CRITICAL]
+
+
+def test_unusable_price_without_a_breach_only_fails_the_check(fx: Harness) -> None:
+    pool = replace(healthy().long_pools[0], unusable_feeds=(state.ETH_USD_FEED,))
+    with pytest.raises(main.CollateralPriceError):
+        main.check_collateral_ratios(replace(healthy(), long_pools=(pool,)))
+    assert fx.sent == []
 
 
 def test_pool_mix_levels_and_hysteresis(fx: Harness) -> None:
@@ -310,7 +330,7 @@ def test_main_runs_remaining_checks_when_nav_reverts(fx: Harness, monkeypatch: p
     monkeypatch.setattr(main.ChainManager, "get_client", lambda _chain: client)
     monkeypatch.setattr(main, "load_state", lambda *_args: replace(healthy(), paused=("PoolManager",)))
     monkeypatch.setattr(main, "load_nav", reverted)
-    with pytest.raises(main.FxCheckError, match="fxSAVE NAV"):
+    with pytest.raises(main.FxCheckError, match="fxSAVE NAV .ValueError: stale feed"):
         main.main()
     assert fx.severities() == [HIGH]
 
@@ -359,9 +379,14 @@ def test_load_state_decodes_a_batch_at_one_block(monkeypatch: pytest.MonkeyPatch
     # ETH/USD is past its 1h heartbeat plus buffer; WBTC/BTC is inside its 24h one.
     ages = {state.ETH_USD_FEED: 4201, state.BTC_USD_FEED: 4200, state.WBTC_BTC_FEED: 80_000}
 
+    answers: dict[str, int] = {}
+
     def read_feeds(_client: Any, feeds: list[str], block_identifier: int) -> dict[str, Any]:
         return {
-            feed: SimpleNamespace(price=prices[feed], round_data=SimpleNamespace(updated_at=block_time - ages[feed]))
+            feed: SimpleNamespace(
+                price=prices[feed],
+                round_data=SimpleNamespace(answer=answers.get(feed, 1), updated_at=block_time - ages[feed]),
+            )
             for feed in feeds
         }
 
@@ -379,10 +404,21 @@ def test_load_state_decodes_a_batch_at_one_block(monkeypatch: pytest.MonkeyPatch
     current = state.load_state(client, 123)
 
     assert set(blocks) == {123}
-    assert current.long_pools[0].stale_feeds == (state.ETH_USD_FEED,)
-    assert current.long_pools[1].stale_feeds == ()
+    assert current.long_pools[0].unusable_feeds == (state.ETH_USD_FEED,)
+    assert current.long_pools[1].unusable_feeds == ()
     assert current.paused == ("ShortPoolManager",)
     assert current.oracles == healthy().oracles
     assert current.long_pools[1].collateral_ratio == D(200) * D(49_500) / D(5_000_000)
     assert current.pool_fxusd_share == D("0.25")
     assert current.curve_usdc == D(3_000_000)
+
+    answers[state.BTC_USD_FEED] = 0
+    assert state.load_state(client, 123).long_pools[1].unusable_feeds == (state.BTC_USD_FEED,)
+
+    def reverted(*_args: object, **_kwargs: object) -> dict[str, Any]:
+        raise ValueError("No data present")
+
+    monkeypatch.setattr(state, "read_feeds", reverted)
+    unpriced = state.load_state(client, 123)
+    assert [pool.unusable_feeds for pool in unpriced.long_pools] == list(state.COLLATERAL_FEEDS.values())
+    assert unpriced.oracles == current.oracles  # everything that needs no price is still read

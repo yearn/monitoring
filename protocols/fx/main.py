@@ -6,6 +6,7 @@ from decimal import Decimal
 
 from protocols.fx.state import (
     CURVE_USDC_FXUSD,
+    FEED_NAMES,
     FXSAVE,
     FXUSD,
     POOLS,
@@ -57,12 +58,16 @@ KEY_NAV_SAMPLES = "FX_FXSAVE_NAV_SAMPLES"
 KEY_NAV_BREACH_HIGH = "FX_FXSAVE_NAV_BREACH_HIGH"
 
 
+# An RPC error can carry a whole response body; the full text is in the log.
+MAX_ERROR_LENGTH = 300
+
+
 class FxCheckError(Exception):
     """At least one f(x) check failed; the others still ran."""
 
 
-class StaleCollateralPriceError(Exception):
-    """A Chainlink feed behind a collateral ratio has stopped updating."""
+class CollateralPriceError(Exception):
+    """A Chainlink feed behind a collateral ratio is stale, not positive or unreadable."""
 
 
 def check_oracles(state: FxState) -> None:
@@ -120,19 +125,35 @@ def check_supply(state: FxState) -> None:
 def check_collateral_ratios(state: FxState) -> None:
     """Alert when a long pool's Chainlink-priced collateral ratio is low.
 
-    A pool priced from a stale feed is not judged and keeps its latch: an old price
-    can hide a shortfall or fake a recovery. The check fails instead, after the
-    other pools are done.
+    A pool priced from an unusable feed is not judged and keeps its latch: an old
+    price can hide a shortfall or fake a recovery. A breach already alerted is still
+    reminded. The check fails after the other pools are done.
 
     Raises:
-        StaleCollateralPriceError: A feed behind a pool's price is past its heartbeat.
+        CollateralPriceError: A feed behind a pool's price cannot be used.
     """
-    stale: list[str] = []
+    unpriced: list[str] = []
     for long_pool in state.long_pools:
         ratio = long_pool.collateral_ratio
         key = f"FX_COLLATERAL_RATIO_{long_pool.pool.address.lower()}"
-        if long_pool.stale_feeds:
-            stale.append(f"{long_pool.pool.name} ({', '.join(long_pool.stale_feeds)})")
+        if long_pool.unusable_feeds:
+            unpriced.append(
+                f"{long_pool.pool.name} ({', '.join(f'{FEED_NAMES[feed]} {feed}' for feed in long_pool.unusable_feeds)})"
+            )
+            previous = latched(key)[0]
+            if previous is not None:
+                feeds = ", ".join(address_link(feed, label=FEED_NAMES[feed]) for feed in long_pool.unusable_feeds)
+                breach = Alert(
+                    previous,
+                    f"*f(x) {long_pool.pool.name} Collateral Ratio Unknown*\n"
+                    f"It was last below its {previous.value} limit and cannot be checked now, "
+                    "because a Chainlink price is unusable.\n"
+                    f"Feeds: {feeds}\n"
+                    f"Debt: {long_pool.debt:,.0f} fxUSD\n"
+                    f"Pool: {address_link(long_pool.pool.address)}",
+                    PROTOCOL,
+                )
+                update_breach(key, breach)
             continue
         if ratio is None:
             update_breach(key, None)
@@ -156,8 +177,8 @@ def check_collateral_ratios(state: FxState) -> None:
             PROTOCOL,
         )
         update_breach(key, alert or None)
-    if stale:
-        raise StaleCollateralPriceError(f"Stale Chainlink price, collateral ratio not checked: {'; '.join(stale)}")
+    if unpriced:
+        raise CollateralPriceError(f"unusable Chainlink price for {'; '.join(unpriced)}")
 
 
 def check_fxsave_rate(rate: int) -> None:
@@ -335,7 +356,7 @@ def main() -> None:
             check()
         except Exception as error:  # noqa: BLE001 - one failed check must not hide the others
             logger.exception("f(x) %s check failed", name)
-            failed.append(f"{name} ({type(error).__name__})")
+            failed.append(f"{name} ({type(error).__name__}: {str(error)[:MAX_ERROR_LENGTH]})")
     if failed:
         raise FxCheckError(f"f(x) checks failed at block {block_number}: {', '.join(failed)}")
 
