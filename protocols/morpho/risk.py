@@ -133,6 +133,7 @@ MARKETS_RISK_2 = {
         "0x30767836635facec1282e6ef4a5981406ed4e72727b3a63a3a72c74e8279a8d7",  # LBTC/cbBTC -> lltv 94.5%, oracle: RedStone Price Feed for LBTC_FUNDAMENTAL: https://app.redstone.finance/app/feeds/base/lbtc_fundamental/
         "0x0b2df036bb06b49d893a8f5578cb5a31619f46d7a79cbf11783838204cfdf9e3",  # YFI/USDC -> lltv 77%, oracle: Chainlink YFI/USD and Chainlink USDC/USD.
         "0x0ca10126f6c94cbd9cf0a48cc9516ae5e3dec5aa68303e6d988ee37c5149bf0d",  # cbETH/USDC -> lltv 77%, oracle: MorphoChainlinkOracleV2 Chainlink cbETH/USD; no quote feed (USDC = $1).
+        "0x7d3f751bf7006ac705a32784935410ccd661f1c92a96b67df51107fc4ca56755",  # VVV/USDC -> lltv 62.5%, oracle: MorphoChainlinkOracleV2 — Chainlink VVV/USD and Chainlink USDC/USD.
     ],
     Chain.KATANA: [
         "0xfe6cb1b88d8830a884f2459962f4b96ae6e38416af086b8ae49f5d0f7f9fc0cd",  # POL/vbUSDC -> lltv 77%, oracle: Chainlink POL/USD and Chainlink USDC/USD
@@ -190,7 +191,6 @@ MARKETS_RISK_3 = {
         "0x0103cbcd14c690f68a91ec7c84607153311e9954c94ac6eac06c9462db3fabb6",  # rETH/EURC -> lltv 94.5%, oracle: Chainlink rETH/ETH, high risk oracle
         "0x73527ddd796e6d4f48387adaae36f6f3d49d606d7f2a15eb0c931416a58875d8",  # cbDOGE/USDC -> lltv 62.5%, oracle: Chainlink DOGE/USD
         "0x6b18063dad27c7493f47350f7c066f430e004feb78d00e9b1d46d6b5098fee92",  # VVV/USDC -> lltv 77%, oracle: MorphoChainlinkOracleV2 — Chainlink VVV/USD (OCR2); no quote feed (USDC = $1).
-        "0x7d3f751bf7006ac705a32784935410ccd661f1c92a96b67df51107fc4ca56755",  # VVV/USDC -> lltv 62.5%, oracle: MorphoChainlinkOracleV2 — Chainlink VVV/USD and Chainlink USDC/USD.
     ],
     Chain.KATANA: [
         "0xf7fc5cc82200ddf8f23188ddbd6727eda2c8bc41863e91fb767bbc6e4f71890e",  # siUSD/vbUSDC -> lltv 86%, oracle: MorphoChainlinkOracleV2, Chainlink SIUSD/USD; no quote feed (vbUSDC = USD).
