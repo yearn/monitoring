@@ -248,16 +248,11 @@ def _create_upgrade_diff(old_impl: str, new_impl: str, chain_id: int, deadline: 
     return upload_to_gist(body, title=title, timeout=timeout, retries=0)
 
 
-def _provenance(contract: VerifiedContract) -> str:
-    """Name the source provider and how well the source matched."""
-    return ", ".join(
-        [contract.provider, *([contract.match_quality.replace("_", " ")] if contract.match_quality else [])]
-    )
-
-
 def _source_label(contract: VerifiedContract) -> str:
     """Show the provenance and any missing constructor data for one side."""
-    labels = [_provenance(contract)]
+    labels = [contract.provider]
+    if contract.match_quality:
+        labels.append(contract.match_quality.replace("_", " "))
     if contract.constructor_arguments is None:
         labels.append("constructor arguments unavailable")
     if not contract.settings:
@@ -266,7 +261,7 @@ def _source_label(contract: VerifiedContract) -> str:
 
 
 def _format_relinks(relinks: list[Relink], chain_id: int, deadline: float) -> str:
-    """List the changed libraries, and whether the source of each new one is verified.
+    """List the changed libraries, linking each address to its source where it is published.
 
     Args:
         relinks: Linked libraries whose address changed.
@@ -276,29 +271,35 @@ def _format_relinks(relinks: list[Relink], chain_id: int, deadline: float) -> st
     Returns:
         A Markdown section shown before the implementation's own source diff.
     """
-    # Leave time for the upload: the gist is still useful without these labels.
+    # Leave time for the upload: the gist is still useful without these lookups.
     lookup_deadline = deadline - REQUEST_TIMEOUT_SECONDS
 
-    def describe(relink: Relink) -> str:
-        change = f"- {relink.name}: "
-        change += (
-            relink.old_address if relink.old_address == NOT_LINKED else _address_link(relink.old_address, chain_id)
-        )
-        if relink.new_address == NOT_LINKED:
-            return f"{change} → {NOT_LINKED}"
-        timeout = _request_timeout(lookup_deadline)
-        library = None
-        if timeout is not None:
-            library = fetch_verified_contract(
-                chain_id, relink.new_address, timeout=timeout, retries=0, deadline=lookup_deadline
-            )
-        if not library:
-            return f"{change} → {_address_link(relink.new_address, chain_id)} (**no verified source found**)"
-        return f"{change} → {_source_link(relink.new_address, chain_id, library)} ({_provenance(library)})"
+    def lookup(address: str) -> VerifiedContract | None:
+        timeout = None if address == NOT_LINKED else _request_timeout(lookup_deadline)
+        if timeout is None:
+            return None
+        return fetch_verified_contract(chain_id, address, timeout=timeout, retries=0, deadline=lookup_deadline)
 
+    addresses = list(dict.fromkeys(address for lib in relinks for address in (lib.old_address, lib.new_address)))
     with ThreadPoolExecutor(max_workers=MAX_DIFF_WORKERS) as pool:
-        lines = list(pool.map(describe, relinks))
-    note = "These library addresses changed. The code deployed at them is not compared below."
+        records = dict(zip(addresses, pool.map(lookup, addresses), strict=True))
+
+    def link(address: str) -> str:
+        if address == NOT_LINKED:
+            return address
+        record = records[address]
+        return _source_link(address, chain_id, record) if record else _address_link(address, chain_id)
+
+    lines: list[str] = []
+    for lib in relinks:
+        line = f"- {lib.name}: {link(lib.old_address)} → {link(lib.new_address)}"
+        if lib.new_address != NOT_LINKED and not records[lib.new_address]:
+            line += " (**no published source code found, so this change can't be reviewed here**)"
+        lines.append(line)
+    note = (
+        "The new implementation calls different library contracts. Their code is part of this upgrade, but the diff "
+        "below only covers the implementation itself."
+    )
     return "## Changed linked libraries\n\n" + note + "\n\n" + "\n".join(lines)
 
 
