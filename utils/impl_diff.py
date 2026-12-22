@@ -44,7 +44,14 @@ import threading
 from dataclasses import dataclass, field, replace
 
 from utils.abi_surface import AbiSurfaceDiff, abi_functions, diff_abi_surface
-from utils.linked_libraries import NOT_LINKED, relinked_libraries
+from utils.library_diff import (
+    LibraryChange,
+    diff_linked_libraries,
+    format_library_change,
+    library_storage_gaps,
+    unvalidated_libraries,
+)
+from utils.linked_libraries import compare_deployed_libraries
 from utils.logger import get_logger
 from utils.namespaced_storage import NamespaceComparison, compare_non_positional
 from utils.solidity_text import FunctionDef, contract_functions, value_type_declarations
@@ -142,19 +149,6 @@ class ImplTarget:
 
 
 @dataclass(frozen=True)
-class LibraryChange:
-    """A linked library whose address differs between the implementations."""
-
-    name: str
-    old_address: str
-    new_address: str
-    files: SourceFilesDiff | None = None  # None when either side is unlinked or unverified
-    settings: SettingsDiff | None = None  # None when either side is unlinked or unverified
-    mixed_providers: bool = False  # the two sources could not be read from one provider
-    source_problems: list[str] = field(default_factory=list)  # why the storage check can't cover it
-
-
-@dataclass(frozen=True)
 class ImplDiff:
     """Deterministic evidence about one implementation swap."""
 
@@ -199,32 +193,18 @@ def diff_implementations(old_addr: str, new_addr: str, chain_id: int) -> ImplDif
         unvalidated.append(_UNVALIDATED_MODIFIERS)
 
     files = diff_source_files(old.sources, new.sources)
-    settings = diff_compiler_settings(old, new)
+    links = compare_deployed_libraries(chain_id, (old_addr, old), (new_addr, new))
+    settings = diff_compiler_settings(old, new, links)
     if not settings.complete:
         unvalidated.append(_UNVALIDATED_SETTINGS)
-    libraries = _diff_linked_libraries(old, new, chain_id)
-    unvalidated.extend(
-        f"linked library {lib.name}: source of {lib.old_address} or {lib.new_address} is not verified, so how its "
-        "behavior changed is unknown; a copy in the implementation's bundle is not proof of what is deployed"
-        for lib in libraries
-        if lib.files is None and NOT_LINKED not in (lib.old_address, lib.new_address)
-    )
-    unvalidated.extend(
-        f"linked library {lib.name}: its two sources come from different providers, so some differences may be formatting"
-        for lib in libraries
-        if lib.mixed_providers
-    )
-    unvalidated.extend(
-        f"linked library {name}: the verified record does not establish its deployed address, so it was not compared"
-        for name in settings.unconfirmed_libraries
-    )
+    libraries = diff_linked_libraries(links, old, new, chain_id)
+    unvalidated.extend(unvalidated_libraries(links, libraries))
     unvalidated.append(_UNVALIDATED_EXTERNAL)
 
     # Storage coverage gaps go in the storage section, beside the verdict they
     # hold back — not in Unvalidated items, which never affect a verdict.
-    storage, namespaces, storage_verdict = _compare_storage(
-        old, new, old_addr, new_addr, chain_id, _library_storage_gaps(libraries, settings)
-    )
+    library_gaps = library_storage_gaps(links, libraries, old, new, chain_id)
+    storage, namespaces, storage_verdict = _compare_storage(old, new, old_addr, new_addr, chain_id, library_gaps)
 
     surface_note = _provenance_note(new, surface)
     violations = _consistency_violations(old, new, surface, bodies)
@@ -251,70 +231,6 @@ def diff_implementations(old_addr: str, new_addr: str, chain_id: int) -> ImplDif
         settings=settings,
         libraries=libraries,
     )
-
-
-def _diff_linked_libraries(old: VerifiedContract, new: VerifiedContract, chain_id: int) -> list[LibraryChange]:
-    """Diff the verified source of every linked library whose address changed.
-
-    The bundle's copy of a library's source is only what the compiler was told;
-    the code that runs is whatever is deployed at the linked address, so both
-    deployments are fetched and compared on their own.
-    """
-    changes: list[LibraryChange] = []
-    for name, old_addr, new_addr in relinked_libraries(old, new):
-        old_lib = None if old_addr == NOT_LINKED else fetch_verified_contract(chain_id, old_addr)
-        new_lib = None if new_addr == NOT_LINKED else fetch_verified_contract(chain_id, new_addr)
-        change = LibraryChange(name=name, old_address=old_addr, new_address=new_addr)
-        if old_lib and new_lib:
-            old_lib, new_lib = align_source_providers(chain_id, (old_addr, old_lib), (new_addr, new_lib))
-            change = replace(
-                change,
-                files=diff_source_files(old_lib.sources, new_lib.sources),
-                settings=diff_compiler_settings(old_lib, new_lib),
-                mixed_providers=old_lib.provider != new_lib.provider,
-            )
-        sides = (("old", old_addr, old_lib, old), ("new", new_addr, new_lib, new))
-        problems = [
-            f"{side} deployment {address} {problem}"
-            for side, address, library, implementation in sides
-            if address != NOT_LINKED and (problem := _library_source_problem(library, implementation))
-        ]
-        changes.append(replace(change, source_problems=problems))
-    return changes
-
-
-def _library_source_problem(library: VerifiedContract | None, implementation: VerifiedContract) -> str:
-    """Why the storage check could not see a linked library's deployed code, or "".
-
-    The storage check reads the library copy in the implementation's own bundle, so
-    it covers the deployed library only when that library's verified files match it.
-    """
-    if library is None:
-        return "has no verified source"
-    if is_creation_only_match(library.match_quality):
-        return "has unverified runtime bytecode"
-    bundled = {tuple(source.splitlines()) for source in implementation.sources.values()}
-    if any(tuple(source.splitlines()) not in bundled for source in library.sources.values()):
-        return "was built from different source than the implementation's bundled copy"
-    return ""
-
-
-def _library_storage_gaps(libraries: list[LibraryChange], settings: SettingsDiff) -> list[str]:
-    """Linked-library code that can touch the proxy's storage but was not checked.
-
-    Public library functions run by ``delegatecall``, so they read and write the
-    proxy's own storage.
-    """
-    gaps = [
-        f"linked library {lib.name} runs against the proxy's storage, but its {problem}"
-        for lib in libraries
-        for problem in lib.source_problems
-    ]
-    gaps.extend(
-        f"linked library {name} runs against the proxy's storage, but its deployed address is unconfirmed"
-        for name in settings.unconfirmed_libraries
-    )
-    return gaps
 
 
 def reset_provenance_registry() -> None:
@@ -725,20 +641,7 @@ def _fmt_settings(diff: ImplDiff) -> list[str]:
 
     for lib in diff.libraries:
         lines.append("")
-        lines.extend(_fmt_library(lib))
-    return lines
-
-
-def _fmt_library(lib: LibraryChange) -> list[str]:
-    head = f"Linked library {lib.name}: {lib.old_address} → {lib.new_address}"
-    if lib.files is None:
-        return [f"{head} — source NOT COMPARED (unlinked on one side or unverified)."]
-    lines = format_source_files(lib.files, f"{head} — source changes")
-    if lib.settings and lib.settings.changes:
-        lines.append("  Compiler settings changed:")
-        lines.extend(f"    ~ {change}" for change in lib.settings.changes)
-    if lib.settings and not lib.settings.complete:
-        lines.append("  Compiler settings other than the compiler version: NOT AVAILABLE.")
+        lines.extend(format_library_change(lib))
     return lines
 
 

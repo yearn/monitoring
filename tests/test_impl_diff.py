@@ -7,7 +7,7 @@ mixed with imported interfaces and bases, commented-out code, body-only changes.
 import json
 import unittest
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from utils.impl_diff import (
     diff_implementations,
@@ -160,8 +160,10 @@ class ImplDiffTestCase(unittest.TestCase):
         contracts = [_contract(self.old_entry), _contract(self.new_entry)]
         contracts += [_contract(entry) if entry else None for entry in self.library_entries]
         layouts = [self.old_layout, self.new_layout]
+        fetch = Mock(side_effect=contracts)
         with (
-            patch("utils.impl_diff.fetch_verified_contract", side_effect=contracts),
+            patch("utils.impl_diff.fetch_verified_contract", fetch),
+            patch("utils.library_diff.fetch_verified_contract", fetch),
             patch("utils.impl_diff.fetch_storage_layout", side_effect=layouts),
         ):
             return diff_implementations("0xOld", "0xNew", 1)

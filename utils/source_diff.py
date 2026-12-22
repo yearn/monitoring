@@ -18,7 +18,7 @@ import json
 import posixpath
 from dataclasses import dataclass, field
 
-from utils.linked_libraries import relinked_libraries, unconfirmed_libraries
+from utils.linked_libraries import LibraryLinks, compare_libraries
 from utils.verified_contract import VerifiedContract
 
 # Prompt budget: enough to show what changed, not enough to drown the alert.
@@ -125,7 +125,9 @@ def diff_source_files(old_sources: dict[str, str], new_sources: dict[str, str]) 
     return SourceFilesDiff(changed=file_changes, added=added, removed=sorted(only_old), moved=sorted(moved))
 
 
-def diff_compiler_settings(old: VerifiedContract, new: VerifiedContract) -> SettingsDiff:
+def diff_compiler_settings(
+    old: VerifiedContract, new: VerifiedContract, links: LibraryLinks | None = None
+) -> SettingsDiff:
     """Compiler settings that differ between two verified contracts.
 
     The compiler version is a top-level Etherscan field present for every
@@ -134,21 +136,27 @@ def diff_compiler_settings(old: VerifiedContract, new: VerifiedContract) -> Sett
     which a single-file verification doesn't carry; when either side lacks
     them the result is marked incomplete rather than claiming "no difference"
     from nothing.
+
+    Args:
+        old: Verified record of the current contract.
+        new: Verified record of the proposed contract.
+        links: Linked-library comparison, when already confirmed against bytecode.
     """
+    links = links or compare_libraries(old, new)
     changes: list[SettingChange] = []
     if old.compiler_version != new.compiler_version:
         changes.append(SettingChange("compiler", old.compiler_version or "(unset)", new.compiler_version or "(unset)"))
     if not old.settings or not new.settings:
-        return SettingsDiff(changes=changes, complete=False)
+        return SettingsDiff(changes=changes, complete=False, unconfirmed_libraries=links.unconfirmed)
 
     for key in ("evmVersion", "viaIR", "optimizer"):
         before, after = _setting(old.settings, key), _setting(new.settings, key)
         if before != after:
             changes.append(SettingChange(key, before, after))
-    for name, old_addr, new_addr in relinked_libraries(old, new):
-        changes.append(SettingChange(f"linked library {name}", old_addr, new_addr))
-    unconfirmed = sorted({*unconfirmed_libraries(old), *unconfirmed_libraries(new)})
-    return SettingsDiff(changes=changes, complete=True, unconfirmed_libraries=unconfirmed)
+    for link in links.relinked:
+        note = " (which of several same-named libraries is unclear)" if link.ambiguous else ""
+        changes.append(SettingChange(f"linked library {link.name}{note}", link.old_address, link.new_address))
+    return SettingsDiff(changes=changes, complete=True, unconfirmed_libraries=links.unconfirmed)
 
 
 def format_source_files(diff: SourceFilesDiff, label: str) -> list[str]:

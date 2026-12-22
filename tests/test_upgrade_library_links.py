@@ -3,13 +3,13 @@
 from collections.abc import Iterator
 from dataclasses import replace
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 from requests import HTTPError
 
 from utils.impl_diff import diff_implementations, format_impl_diff, reset_provenance_registry
-from utils.linked_libraries import NOT_LINKED, linked_libraries, relinked_libraries, unconfirmed_libraries
+from utils.linked_libraries import NOT_LINKED, Relink, compare_libraries, linked_libraries, unconfirmed_libraries
 from utils.source_context import _disk_key, _source_disk_cache, reset_cache
 from utils.source_pair import align_source_providers
 from utils.storage_layout import StorageCompatibility
@@ -248,14 +248,17 @@ def test_distinct_libraries_with_one_name_stay_separate() -> None:
     """Two deployed libraries sharing a name are compared by declaration."""
     old = _sourcify_bridge({WALLETS_FILE: {"Wallets": "0x01"}, VENDORED_WALLETS_FILE: {"Wallets": "0x02"}})
     new = _sourcify_bridge({WALLETS_FILE: {"Wallets": "0x01"}, VENDORED_WALLETS_FILE: {"Wallets": "0x03"}})
-    assert relinked_libraries(old, new) == [("Wallets", "0x02", "0x03")]
+    assert compare_libraries(old, new).relinked == [Relink("Wallets", "0x02", "0x03")]
 
 
 def test_moved_library_file_is_paired_by_name() -> None:
     """A library whose file moved is one relink, and none when its address is the same."""
     old = _sourcify_bridge({"old/Lib.sol": {"Lib": "0x01", "Same": "0x05"}})
     new = _sourcify_bridge({"new/Lib.sol": {"Lib": "0x02", "Same": "0x05"}, "new/Added.sol": {"Added": "0x03"}})
-    assert relinked_libraries(old, new) == [("Added", NOT_LINKED, "0x03"), ("Lib", "0x01", "0x02")]
+    assert compare_libraries(old, new).relinked == [
+        Relink("Added", NOT_LINKED, "0x03"),
+        Relink("Lib", "0x01", "0x02"),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -280,3 +283,153 @@ def test_creation_only_matches_do_not_replace_runtime_evidence(
         aligned = align_source_providers(1, (OLD_BRIDGE, old), (NEW_BRIDGE, new))
     assert [call.args[2] for call in refetch.call_args_list] == providers
     assert {record.provider for record in aligned} == {providers[-1]}
+
+
+def _code(*addresses: str) -> bytes:
+    """Return runtime bytecode that calls the given libraries."""
+    return b"".join(b"\x73" + bytes.fromhex(address[2:]) + b"\xf4" for address in addresses)
+
+
+def _with_codes(old: bytes, new: bytes) -> Any:
+    """Serve runtime bytecode for the two implementations."""
+    client = MagicMock()
+    client.execute_batch.return_value = [old, new]
+    return patch("utils.linked_libraries.ChainManager.get_client", return_value=client)
+
+
+def test_configured_but_unused_library_is_not_a_change(sourcify: dict[str, Any]) -> None:
+    """Projects list all their libraries for every contract; only those in the bytecode count."""
+    for address, unused in ((OLD_BRIDGE, "0x" + "11" * 20), (NEW_BRIDGE, "0x" + "22" * 20)):
+        settings = {"evmVersion": "london", "libraries": {WALLETS_FILE: {"Wallets": unused}}}
+        links = {f"{SWEEP_FILE}:DepositSweep": SWEEP}
+        sourcify["contracts"][address] = _payload("Bridge", BRIDGE_FILE, SOURCES, settings, links)
+    with _with_codes(_code(SWEEP), _code(SWEEP)):
+        diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
+        assert diff is not None
+        assert diff.libraries == []
+        assert "Wallets" not in format_impl_diff(diff)
+        with patch("utils.upgrade_diff.upload_to_gist", return_value="https://gist.wavey.info/x") as upload:
+            publish_upgrade_diff(OLD_BRIDGE, NEW_BRIDGE, 1)
+    assert "Wallets" not in upload.call_args.args[0].split("## Deployment changes")[-1]
+
+
+def test_bytecode_confirms_configured_addresses(sourcify: dict[str, Any]) -> None:
+    """Without observed links, only addresses found in the bytecode are compared."""
+    sourcify["contracts"][NEW_BRIDGE] = _payload("Bridge", BRIDGE_FILE, SOURCES, STALE_SETTINGS, None)
+    with _with_codes(_code(OLD_DEPOSIT, SWEEP, WALLETS), _code(NEW_DEPOSIT, SWEEP, WALLETS)):
+        diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
+    assert diff is not None and diff.settings is not None
+    assert diff.libraries == []
+    assert diff.settings.unconfirmed_libraries == ["Deposit", "DepositSweep"]
+    assert diff.storage_status is StorageCompatibility.UNKNOWN
+
+
+@pytest.mark.parametrize("checked", [True, False])
+def test_unconfirmed_bytecode_is_stated(sourcify: dict[str, Any], checked: bool) -> None:
+    """A relink resting on metadata alone says so."""
+    codes = (_code(OLD_DEPOSIT, SWEEP, WALLETS), _code(NEW_DEPOSIT, SWEEP, WALLETS)) if checked else (b"", b"")
+    with _with_codes(*codes):
+        diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
+    assert diff is not None
+    assert [lib.new_address for lib in diff.libraries] == [NEW_DEPOSIT]
+    assert ("runtime bytecode was unavailable" in format_impl_diff(diff)) != checked
+
+
+def test_creation_only_library_source_is_not_diffed(sourcify: dict[str, Any]) -> None:
+    """Source that was never matched to the running code cannot show what changed."""
+    unverified = {**_deposit(DEPOSIT_SOURCE), "runtimeMatch": None}
+    sourcify["contracts"][NEW_DEPOSIT] = unverified
+    diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
+    assert diff is not None
+    assert diff.libraries[0].files is None
+    rendered = format_impl_diff(diff)
+    assert "validateVin" not in rendered
+    assert "not verified against its runtime bytecode" in rendered
+    assert diff.storage_status is StorageCompatibility.UNKNOWN
+
+
+def _nested_deposit(nested: str) -> dict:
+    """Return a Deposit deployment that itself links Wallets."""
+    sources = {DEPOSIT_FILE: DEPOSIT_SOURCE, WALLETS_FILE: SOURCES[WALLETS_FILE]}
+    links = {f"{WALLETS_FILE}:Wallets": nested}
+    return _payload("Deposit", DEPOSIT_FILE, sources, {"evmVersion": "london"}, links)
+
+
+@pytest.mark.parametrize("nested", [WALLETS, "0x" + "33" * 20])
+def test_library_linked_by_a_library_is_covered(sourcify: dict[str, Any], nested: str) -> None:
+    """A verified library that delegates to a changed one leaves storage unchecked."""
+    sourcify["contracts"][OLD_DEPOSIT] = _nested_deposit(WALLETS)
+    sourcify["contracts"][NEW_DEPOSIT] = _nested_deposit(nested)
+    diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
+    assert diff is not None
+    changed = nested != WALLETS
+    assert diff.storage_status is (StorageCompatibility.UNKNOWN if changed else StorageCompatibility.COMPATIBLE)
+    assert ("own linked libraries changed or are unconfirmed (Wallets)" in format_impl_diff(diff)) == changed
+
+
+@pytest.mark.parametrize(
+    ("body", "verified", "status"),
+    [
+        ("Wallets.close();", False, StorageCompatibility.UNKNOWN),
+        ("Wallets.close();", True, StorageCompatibility.COMPATIBLE),
+        ("total;", False, StorageCompatibility.COMPATIBLE),
+    ],
+)
+def test_newly_reached_function_of_an_unchanged_library(
+    sourcify: dict[str, Any], body: str, verified: bool, status: StorageCompatibility
+) -> None:
+    """An unchanged address still needs verified source once new functions of it are called."""
+    changed = BRIDGE_SOURCE.replace("total; }", f"total; function run() external {{ {body} }} }}")
+    payload = _bridge(OLD_DEPOSIT)
+    payload["sources"] = {**payload["sources"], BRIDGE_FILE: {"content": changed}}
+    sourcify["contracts"][NEW_BRIDGE] = payload
+    if verified:
+        sourcify["contracts"][WALLETS] = _payload(
+            "Wallets", WALLETS_FILE, {WALLETS_FILE: SOURCES[WALLETS_FILE]}, {"evmVersion": "london"}, None
+        )
+    diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
+    assert diff is not None
+    assert diff.libraries == []
+    assert diff.storage_status is status
+    assert ("newly reaches close()" in format_impl_diff(diff)) == (status is StorageCompatibility.UNKNOWN)
+
+
+def test_ambiguous_library_addresses_are_reported_but_not_diffed(sourcify: dict[str, Any]) -> None:
+    """Two addresses that may belong to different libraries are not compared as one."""
+    old = _etherscan_bridge()
+    old = replace(
+        old,
+        sources={**old.sources, BRIDGE_FILE: "contract Bridge { uint256 public total; }"},
+        settings={"evmVersion": "london", "libraries": {BRIDGE_FILE: {"Wallets": OLD_DEPOSIT}}},
+    )
+    _source_disk_cache.set_positive(_disk_key(1, OLD_BRIDGE), old.to_cache_dict())
+    del sourcify["contracts"][OLD_BRIDGE]
+    links = {f"{VENDORED_WALLETS_FILE}:Wallets": STALE_DEPOSIT}
+    sourcify["contracts"][NEW_BRIDGE] = _payload("Bridge", BRIDGE_FILE, old.sources, {"evmVersion": "london"}, links)
+    diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
+    assert diff is not None
+    assert [(lib.ambiguous, lib.files) for lib in diff.libraries] == [(True, None)]
+    rendered = format_impl_diff(diff)
+    assert "may be different libraries" in rendered
+    assert "validateVin" not in rendered
+    assert diff.storage_status is StorageCompatibility.UNKNOWN
+
+
+def test_missing_settings_leave_libraries_unconfirmed_in_both_reports(sourcify: dict[str, Any]) -> None:
+    """A record without settings does not mean that no library was linked."""
+    old = replace(_etherscan_bridge(), settings={})
+    _source_disk_cache.set_positive(_disk_key(1, OLD_BRIDGE), old.to_cache_dict())
+    del sourcify["contracts"][OLD_BRIDGE]
+    with _with_codes(_code(OLD_DEPOSIT, SWEEP, WALLETS), _code(NEW_DEPOSIT, SWEEP, WALLETS)):
+        diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
+        with patch("utils.upgrade_diff.upload_to_gist", return_value="https://gist.wavey.info/x") as upload:
+            publish_upgrade_diff(OLD_BRIDGE, NEW_BRIDGE, 1)
+    assert diff is not None and diff.settings is not None
+    assert diff.libraries == []
+    assert diff.settings.unconfirmed_libraries == ["Deposit"]
+    assert NOT_LINKED not in format_impl_diff(diff)
+    assert diff.storage_status is StorageCompatibility.UNKNOWN
+    body = upload.call_args.args[0]
+    assert body.count("linked library ") == 1
+    assert "linked library Deposit: deployed address unconfirmed" in body
+    assert "compiler settings unavailable" in body

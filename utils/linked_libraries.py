@@ -11,13 +11,24 @@ from an older deployment (yearn/monitoring#534).
 Every entry is therefore resolved to the declaring file first, and an entry under
 the declaring file wins. Records cached before this rule existed hold both
 entries, so resolving on read corrects them too.
+
+Metadata can also list libraries the contract never uses: projects configure all
+of theirs for every contract. An apparent change is therefore checked against the
+runtime bytecode, which contains the address of every library it calls.
 """
 
 import posixpath
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
+from eth_utils import to_checksum_address
+
+from utils.chains import Chain
+from utils.logger import get_logger
 from utils.solidity_text import declarations, import_paths_for
 from utils.verified_contract import VerifiedContract
+from utils.web3_wrapper import ChainManager
+
+logger = get_logger("utils.linked_libraries")
 
 NOT_LINKED = "(not linked)"
 
@@ -29,72 +40,167 @@ class LinkedLibrary:
     file: str
     name: str
     address: str
+    ambiguous: bool = False  # several bundled libraries share the name and none could be singled out
 
 
-def linked_libraries(contract: VerifiedContract) -> list[LinkedLibrary]:
-    """Libraries linked into the bytecode, one entry per library declaration."""
-    return _resolve(contract)[0]
+@dataclass(frozen=True)
+class Relink:
+    """A linked library whose address differs; one side is NOT_LINKED when only the other links it."""
+
+    name: str
+    old_address: str
+    new_address: str
+    ambiguous: bool = False  # the two addresses may belong to different libraries sharing a name
 
 
-def unconfirmed_libraries(contract: VerifiedContract) -> list[str]:
+@dataclass(frozen=True)
+class LibraryLinks:
+    """How the linked libraries of two contracts compare.
+
+    ``unconfirmed`` names libraries whose deployed address is not established on
+    one side, so there is no address pair to compare. ``checked_on_chain`` is
+    False when changes rest on verified metadata alone.
+    """
+
+    relinked: list[Relink] = field(default_factory=list)
+    unchanged: list[LinkedLibrary] = field(default_factory=list)
+    unconfirmed: list[str] = field(default_factory=list)
+    checked_on_chain: bool = False
+
+
+def linked_libraries(contract: VerifiedContract, code: bytes | None = None) -> list[LinkedLibrary]:
+    """Libraries linked into the bytecode, one entry per library declaration.
+
+    Args:
+        contract: Verified record with the configured libraries.
+        code: Runtime bytecode, when available, to drop libraries it does not use.
+    """
+    return _resolve(contract, code)[0]
+
+
+def unconfirmed_libraries(contract: VerifiedContract, code: bytes | None = None) -> list[str]:
     """Names configured in the compiler input without evidence of the deployed address.
 
     solc ignores a key that names a file which does not declare the library, so in
-    a Sourcify record such an entry proves nothing unless the observed link backs it.
+    a Sourcify record such an entry proves nothing unless the observed link or the
+    runtime bytecode backs it.
     """
-    return _resolve(contract)[1]
+    return _resolve(contract, code)[1]
 
 
-def relinked_libraries(old: VerifiedContract, new: VerifiedContract) -> list[tuple[str, str, str]]:
-    """(name, old address, new address) for each linked library whose address differs.
+def compare_deployed_libraries(
+    chain_id: int, old: tuple[str, VerifiedContract], new: tuple[str, VerifiedContract]
+) -> LibraryLinks:
+    """Compare linked libraries, confirming any difference against runtime bytecode.
 
-    A library linked on one side only gets :data:`NOT_LINKED` for the other. Names
-    unconfirmed on either side are left out: there is no address pair to compare.
+    Args:
+        chain_id: Chain on which both contracts are deployed.
+        old: Current contract address and its verified record.
+        new: Proposed contract address and its verified record.
+
+    Returns:
+        The comparison. It rests on metadata alone when the bytecode is unavailable.
     """
-    old_entries, old_unconfirmed = _resolve(old)
-    new_entries, new_unconfirmed = _resolve(new)
-    skipped = {*old_unconfirmed, *new_unconfirmed}
-    old_libs = {(lib.file, lib.name): lib.address for lib in old_entries if lib.name not in skipped}
-    new_libs = {(lib.file, lib.name): lib.address for lib in new_entries if lib.name not in skipped}
+    links = compare_libraries(old[1], new[1])
+    if not links.relinked and not links.unconfirmed:
+        return links
+    codes = _runtime_codes(chain_id, old[0], new[0])
+    if codes is None:
+        return links
+    return replace(compare_libraries(old[1], new[1], *codes), checked_on_chain=True)
 
-    pairs = [(key[1], old_libs[key], new_libs[key]) for key in old_libs.keys() & new_libs.keys()]
-    only_old = _addresses_by_name(old_libs, exclude=new_libs)
-    only_new = _addresses_by_name(new_libs, exclude=old_libs)
+
+def compare_libraries(
+    old: VerifiedContract, new: VerifiedContract, old_code: bytes | None = None, new_code: bytes | None = None
+) -> LibraryLinks:
+    """Compare the linked libraries of two verified records without any lookup."""
+    old_entries, old_unconfirmed = _resolve(old, old_code)
+    new_entries, new_unconfirmed = _resolve(new, new_code)
+    unconfirmed = {*old_unconfirmed, *new_unconfirmed}
+    # A record without settings says nothing about its libraries, which is not "none linked".
+    if not old.settings:
+        unconfirmed.update(lib.name for lib in new_entries if not _contains(old_code, lib.address))
+        old_entries = new_entries
+    elif not new.settings:
+        unconfirmed.update(lib.name for lib in old_entries if not _contains(new_code, lib.address))
+        new_entries = old_entries
+
+    old_libs = {(lib.file, lib.name): lib for lib in old_entries if lib.name not in unconfirmed}
+    new_libs = {(lib.file, lib.name): lib for lib in new_entries if lib.name not in unconfirmed}
+    pairs = [Relink(key[1], old_libs[key].address, new_libs[key].address) for key in old_libs.keys() & new_libs.keys()]
+    only_old = _by_name([lib for key, lib in old_libs.items() if key not in new_libs])
+    only_new = _by_name([lib for key, lib in new_libs.items() if key not in old_libs])
     for name in only_old.keys() | only_new.keys():
         # The library's file moved, or one side's declaration is ambiguous.
-        before, after = only_old.get(name, set()), only_new.get(name, set())
-        before, after = before - after, after - before
-        if len(before) == len(after) == 1:
-            pairs.append((name, before.pop(), after.pop()))
+        before, after = only_old.get(name, {}), only_new.get(name, {})
+        shared = before.keys() & after.keys()
+        removed = [lib for address, lib in before.items() if address not in shared]
+        added = [lib for address, lib in after.items() if address not in shared]
+        ambiguous = any(lib.ambiguous for lib in (*removed, *added))
+        if len(removed) == len(added) == 1:
+            pairs.append(Relink(name, removed[0].address, added[0].address, ambiguous))
             continue
-        pairs.extend((name, address, NOT_LINKED) for address in before)
-        pairs.extend((name, NOT_LINKED, address) for address in after)
-    return sorted(pair for pair in pairs if pair[1].lower() != pair[2].lower())
+        pairs.extend(Relink(name, lib.address, NOT_LINKED, ambiguous) for lib in removed)
+        pairs.extend(Relink(name, NOT_LINKED, lib.address, ambiguous) for lib in added)
+
+    old_addresses = {lib.address.lower() for lib in old_libs.values()}
+    return LibraryLinks(
+        relinked=sorted(
+            (pair for pair in pairs if pair.old_address.lower() != pair.new_address.lower()),
+            key=lambda pair: (pair.name, pair.old_address, pair.new_address),
+        ),
+        unchanged=[lib for lib in new_libs.values() if lib.address.lower() in old_addresses],
+        unconfirmed=sorted(unconfirmed),
+    )
 
 
-def _addresses_by_name(libs: dict[tuple[str, str], str], exclude: dict[tuple[str, str], str]) -> dict[str, set[str]]:
-    """Library name to its lowercase addresses, for keys absent from ``exclude``."""
-    out: dict[str, set[str]] = {}
-    for key, address in libs.items():
-        if key not in exclude:
-            out.setdefault(key[1], set()).add(address.lower())
+def _by_name(libraries: list[LinkedLibrary]) -> dict[str, dict[str, LinkedLibrary]]:
+    """Library name to its entries keyed by lowercase address."""
+    out: dict[str, dict[str, LinkedLibrary]] = {}
+    for lib in libraries:
+        out.setdefault(lib.name, {})[lib.address.lower()] = lib
     return out
 
 
-def _resolve(contract: VerifiedContract) -> tuple[list[LinkedLibrary], list[str]]:
+def _runtime_codes(chain_id: int, old_address: str, new_address: str) -> tuple[bytes, bytes] | None:
+    """Runtime bytecode of both contracts, or None when either cannot be read."""
+    try:
+        client = ChainManager.get_client(Chain.from_chain_id(chain_id))
+        with client.batch_requests() as batch:
+            for address in (old_address, new_address):
+                batch.add(client.eth.get_code(to_checksum_address(address)))
+            old_code, new_code = (bytes(code) for code in client.execute_batch(batch))
+    except Exception as error:  # noqa: BLE001 - the comparison falls back to verified metadata
+        logger.info("No runtime bytecode for %s and %s on chain %s: %s", old_address, new_address, chain_id, error)
+        return None
+    return (old_code, new_code) if old_code and new_code else None
+
+
+def _contains(code: bytes | None, address: str) -> bool:
+    """Return whether runtime bytecode embeds an address."""
+    digits = address.lower().removeprefix("0x")
+    return bool(code) and len(digits) == 40 and bytes.fromhex(digits) in (code or b"")
+
+
+def _resolve(contract: VerifiedContract, code: bytes | None) -> tuple[list[LinkedLibrary], list[str]]:
     """Split configured libraries into resolved links and unconfirmed names."""
     entries = _configured(contract)
     declared = _declaring_files(contract, {entry.name for entry in entries})
     links: dict[tuple[str, str], LinkedLibrary] = {}
     referring: list[LinkedLibrary] = []
+    unconfirmed: set[str] = set()
     for entry in entries:
-        if entry.file in declared[entry.name] or (entry.file and entry.file not in contract.sources):
+        if entry.file in declared[entry.name]:
+            # solc compiles this address in wherever the library is used, so its
+            # absence from the runtime bytecode means that the library is unused.
+            if not code or _contains(code, entry.address):
+                links[(entry.file, entry.name)] = entry
+        elif entry.file and entry.file not in contract.sources and (not code or _contains(code, entry.address)):
             links[(entry.file, entry.name)] = entry
         else:
             referring.append(entry)
 
     declared_links = {name for _, name in links}
-    unconfirmed: set[str] = set()
     for entry in referring:
         file = _declaration_for(contract, entry, declared[entry.name])
         if (file, entry.name) in links:
@@ -102,11 +208,13 @@ def _resolve(contract: VerifiedContract) -> tuple[list[LinkedLibrary], list[str]
         if entry.name in declared_links and (file is None or contract.provider == "Sourcify"):
             continue
         # An empty file key applies to every file, so solc does honor it.
-        if contract.provider == "Sourcify" and entry.file:
+        trusted = _contains(code, entry.address) if code else contract.provider != "Sourcify" or not entry.file
+        if not trusted:
             unconfirmed.add(entry.name)
             continue
         key = file or entry.file
-        links[(key, entry.name)] = LinkedLibrary(key, entry.name, entry.address)
+        ambiguous = file is None and len(declared[entry.name]) > 1
+        links[(key, entry.name)] = LinkedLibrary(key, entry.name, entry.address, ambiguous)
     return list(links.values()), sorted(unconfirmed)
 
 
