@@ -9,6 +9,7 @@ import pytest
 import protocols.unibtc.main as unibtc
 from utils import breach
 from utils.alert import Alert, AlertSeverity
+from utils.runner import CheckFailuresError
 
 
 def stub_cache(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
@@ -1167,6 +1168,37 @@ def test_main_withholds_rejected_api_from_checks(monkeypatch: pytest.MonkeyPatch
 
     assert received["por_supply"] is None
     assert received["feeder_api"] is None
+
+
+def test_main_runs_later_checks_when_telegram_skips_an_alert(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A skipped alert stays pending and must not stop redemption tracking from starting its clock."""
+    alerts: list[Alert] = []
+    delivered = [False]
+
+    def send(alert: Alert) -> bool:
+        alerts.append(alert)
+        return delivered[0]
+
+    state = make_state(adequacy_ratio=0)
+    cache = stub_cache(monkeypatch)
+    for module in (unibtc, breach):
+        monkeypatch.setattr(module, "send_alert", send)
+    monkeypatch.setattr(unibtc.ChainManager, "get_client", lambda _chain: object())
+    monkeypatch.setattr(unibtc, "load_state", lambda _client: state)
+    monkeypatch.setattr(unibtc, "load_api_stats", lambda _state: None)
+    monkeypatch.setattr(unibtc, "fetch_price_in_wbtc", lambda: None)
+
+    with pytest.raises(CheckFailuresError, match="reserve gate .RuntimeError: Telegram skipped the unibtc alert"):
+        unibtc.main()
+
+    assert cache[unibtc.CACHE_KEY_REDEEM_SINCE] == str(state.block_timestamp)
+    assert not cache.get(unibtc.CACHE_KEY_RESERVE_GATE)
+
+    delivered[0] = True
+    unibtc.main()
+
+    assert [alert.severity for alert in alerts] == [AlertSeverity.CRITICAL, AlertSeverity.CRITICAL]
+    assert cache[unibtc.CACHE_KEY_RESERVE_GATE].startswith("CRITICAL|")
 
 
 def test_feeder_gap_alert_is_valid_markdown(monkeypatch: pytest.MonkeyPatch) -> None:

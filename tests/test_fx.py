@@ -11,6 +11,7 @@ import pytest
 from protocols.fx import main, state
 from utils import alert_reminder, breach
 from utils.alert import Alert, AlertSeverity
+from utils.runner import CheckFailuresError
 
 LOW, HIGH, CRITICAL = AlertSeverity.LOW, AlertSeverity.HIGH, AlertSeverity.CRITICAL
 D = Decimal
@@ -330,7 +331,7 @@ def test_main_runs_remaining_checks_when_nav_reverts(fx: Harness, monkeypatch: p
     monkeypatch.setattr(main.ChainManager, "get_client", lambda _chain: client)
     monkeypatch.setattr(main, "load_state", lambda *_args: replace(healthy(), paused=("PoolManager",)))
     monkeypatch.setattr(main, "load_nav", reverted)
-    with pytest.raises(main.FxCheckError, match="fxSAVE NAV .ValueError: stale feed"):
+    with pytest.raises(CheckFailuresError, match="fxSAVE NAV .ValueError: stale feed"):
         main.main()
     assert fx.severities() == [HIGH]
 

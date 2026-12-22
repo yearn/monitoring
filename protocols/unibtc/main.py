@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
@@ -27,6 +28,7 @@ from utils.chains import Chain
 from utils.defillama import fetch_prices
 from utils.formatting import address_link, format_decimal_amount, format_duration, normalize_token_amount
 from utils.logger import get_logger
+from utils.runner import run_checks
 from utils.telegram import send_error_message
 from utils.web3_wrapper import ChainManager
 
@@ -1092,20 +1094,23 @@ def check_peg(price_in_wbtc: Decimal | None) -> None:
 
 
 def main() -> None:
-    """Run all Bedrock uniBTC state-polling checks."""
+    """Run every Bedrock uniBTC state-polling check, then fail if any of them failed."""
     client = ChainManager.get_client(Chain.MAINNET)
     state = load_state(client)
     api = load_api_stats(state)
     price_in_wbtc = fetch_price_in_wbtc()
 
-    check_unexpected_minting(state)
-    check_reserve_gate(state)
-    check_paused(state)
-    check_por_coverage(state, api.total_supply if api is not None else None)
-    check_por_stale(state)
-    check_supply_feeder(state, api)
-    check_redemptions_underfunded(state)
-    check_peg(price_in_wbtc)
+    checks: list[tuple[str, Callable[[], None]]] = [
+        ("minting", lambda: check_unexpected_minting(state)),
+        ("reserve gate", lambda: check_reserve_gate(state)),
+        ("pauses", lambda: check_paused(state)),
+        ("PoR coverage", lambda: check_por_coverage(state, api.total_supply if api is not None else None)),
+        ("PoR staleness", lambda: check_por_stale(state)),
+        ("supply feeder", lambda: check_supply_feeder(state, api)),
+        ("redemptions", lambda: check_redemptions_underfunded(state)),
+        ("peg", lambda: check_peg(price_in_wbtc)),
+    ]
+    run_checks(checks, f"uniBTC block {state.block_number}")
 
     logger.info(
         "uniBTC monitoring complete at block=%s supply=%s",
