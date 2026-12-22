@@ -25,7 +25,7 @@ Notes:
 
 - **Oracles bypass the timelock.** `updatePriceOracle` is gated by `EMERGENCY_ROLE`, which the Emergency Safe (3/4) and the Operational Safe (6/9) hold directly. After a reviewed replacement, update `expected_oracle` in [state.py](./state.py); the alert repeats until then.
 - **Collateral ratios use Chainlink** ETH/USD, BTC/USD and WBTC/BTC, not the pools' own oracles, so a replaced oracle cannot hide a shortfall. stETH is priced as ETH.
-- **A stale Chainlink feed fails the collateral-ratio check.** A feed is stale when its last round is older than its heartbeat (1 hour, or 24 hours for WBTC/BTC) plus 10 minutes. The pool it prices is not judged and keeps its alert state, the other pool is still checked, and the run reports the failed check to the errors channel.
+- **An unusable Chainlink feed fails only the collateral-ratio check.** A feed is unusable when it reverts, its answer is not positive, or its last round is older than its heartbeat (1 hour, or 24 hours for WBTC/BTC) plus 10 minutes. The pool it prices is not judged and keeps its alert state, and a breach already alerted keeps repeating. All other checks still run, and the errors channel gets the pool and feed.
 - **A NAV drop lasts until NAV recovers.** The high that set off the alert is kept after it leaves the 24-hour window, so a loss that does not recover keeps repeating every 24 hours instead of clearing a day later.
 - **The supply check cannot see an oracle attack.** fxUSD minted against a false price is recorded as debt. The oracle and collateral-ratio checks cover that case.
 - **The Stability Pool mix is often high.** In 301 daily samples to December 22, 2026 the fxUSD share was above 90% on 140 days, above 95% on 111 and above 98% on 36.
