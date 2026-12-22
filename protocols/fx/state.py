@@ -25,6 +25,8 @@ ETH_USD_FEED = "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419"
 BTC_USD_FEED = "0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c"
 WBTC_BTC_FEED = "0xfdFD9C85aD200c506Cf9e21F1FD8dd01932FBB23"
 
+FEED_NAMES = {ETH_USD_FEED: "ETH/USD", BTC_USD_FEED: "BTC/USD", WBTC_BTC_FEED: "WBTC/BTC"}
+
 # Chainlink heartbeat of each feed, in seconds. A round older than its heartbeat plus
 # the buffer is stale: the feed has stopped, and its price may hide a shortfall.
 FEED_HEARTBEATS = {ETH_USD_FEED: 3600, BTC_USD_FEED: 3600, WBTC_BTC_FEED: 24 * 3600}
@@ -65,7 +67,7 @@ class LongPool:
     collateral: Decimal  # stETH or WBTC units, the denomination of the pool's oracle
     price_usd: Decimal
     debt: Decimal  # fxUSD
-    stale_feeds: tuple[str, ...] = ()  # feeds behind price_usd that are past their heartbeat
+    unusable_feeds: tuple[str, ...] = ()  # feeds behind price_usd that are stale, not positive or unreadable
 
     @property
     def collateral_ratio(self) -> Decimal | None:
@@ -132,29 +134,26 @@ def _collateral_prices(client: Web3Client, block_number: int) -> dict[str, tuple
 
     Returns:
         Pool address mapped to its collateral price and the feeds behind that price
-        whose last round is older than the heartbeat plus the buffer at that block.
-
-    Raises:
-        ValueError: A collateral price is zero or negative.
+        that cannot be used: the answer is not positive, or the last round is older
+        than the heartbeat plus the buffer at that block.
     """
     feeds = read_feeds(client, list(FEED_HEARTBEATS), block_identifier=block_number)
     block_timestamp = int(client.eth.get_block(block_number)["timestamp"])
-    stale = {
+    unusable = {
         feed
         for feed, reading in feeds.items()
-        if block_timestamp - reading.round_data.updated_at > FEED_HEARTBEATS[feed] + FEED_STALENESS_BUFFER
+        if reading.round_data.answer <= 0
+        or block_timestamp - reading.round_data.updated_at > FEED_HEARTBEATS[feed] + FEED_STALENESS_BUFFER
     }
-    for feed in sorted(stale):
-        logger.warning("Chainlink feed %s is stale at block %s", feed, block_number)
+    for feed in sorted(unusable):
+        logger.warning("Chainlink %s %s is unusable at block %s", FEED_NAMES[feed], feed, block_number)
 
     prices: dict[str, tuple[Decimal, tuple[str, ...]]] = {}
     for pool_address, pool_feeds in COLLATERAL_FEEDS.items():
         price = Decimal(1)
         for feed in pool_feeds:
             price *= feeds[feed].price
-        if price <= 0:
-            raise ValueError(f"Chainlink returned a non-positive collateral price at block {block_number}")
-        prices[pool_address] = (price, tuple(feed for feed in pool_feeds if feed in stale))
+        prices[pool_address] = (price, tuple(feed for feed in pool_feeds if feed in unusable))
     return prices
 
 
@@ -194,12 +193,16 @@ def load_state(client: Web3Client, block_number: int) -> FxState:
         raise ValueError(f"f(x) batch expected {len(calls)} responses, got {len(responses)}")
     values = dict(zip((key for key, _ in calls), responses, strict=True))
 
-    prices = _collateral_prices(client, block_number)
+    try:
+        prices = _collateral_prices(client, block_number)
+    except Exception:  # noqa: BLE001 - a feed that reverts must not stop the checks that need no price
+        logger.exception("Could not read Chainlink collateral prices at block %s", block_number)
+        prices = {pool_address: (Decimal(0), feeds) for pool_address, feeds in COLLATERAL_FEEDS.items()}
     long_pools = []
     for pool in (WSTETH_POOL, WBTC_POOL):
         info = values[f"info:{pool.name}"]
-        price_usd, stale_feeds = prices[pool.address]
-        long_pools.append(LongPool(pool, _amount(info[2]), price_usd, _amount(info[4]), stale_feeds))
+        price_usd, unusable_feeds = prices[pool.address]
+        long_pools.append(LongPool(pool, _amount(info[2]), price_usd, _amount(info[4]), unusable_feeds))
 
     fxusd_out, usdc_out = values["mix"]
     fxusd_leg, usdc_leg = _amount(fxusd_out), _amount(usdc_out, USDC_UNIT)
