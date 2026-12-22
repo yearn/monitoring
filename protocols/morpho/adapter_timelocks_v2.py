@@ -46,6 +46,7 @@ from utils.abi import load_abi
 from utils.alert import AlertSeverity
 from utils.cache import get_last_value_for_key_from_file, morpho_filename, morpho_key, write_last_value_to_file
 from utils.chains import Chain
+from utils.formatting import address_link
 from utils.logger import get_logger
 from utils.web3_wrapper import ChainManager
 
@@ -171,11 +172,6 @@ def load_adapter_states(chain: Chain, adapters: List[str]) -> List[AdapterTimelo
 # ----------------------------------------------------------------------------
 
 
-def _address_link(address: str, chain: Chain) -> str:
-    base = chain.explorer_url
-    return f"[{address}]({base}/address/{address})" if base else address
-
-
 def _market_label(market_id: str, chain: Chain) -> tuple[str, int | None, str | None]:
     """Return ``(markdown market link, loan decimals, loan symbol)``."""
     metadata = fetch_market_metadata(market_id, chain)
@@ -200,7 +196,7 @@ def _burn_body(
     title = "⏳ Reminder: adapter share burn is close" if reminder else "🔴 Adapter share burn submitted"
     return (
         f"{title}: `burnShares` on market {market}\n"
-        f"🧩 Adapter: {_address_link(adapter, chain)}\n"
+        f"🧩 Adapter: {address_link(adapter, chain)}\n"
         f"💸 At risk: {format_amount_at_risk(burn.assets, decimals, symbol, total_assets)}\n"
         f"⏰ Executable at: {format_ts(burn.executable_at)} {format_countdown(burn.executable_at)}\n"
         "Burning the shares writes off the adapter's supply in this market. "
@@ -215,7 +211,7 @@ def _diff_burn_timelock(chain: Chain, state: AdapterTimelockState, diff: VaultDi
     if last and state.burn_timelock < int(last):
         diff.alert(
             AlertSeverity.MEDIUM,
-            f"🚨 Adapter {_address_link(state.adapter, chain)} `burnShares` timelock decreased: "
+            f"🚨 Adapter {address_link(state.adapter, chain)} `burnShares` timelock decreased: "
             f"{format_timelock(int(last))} → {format_timelock(state.burn_timelock)}",
         )
     if last != str(state.burn_timelock):
@@ -252,7 +248,7 @@ def _diff_pending_burns(chain: Chain, total_assets: int | None, state: AdapterTi
         elif not seen:
             diff.alert(
                 AlertSeverity.LOW,
-                f"🔥 Adapter {_address_link(state.adapter, chain)} submitted `burnShares` on market "
+                f"🔥 Adapter {address_link(state.adapter, chain)} submitted `burnShares` on market "
                 f"[{burn.market_id}]({get_market_url(burn.market_id, chain)}) with no shares in it; "
                 f"executable at {format_ts(burn.executable_at)} {format_countdown(burn.executable_at)}",
             )
@@ -269,7 +265,7 @@ def _diff_pending_burns(chain: Chain, total_assets: int | None, state: AdapterTi
             AlertSeverity.LOW,
             f"{'✅' if verb == 'executed' else '🛑'} Pending `burnShares` on market "
             f"[{market_id}]({get_market_url(market_id, chain)}) of adapter "
-            f"{_address_link(state.adapter, chain)} was {verb}.",
+            f"{address_link(state.adapter, chain)} was {verb}.",
         )
         # Clear the cursors so a later re-submit with the same executableAt still alerts.
         for value_type in (PENDING_BURN_TYPE, PENDING_BURN_LOSS_TYPE, PENDING_BURN_REMINDER_TYPE):

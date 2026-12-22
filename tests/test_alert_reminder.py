@@ -123,6 +123,7 @@ def _lido(harness: Harness) -> Run:
 def _unibtc(check: str, *args: object) -> Callable[[Harness], Run]:
     def build(harness: Harness) -> Run:
         harness.capture(unibtc)
+        harness.capture("utils.breach")
         return lambda _now: getattr(unibtc, check)(*args)
 
     return build

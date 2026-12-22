@@ -20,7 +20,6 @@ from protocols.infinifi.common import (
     SIUSD,
     UNWINDING_MODULE,
     WAD,
-    address_link,
     live_event_cutover_block,
     token_amount,
     tx_link,
@@ -29,6 +28,7 @@ from protocols.infinifi.common import (
 from protocols.infinifi.indexed import indexed_log
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.chains import Chain
+from utils.formatting import address_link
 from utils.logger import get_logger
 from utils.subscriber.inbox import EventInbox
 from utils.subscriber.worker import backoff_delay

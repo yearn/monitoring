@@ -10,7 +10,6 @@ from protocols.infinifi.common import (
     EMERGENCY_WITHDRAWAL,
     GATEWAY,
     SIUSD,
-    address_link,
     event,
     live_event_cutover_block,
     require_delivery,
@@ -28,6 +27,7 @@ from utils.cache import (
     write_last_value_with_timestamp_to_file,
 )
 from utils.chains import Chain
+from utils.formatting import address_link
 from utils.logger import get_logger
 from utils.telegram import send_error_message
 from utils.web3_wrapper import ChainManager, Web3Client
