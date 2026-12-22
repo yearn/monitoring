@@ -34,9 +34,5 @@ Notes:
 ## Shared monitors
 
 - **Price:** [stables](../stables/README.md) sends CRITICAL when DeFiLlama prices fxUSD below $0.99, every 10 minutes.
-- **Safes:** [safe](../safe/README.md) alerts on every queued transaction of the [Emergency Safe](https://etherscan.io/address/0x28c921adAC4c1072658eB01a28DA06b5F651eF62), the [Operational Safe](https://etherscan.io/address/0x26B2ec4E02ebe2F54583af25b647b1D619e67BbF) and the [fxSAVE-admin Safe](https://etherscan.io/address/0xA0FB1b11ccA5871fb0225B64308e249B97804E99). This covers role grants, legacy treasury caps, Router facets and signer changes.
+- **Safes:** [safe](../safe/README.md) alerts on every queued transaction of the [Emergency Safe](https://etherscan.io/address/0x28c921adAC4c1072658eB01a28DA06b5F651eF62) and the [fxSAVE-admin Safe](https://etherscan.io/address/0xA0FB1b11ccA5871fb0225B64308e249B97804E99). This covers oracle replacements by the Emergency Safe, fxSAVE role grants and signer changes of both. The [Operational Safe](https://etherscan.io/address/0x26B2ec4E02ebe2F54583af25b647b1D619e67BbF) is not monitored: it executes about 26 transactions a month, mostly token transfers. An oracle it replaces or fxUSD it mints through the legacy treasuries is caught by the hourly checks after execution, and calls it schedules by the timelock monitor. Its other actions, such as Router changes, are not alerted.
 - **Timelock:** [timelock](../timelock/README.md) alerts on calls scheduled in the [3-day timelock](https://etherscan.io/address/0x68863fb8855b04509a835082478D6E3D0bE4E61a), which covers upgrades, its own delay, and the Stability Pool exit fee and cooldown.
-
-## Not covered
-
-TODO: fxSAVE `Claim(owner, receiver)` with a receiver that is neither the owner nor the Router. It is only visible in events, which `yearn-envio` does not index.

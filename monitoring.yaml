@@ -193,7 +193,7 @@ protocols:
       - name: "Timelock"
         description: "3-day timelock CallScheduled events via Envio"
       - name: "Safe Multisig"
-        description: "Emergency, Operational, and fxSAVE-admin Safe queues"
+        description: "Emergency and fxSAVE-admin Safe queues"
 
   infinifi:
     display_name: "Infinifi"
