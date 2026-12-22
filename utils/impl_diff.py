@@ -44,14 +44,7 @@ import threading
 from dataclasses import dataclass, field, replace
 
 from utils.abi_surface import AbiSurfaceDiff, abi_functions, diff_abi_surface
-from utils.library_diff import (
-    LibraryChange,
-    diff_linked_libraries,
-    format_library_change,
-    library_storage_gaps,
-    unvalidated_libraries,
-)
-from utils.linked_libraries import compare_deployed_libraries
+from utils.linked_libraries import LIBRARIES_NOT_COMPARED, NOT_LINKED, Relink, relinked_libraries
 from utils.logger import get_logger
 from utils.namespaced_storage import NamespaceComparison, compare_non_positional
 from utils.solidity_text import FunctionDef, contract_functions, value_type_declarations
@@ -149,6 +142,17 @@ class ImplTarget:
 
 
 @dataclass(frozen=True)
+class LibraryChange:
+    """A linked library whose address differs between the implementations."""
+
+    name: str
+    old_address: str
+    new_address: str
+    files: SourceFilesDiff | None = None  # None when the two sources could not be compared
+    settings: SettingsDiff | None = None  # None when the two sources could not be compared
+
+
+@dataclass(frozen=True)
 class ImplDiff:
     """Deterministic evidence about one implementation swap."""
 
@@ -193,17 +197,28 @@ def diff_implementations(old_addr: str, new_addr: str, chain_id: int) -> ImplDif
         unvalidated.append(_UNVALIDATED_MODIFIERS)
 
     files = diff_source_files(old.sources, new.sources)
-    links = compare_deployed_libraries(chain_id, (old_addr, old), (new_addr, new))
-    settings = diff_compiler_settings(old, new, links)
+    relinks = relinked_libraries(chain_id, (old_addr, old), (new_addr, new))
+    settings = diff_compiler_settings(old, new, relinks or ())
     if not settings.complete:
         unvalidated.append(_UNVALIDATED_SETTINGS)
-    libraries = diff_linked_libraries(links, old, new, chain_id)
-    unvalidated.extend(unvalidated_libraries(links, libraries))
+    libraries = [_diff_library(relink, chain_id) for relink in relinks or ()]
+    unvalidated.extend(
+        f"linked library {lib.name}: source of {lib.old_address} or {lib.new_address} is not verified, so how its "
+        "behavior changed is unknown"
+        for lib in libraries
+        if lib.files is None and NOT_LINKED not in (lib.old_address, lib.new_address)
+    )
+    if relinks is None:
+        unvalidated.append(LIBRARIES_NOT_COMPARED)
     unvalidated.append(_UNVALIDATED_EXTERNAL)
 
     # Storage coverage gaps go in the storage section, beside the verdict they
     # hold back — not in Unvalidated items, which never affect a verdict.
-    library_gaps = library_storage_gaps(links, libraries, old, new, chain_id)
+    library_gaps = [
+        f"linked library {lib.name} changed, and its code runs against the proxy's storage" for lib in libraries
+    ]
+    if relinks is None:
+        library_gaps.append(LIBRARIES_NOT_COMPARED)
     storage, namespaces, storage_verdict = _compare_storage(old, new, old_addr, new_addr, chain_id, library_gaps)
 
     surface_note = _provenance_note(new, surface)
@@ -231,6 +246,25 @@ def diff_implementations(old_addr: str, new_addr: str, chain_id: int) -> ImplDif
         settings=settings,
         libraries=libraries,
     )
+
+
+def _diff_library(relink: Relink, chain_id: int) -> LibraryChange:
+    """Diff the verified source deployed at both addresses of a relinked library.
+
+    The bundle's copy of a library's source is only what the linker was told; the
+    code that runs is whatever is deployed at the linked address.
+    """
+    change = LibraryChange(relink.name, relink.old_address, relink.new_address)
+    if NOT_LINKED in (relink.old_address, relink.new_address):
+        return change
+    old = fetch_verified_contract(chain_id, relink.old_address)
+    new = fetch_verified_contract(chain_id, relink.new_address)
+    if not old or not new:
+        return change
+    old, new = align_source_providers(chain_id, (relink.old_address, old), (relink.new_address, new))
+    if is_creation_only_match(old.match_quality) or is_creation_only_match(new.match_quality):
+        return change
+    return replace(change, files=diff_source_files(old.sources, new.sources), settings=diff_compiler_settings(old, new))
 
 
 def reset_provenance_registry() -> None:
@@ -624,8 +658,8 @@ def _fmt_settings(diff: ImplDiff) -> list[str]:
         lines = ["Compiler settings: NOT COMPARED."]
     elif settings.complete and not settings.changes:
         lines = ["Compiler settings and linked libraries: unchanged."]
-        if settings.unconfirmed_libraries:
-            lines = ["Compiler settings: unchanged. Some linked libraries were not compared — see Unvalidated items."]
+        if LIBRARIES_NOT_COMPARED in diff.unvalidated:
+            lines = ["Compiler settings: unchanged. Linked libraries: NOT COMPARED."]
     elif settings.complete:
         lines = ["Compiler settings and linked libraries changed:"]
         lines.extend(f"  ~ {change}" for change in settings.changes)
@@ -641,7 +675,20 @@ def _fmt_settings(diff: ImplDiff) -> list[str]:
 
     for lib in diff.libraries:
         lines.append("")
-        lines.extend(format_library_change(lib))
+        lines.extend(_fmt_library(lib))
+    return lines
+
+
+def _fmt_library(lib: LibraryChange) -> list[str]:
+    head = f"Linked library {lib.name}: {lib.old_address} → {lib.new_address}"
+    if lib.files is None:
+        return [f"{head} — source NOT COMPARED (unlinked on one side or unverified)."]
+    lines = format_source_files(lib.files, f"{head} — source changes")
+    if lib.settings and lib.settings.changes:
+        lines.append("  Compiler settings changed:")
+        lines.extend(f"    ~ {change}" for change in lib.settings.changes)
+    if lib.settings and not lib.settings.complete:
+        lines.append("  Compiler settings other than the compiler version: NOT AVAILABLE.")
     return lines
 
 

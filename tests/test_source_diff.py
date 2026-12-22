@@ -3,7 +3,7 @@
 import unittest
 
 from utils import source_diff
-from utils.linked_libraries import linked_libraries
+from utils.linked_libraries import Relink
 from utils.source_diff import (
     SettingsDiff,
     diff_compiler_settings,
@@ -128,15 +128,14 @@ class TestDiffSourceFiles(unittest.TestCase):
 
 class TestDiffCompilerSettings(unittest.TestCase):
     def test_relinked_libraries_are_reported(self) -> None:
-        old = _contract({"libraries": {"contracts/token/CapToken.sol": {"VaultLogic": "0xc7ea"}}})
-        new = _contract({"libraries": {"contracts/token/CapToken.sol": {"VaultLogic": "0x651e"}}})
-        diff = diff_compiler_settings(old, new)
+        contract = _contract({"evmVersion": "cancun"})
+        diff = diff_compiler_settings(contract, contract, [Relink("VaultLogic", "0xc7ea", "0x651e")])
         self.assertTrue(diff.complete)
         self.assertEqual([str(c) for c in diff.changes], ["linked library VaultLogic: 0xc7ea → 0x651e"])
 
-    def test_address_case_is_not_a_relink(self) -> None:
-        old = _contract({"libraries": {"f.sol": {"L": "0xABCD"}}})
-        new = _contract({"libraries": {"f.sol": {"L": "0xabcd"}}})
+    def test_configured_addresses_alone_are_not_a_relink(self) -> None:
+        old = _contract({"libraries": {"f.sol": {"L": "0xabcd"}}})
+        new = _contract({"libraries": {"f.sol": {"L": "0xef01"}}})
         self.assertEqual(diff_compiler_settings(old, new), SettingsDiff(changes=[], complete=True))
 
     def test_evm_version_change_is_reported(self) -> None:
@@ -168,10 +167,6 @@ class TestDiffCompilerSettings(unittest.TestCase):
         self.assertEqual(
             [str(c) for c in diff.changes], ["compiler: v0.8.20+commit.a1b79de6 → v0.8.28+commit.7893614a"]
         )
-
-    def test_linked_libraries_skips_malformed_entries(self) -> None:
-        contract = _contract({"libraries": {"f.sol": {"L": "0x1", "Empty": ""}, "bad.sol": "0x2"}})
-        self.assertEqual([(lib.name, lib.address) for lib in linked_libraries(contract)], [("L", "0x1")])
 
 
 if __name__ == "__main__":

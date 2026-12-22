@@ -41,9 +41,6 @@ _ANY_DECLARATION_RE = re.compile(rf"(?:^|[\s;}}])(?:abstract\s+)?({_DECL_KINDS})
 # `import {A as B, C} from "…";` — the braces hold the imported symbols.
 _IMPORT_SYMBOLS_RE = re.compile(r"\bimport\s*\{([^}]*)\}\s*from\b")
 
-# Any import, with its symbol list when it has one and its path.
-_IMPORT_PATH_RE = re.compile(r"""\bimport\s*(?:(?:\{([^}]*)\}|\*\s*as\s+\w+)\s*from\s*)?["']([^"'\n]+)["']""")
-
 # `type Id is bytes32;` — a user-defined value type, file- or contract-level.
 _UDVT_RE = re.compile(r"\btype\s+(\w+)\s+is\s+(\w+)\s*;")
 
@@ -164,19 +161,6 @@ def import_aliases(source: str) -> dict[str, str]:
             if renamed:
                 aliases[renamed.group(2)] = renamed.group(1)
     return aliases
-
-
-def import_paths_for(source: str, name: str) -> list[str]:
-    """Paths, as written, of the imports that could bring ``name`` into this file.
-
-    Whole-file imports always could; ``import {A, B as C}`` only for ``A`` and ``B``.
-    """
-    paths: list[str] = []
-    for match in _IMPORT_PATH_RE.finditer(strip_comments(source)):
-        symbols = match.group(1)
-        if symbols is None or name in {part.split()[0] for part in symbols.split(",") if part.strip()}:
-            paths.append(match.group(2))
-    return paths
 
 
 def free_functions(source: str) -> list[FunctionDef]:

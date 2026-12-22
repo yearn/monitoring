@@ -108,8 +108,10 @@ def test_matching_sources_show_deployment_changes() -> None:
         settings={"libraries": {"a.sol": {"Lib": NEW_IMPL}}},
         constructor_arguments="01",
     )
+    codes = tuple(b"\x73" + bytes.fromhex(address[2:]) for address in (OLD_IMPL, NEW_IMPL))
     with (
         patch("utils.upgrade_diff.fetch_verified_contract", side_effect=[old, new]),
+        patch("utils.linked_libraries._runtime_codes", return_value=codes),
         patch("utils.upgrade_diff.upload_to_gist", return_value=GIST_URL) as upload,
     ):
         assert publish_upgrade_diff(OLD_IMPL, NEW_IMPL, 1) == GIST_URL

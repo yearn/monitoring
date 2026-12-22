@@ -16,9 +16,10 @@ they resolve to, and those files are already diffed.
 import difflib
 import json
 import posixpath
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-from utils.linked_libraries import LibraryLinks, compare_libraries
+from utils.linked_libraries import Relink
 from utils.verified_contract import VerifiedContract
 
 # Prompt budget: enough to show what changed, not enough to drown the alert.
@@ -78,13 +79,11 @@ class SettingsDiff:
 
     ``complete`` is False when either side has no standard-json settings: only
     the compiler version was compared, so an empty ``changes`` then means
-    "same compiler", not "same settings". ``unconfirmed_libraries`` names the
-    linked libraries whose deployed address one of the records does not establish.
+    "same compiler", not "same settings".
     """
 
     changes: list[SettingChange] = field(default_factory=list)
     complete: bool = True
-    unconfirmed_libraries: list[str] = field(default_factory=list)
 
 
 def diff_source_files(old_sources: dict[str, str], new_sources: dict[str, str]) -> SourceFilesDiff:
@@ -126,13 +125,13 @@ def diff_source_files(old_sources: dict[str, str], new_sources: dict[str, str]) 
 
 
 def diff_compiler_settings(
-    old: VerifiedContract, new: VerifiedContract, links: LibraryLinks | None = None
+    old: VerifiedContract, new: VerifiedContract, relinks: Sequence[Relink] = ()
 ) -> SettingsDiff:
     """Compiler settings that differ between two verified contracts.
 
     The compiler version is a top-level Etherscan field present for every
     verification, so it is always compared. Everything else (EVM version,
-    optimizer, ``viaIR``, linked libraries) lives in standard-json settings,
+    optimizer, ``viaIR``) lives in standard-json settings,
     which a single-file verification doesn't carry; when either side lacks
     them the result is marked incomplete rather than claiming "no difference"
     from nothing.
@@ -140,23 +139,20 @@ def diff_compiler_settings(
     Args:
         old: Verified record of the current contract.
         new: Verified record of the proposed contract.
-        links: Linked-library comparison, when already confirmed against bytecode.
+        relinks: Linked libraries whose address changed, listed with the settings.
     """
-    links = links or compare_libraries(old, new)
     changes: list[SettingChange] = []
     if old.compiler_version != new.compiler_version:
         changes.append(SettingChange("compiler", old.compiler_version or "(unset)", new.compiler_version or "(unset)"))
+    libraries = [SettingChange(f"linked library {lib.name}", lib.old_address, lib.new_address) for lib in relinks]
     if not old.settings or not new.settings:
-        return SettingsDiff(changes=changes, complete=False, unconfirmed_libraries=links.unconfirmed)
+        return SettingsDiff(changes=[*changes, *libraries], complete=False)
 
     for key in ("evmVersion", "viaIR", "optimizer"):
         before, after = _setting(old.settings, key), _setting(new.settings, key)
         if before != after:
             changes.append(SettingChange(key, before, after))
-    for link in links.relinked:
-        note = " (which of several same-named libraries is unclear)" if link.ambiguous else ""
-        changes.append(SettingChange(f"linked library {link.name}{note}", link.old_address, link.new_address))
-    return SettingsDiff(changes=changes, complete=True, unconfirmed_libraries=links.unconfirmed)
+    return SettingsDiff(changes=[*changes, *libraries], complete=True)
 
 
 def format_source_files(diff: SourceFilesDiff, label: str) -> list[str]:

@@ -11,8 +11,7 @@ from time import monotonic
 from utils.chains import EXPLORER_URLS
 from utils.disk_cache import DiskCache
 from utils.file_lock import LockTimeout, file_lock
-from utils.library_diff import UNCHECKED_ADDRESSES_NOTE
-from utils.linked_libraries import LibraryLinks, compare_deployed_libraries
+from utils.linked_libraries import LIBRARIES_NOT_COMPARED, Relink, relinked_libraries
 from utils.logger import get_logger
 from utils.source_context import fetch_verified_contract
 from utils.source_diff import diff_compiler_settings, pair_moved_sources
@@ -224,8 +223,8 @@ def _create_upgrade_diff(old_impl: str, new_impl: str, chain_id: int, deadline: 
     if old.provider != new.provider:
         body += f"> {MIXED_PROVIDERS_NOTE}\n\n"
     body += _format_source_diff(old.sources, new.sources)
-    links = compare_deployed_libraries(chain_id, (old_impl, old), (new_impl, new), deadline=deadline)
-    if deployment := _format_deployment_changes(old, new, links):
+    relinks = relinked_libraries(chain_id, (old_impl, old), (new_impl, new), deadline=deadline)
+    if deployment := _format_deployment_changes(old, new, relinks):
         body += "\n\n" + deployment
     if len(f"# {title}\n\n{body}".encode("utf-8")) > MAX_GIST_BYTES:
         logger.info("Source diff for chain=%s old=%s new=%s exceeds Wavey Gist limit", chain_id, old_impl, new_impl)
@@ -251,7 +250,7 @@ def _source_label(contract: VerifiedContract) -> str:
     return ", ".join(labels)
 
 
-def _format_deployment_changes(old: VerifiedContract, new: VerifiedContract, links: LibraryLinks) -> str:
+def _format_deployment_changes(old: VerifiedContract, new: VerifiedContract, relinks: list[Relink] | None) -> str:
     """List compiler, linked-library and constructor-argument changes, or "" when none differ.
 
     Identical source can still deploy different behavior: constructor arguments
@@ -260,18 +259,14 @@ def _format_deployment_changes(old: VerifiedContract, new: VerifiedContract, lin
     Args:
         old: Verified record of the current implementation.
         new: Verified record of the proposed implementation.
-        links: Linked-library comparison, shared with the AI prompt.
+        relinks: Linked libraries whose address changed, or None when not compared.
 
     Returns:
         A Markdown section listing each change, or an empty string.
     """
-    settings = diff_compiler_settings(old, new, links)
-    changes = [str(change) for change in settings.changes]
-    changes.extend(
-        f"linked library {name}: deployed address unconfirmed, not compared" for name in settings.unconfirmed_libraries
-    )
-    if links.unchecked:
-        changes.append(UNCHECKED_ADDRESSES_NOTE)
+    changes = [str(change) for change in diff_compiler_settings(old, new, relinks or ()).changes]
+    if relinks is None:
+        changes.append(LIBRARIES_NOT_COMPARED)
     args = (old.constructor_arguments, new.constructor_arguments)
     if None not in args and args[0] != args[1]:
         changes.append("constructor arguments: differ (see the linked deployments for the encoded values)")
@@ -280,11 +275,8 @@ def _format_deployment_changes(old: VerifiedContract, new: VerifiedContract, lin
     text = "\n".join(changes)
     fence = _backtick_fence(text, minimum=3)
     section = f"## Deployment changes\n\n{fence}text\n{text}\n{fence}"
-    if "linked library " in text:
-        section += (
-            "\n\n> Linked libraries run the code deployed at their own address. That code is not compared here, so "
-            "its behavior is unknown: a copy in the source above is not proof of what is deployed."
-        )
+    if relinks:
+        section += "\n\n> The code deployed at the changed library addresses is not compared here."
     return section
 
 
