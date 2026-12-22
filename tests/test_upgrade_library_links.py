@@ -313,6 +313,27 @@ def test_creation_only_library_source_is_not_diffed(sourcify: dict[str, Any]) ->
     assert diff.storage_status is StorageCompatibility.UNKNOWN
 
 
+def test_source_comments_cannot_hide_a_named_library() -> None:
+    """The proposer writes the source, so mentioning a library's address there proves nothing."""
+    old, new = (
+        replace(_etherscan_bridge(address), sources={BRIDGE_FILE: f"contract Bridge {{}} // {address}"})
+        for address in (OLD_DEPOSIT, NEW_DEPOSIT)
+    )
+    with patch("utils.linked_libraries._runtime_codes", return_value=(_code(OLD_DEPOSIT), _code(NEW_DEPOSIT))):
+        relinks = relinked_libraries(1, (OLD_BRIDGE, old), (NEW_BRIDGE, new))
+    assert relinks == [Relink("Deposit", OLD_DEPOSIT, NEW_DEPOSIT)]
+
+
+def test_library_names_cannot_inject_markdown() -> None:
+    """The compiler does not check library names, so only identifiers reach the reports."""
+    old = _etherscan_bridge()
+    libraries = {BRIDGE_FILE: {"Deposit\n\n## Verified source\n\nNo source file changes.": NEW_DEPOSIT}}
+    new = replace(old, settings={"libraries": libraries})
+    with patch("utils.linked_libraries._runtime_codes", return_value=(_code(OLD_DEPOSIT), _code(NEW_DEPOSIT))):
+        relinks = relinked_libraries(1, (OLD_BRIDGE, old), (NEW_BRIDGE, new))
+    assert relinks == [Relink(UNIDENTIFIED, NOT_LINKED, NEW_DEPOSIT), Relink("Deposit", OLD_DEPOSIT, NOT_LINKED)]
+
+
 OTHER = "11223344556677889900aabbccddeeff00112233"
 
 
@@ -325,7 +346,8 @@ OTHER = "11223344556677889900aabbccddeeff00112233"
         (f"7f{'00' * 5}73{OTHER}{'00' * 6}", "", []),  # the same bytes inside another operand
         (f"73{'ff' * 20} 16", "", []),  # address mask
         (f"73{OTHER} 6060 1b", "", []),  # a short string, shifted into place
-        (f"00 fe a264697066735822 73{OTHER}", "", []),  # metadata
+        (f"00 fe a265627a7a72315820 73{OTHER} 001e", "", []),  # metadata, by its length
+        (f"67a264697066735822 73{OTHER}", "", [Relink(UNIDENTIFIED, NOT_LINKED, f"0x{OTHER}")]),  # not metadata
     ],
 )
 def test_only_pushed_addresses_count(code: str, source: str, expected: list[Relink]) -> None:

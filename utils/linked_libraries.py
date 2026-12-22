@@ -26,10 +26,8 @@ LIBRARIES_NOT_COMPARED = "linked libraries: not compared, because the runtime by
 # Per provider, so an unresponsive RPC cannot hold up the alert.
 _CODE_TIMEOUT_SECONDS = 5.0
 _PUSH1, _PUSH20, _PUSH32, _SHL = 0x60, 0x73, 0x7F, 0x1B
-# CBOR metadata, as written by current solc, solc before 0.6, and with the hash disabled.
-_METADATA_PREFIXES = tuple(
-    bytes.fromhex(prefix) for prefix in ("a264697066735822", "a165627a7a72305820", "a164736f6c6343")
-)
+# solc's trailing metadata is shorter than this. A larger length means that there is none.
+_MAX_METADATA_BYTES = 128
 
 
 @dataclass(frozen=True)
@@ -66,7 +64,7 @@ def relinked_libraries(
     codes = _runtime_codes(chain_id, old[0], new[0], deadline)
     if codes is None:
         return None
-    before, after = _external_addresses(codes[0], old[1]), _external_addresses(codes[1], new[1])
+    before, after = _external_addresses(codes[0], old[1], names), _external_addresses(codes[1], new[1], names)
     removed, added = _by_name(before - after, names), _by_name(after - before, names)
     relinks: list[Relink] = []
     for name in sorted(removed.keys() | added.keys()):
@@ -80,12 +78,15 @@ def relinked_libraries(
 
 
 def _library_names(contract: VerifiedContract) -> dict[str, str]:
-    """Lowercase address to library name, from standard-json ``settings.libraries``."""
+    """Lowercase address to library name, from standard-json ``settings.libraries``.
+
+    Whoever verified the contract chose the names, so only plain identifiers are shown.
+    """
     libraries = contract.settings.get("libraries")
     if not isinstance(libraries, dict):
         return {}
     return {
-        address.lower(): str(name)
+        address.lower(): name if name.isidentifier() else UNIDENTIFIED
         for entries in libraries.values()
         if isinstance(entries, dict)
         for name, address in entries.items()
@@ -101,15 +102,20 @@ def _by_name(addresses: set[str], names: dict[str, str]) -> dict[str, list[str]]
     return out
 
 
-def _external_addresses(code: bytes, contract: VerifiedContract) -> set[str]:
-    """Addresses pushed by the bytecode, except constants that the source spells out."""
+def _external_addresses(code: bytes, contract: VerifiedContract, names: dict[str, str]) -> set[str]:
+    """Addresses pushed by the bytecode, except constants that the source spells out.
+
+    A named library always counts. Otherwise a comment with its address would hide it.
+    """
     source = "\n".join(contract.sources.values()).lower()
-    return {address for address in _pushed_addresses(code) if address not in source}
+    return {address for address in _pushed_addresses(code) if address in names or address not in source}
 
 
 def _pushed_addresses(code: bytes) -> set[str]:
-    """PUSH20 operands that could be addresses, up to the metadata that follows the code."""
-    end = min((index for prefix in _METADATA_PREFIXES if (index := code.find(prefix)) >= 0), default=len(code))
+    """PUSH20 operands that could be addresses, up to the trailing metadata."""
+    # The last two bytes hold the metadata length.
+    metadata = int.from_bytes(code[-2:]) + 2
+    end = len(code) - (metadata if metadata <= _MAX_METADATA_BYTES else 0)
     found: set[str] = set()
     index = 0
     while index < end:
