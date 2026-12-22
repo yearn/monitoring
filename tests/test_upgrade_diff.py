@@ -108,8 +108,10 @@ def test_matching_sources_show_deployment_changes() -> None:
         settings={"libraries": {"a.sol": {"Lib": NEW_IMPL}}},
         constructor_arguments="01",
     )
+    codes = tuple(b"\x73" + bytes.fromhex(address[2:]) for address in (OLD_IMPL, NEW_IMPL))
     with (
-        patch("utils.upgrade_diff.fetch_verified_contract", side_effect=[old, new]),
+        patch("utils.upgrade_diff.fetch_verified_contract", side_effect=[old, new, None, None]),
+        patch("utils.linked_libraries._runtime_codes", return_value=codes),
         patch("utils.upgrade_diff.upload_to_gist", return_value=GIST_URL) as upload,
     ):
         assert publish_upgrade_diff(OLD_IMPL, NEW_IMPL, 1) == GIST_URL
@@ -117,7 +119,7 @@ def test_matching_sources_show_deployment_changes() -> None:
     assert "No source file changes." in body
     assert body.index("## Verified source") < body.index("## Deployment changes")
     assert "compiler: v0.8.28 → v0.8.29" in body
-    assert f"linked library Lib: {OLD_IMPL} → {NEW_IMPL}" in body
+    assert body.index("## Changed linked libraries") < body.index("## Verified source")
     assert "constructor arguments: differ" in body
 
 
@@ -151,15 +153,15 @@ def test_mixed_providers_are_compared_from_one_provider(aligned_side: str | None
         sourcify_new, sources={"Vault.vy": "# new\n"}, compiler_version="v0.3.10", provider="Etherscan"
     )
     sourcify_old = replace(sourcify_new, sources={"contracts/Vault.vy": "# old\n"})
-    responses = {"new": [etherscan_new], "old": [None, sourcify_old], None: [None, None]}[aligned_side]
+    responses = {"old": [sourcify_old], "new": [None, etherscan_new], None: [None, None]}[aligned_side]
     with (
         patch("utils.upgrade_diff.fetch_verified_contract", side_effect=[etherscan_old, sourcify_new]),
-        patch("utils.upgrade_diff.fetch_contract_from_provider", side_effect=responses) as refetch,
+        patch("utils.source_pair.fetch_contract_from_provider", side_effect=responses) as refetch,
         patch("utils.upgrade_diff.upload_to_gist", return_value=GIST_URL) as upload,
     ):
         assert publish_upgrade_diff(OLD_IMPL, NEW_IMPL, 1) == GIST_URL
 
-    assert [call.args for call in refetch.call_args_list] == [(1, NEW_IMPL, "Etherscan"), (1, OLD_IMPL, "Sourcify")][
+    assert [call.args for call in refetch.call_args_list] == [(1, OLD_IMPL, "Sourcify"), (1, NEW_IMPL, "Etherscan")][
         : len(responses)
     ]
     assert all(0 < call.kwargs["timeout"] <= REQUEST_TIMEOUT_SECONDS for call in refetch.call_args_list)
@@ -188,7 +190,7 @@ def test_same_provider_diff_preserves_verified_constructor_arguments(new_argumen
     )
     with (
         patch("utils.upgrade_diff.fetch_verified_contract", side_effect=[old, new]),
-        patch("utils.upgrade_diff.fetch_contract_from_provider", side_effect=[None, aligned_old]),
+        patch("utils.source_pair.fetch_contract_from_provider", side_effect=[None, aligned_old]),
         patch("utils.upgrade_diff.upload_to_gist", return_value=GIST_URL) as upload,
     ):
         assert publish_upgrade_diff(OLD_IMPL, NEW_IMPL, 1) == GIST_URL
