@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
@@ -21,11 +22,13 @@ from web3 import Web3
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.alert_reminder import mark_alert_sent, remind_if_due
+from utils.breach import band_severity, update_breach
 from utils.cache import cache_filename, get_last_value_for_key_from_file, write_last_value_to_file
 from utils.chains import Chain
 from utils.defillama import fetch_prices
-from utils.formatting import format_decimal_amount, format_duration, normalize_token_amount
+from utils.formatting import address_link, format_decimal_amount, format_duration, normalize_token_amount
 from utils.logger import get_logger
+from utils.runner import run_checks
 from utils.telegram import send_error_message
 from utils.web3_wrapper import ChainManager
 
@@ -237,11 +240,6 @@ class ApiStats:
 # ---------------------------------------------------------------------------
 
 
-def _etherscan(address: str) -> str:
-    """Return a Markdown etherscan link for a full address."""
-    return f"[{address}](https://etherscan.io/address/{address})"
-
-
 def _fmt_btc(raw: int, decimals: int = UNIBTC_DECIMALS) -> str:
     """Format a satoshi-scale amount as a BTC-unit token string."""
     return format_decimal_amount(normalize_token_amount(raw, decimals))
@@ -276,65 +274,32 @@ def _fingerprint(parts: list[str]) -> str:
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
 
 
-def _alert_on_change(key: str, fingerprint: str, alert: Alert) -> None:
-    """Send ``alert`` whenever ``fingerprint`` changes to a new non-empty value.
-
-    Unlike a plain boolean latch this re-fires when the *contents* of a condition
-    change (a second reserve-gate field is tampered with, a different component is
-    paused) instead of silently holding the first alert's state. An unchanged
-    condition repeats on the ``utils.alert_reminder`` schedule.
-    """
-    previous = str(_cache_raw(key))
-    if previous in ("0", ""):
-        previous = ""
-    if fingerprint and fingerprint != previous:
-        send_alert(alert)
-        mark_alert_sent(key)
-    elif fingerprint:
-        remind_if_due(key, alert)
-    if fingerprint != previous:
-        _set_cache(key, fingerprint or 0)
+# Latches stored before ``utils.breach``: a band name, ``1`` for a flag, or a fingerprint.
+_OLD_BANDS = {"ok": "", "high": f"{AlertSeverity.HIGH.value}|", "critical": f"{AlertSeverity.CRITICAL.value}|"}
 
 
-def _alert_while_true(key: str, active: bool, alert: Alert) -> None:
-    """Send ``alert`` when ``active`` turns true, then as reminders; recovery re-arms."""
-    _alert_on_change(key, "1" if active else "", alert)
+def _update_breach(key: str, alert: Alert | None, detail: str = "") -> None:
+    """Run ``update_breach`` after rewriting a latch stored in the old format.
 
-
-BAND_RANK = {"ok": 0, "high": 1, "critical": 2}
-
-
-def severity_band(value: Decimal, critical_below: Decimal, high_below: Decimal) -> str:
-    """Return ``"critical"``, ``"high"`` or ``"ok"`` for a value with lower-is-worse floors."""
-    if value < critical_below:
-        return "critical"
-    if value < high_below:
-        return "high"
-    return "ok"
-
-
-def _alert_on_band_escalation(key: str, band: str, alerts: dict[str, Alert]) -> None:
-    """Send the alert for ``band`` when it is worse than the cached band.
-
-    Moving to a better band updates the cache silently, so HIGH → CRITICAL alerts
-    again but CRITICAL → HIGH does not; recovering to ``"ok"`` re-arms both. While
-    the band is not ``"ok"``, its alert also repeats as a reminder.
+    Without the rewrite, a breach that is still live would alert again on the first
+    run. An old flag or fingerprint did not record its severity, so the current
+    alert's is assumed.
 
     Args:
-        key: Cache key holding the last band.
-        band: Current band.
-        alerts: Alert to send for ``"high"`` and ``"critical"``.
+        key: Cache key of the check.
+        alert: Alert for the current state, or None when it is healthy.
+        detail: What exactly is wrong. A change alerts again at the same severity.
     """
-    previous = str(_cache_raw(key))
-    if previous not in BAND_RANK:
-        previous = "ok"
-    if BAND_RANK[band] > BAND_RANK[previous]:
-        send_alert(alerts[band])
-        mark_alert_sent(key)
-    elif band != "ok":
-        remind_if_due(key, alerts[band])
-    if band != previous:
-        _set_cache(key, band)
+    old = str(_cache_raw(key))
+    if old and "|" not in old:
+        if old in _OLD_BANDS:
+            latch = _OLD_BANDS[old]
+        elif old == "0" or alert is None:
+            latch = ""
+        else:
+            latch = f"{alert.severity.value}|{'' if old == '1' else old}"
+        _set_cache(key, latch)
+    update_breach(key, alert, detail)
 
 
 def _to_int(value: Any, label: str) -> int:
@@ -793,7 +758,7 @@ def check_unexpected_minting(state: UnibtcState) -> None:
                 f"{format_duration(delta_1h[1])} (threshold {_fmt_btc(MINT_1H_CRITICAL_RAW)}).\n"
                 f"Current totalSupply: {_fmt_btc(state.total_supply)}\n"
                 "No mint attribution — check the token txs manually.\n"
-                f"🔗 Token {_etherscan(UNIBTC)}",
+                f"🔗 Token {address_link(UNIBTC)}",
                 PROTOCOL,
             )
         )
@@ -808,7 +773,7 @@ def check_unexpected_minting(state: UnibtcState) -> None:
                 f"{format_duration(delta_24h[1])} (threshold {_fmt_btc(MINT_24H_HIGH_RAW)}).\n"
                 f"Current totalSupply: {_fmt_btc(state.total_supply)}\n"
                 "No mint attribution — check the token txs manually.\n"
-                f"🔗 Token {_etherscan(UNIBTC)}",
+                f"🔗 Token {address_link(UNIBTC)}",
                 PROTOCOL,
             )
         )
@@ -825,11 +790,11 @@ def reserve_gate_diffs(state: UnibtcState) -> list[str]:
         diffs.append(f"adequacyRatio: {EXPECTED_ADEQUACY_RATIO} → {state.adequacy_ratio}")
     if state.chainlink_reserve_feeder.lower() != EXPECTED_POR_FEEDER.lower():
         diffs.append(
-            f"chainlinkReserveFeeder: {_etherscan(EXPECTED_POR_FEEDER)} → {_etherscan(state.chainlink_reserve_feeder)}"
+            f"chainlinkReserveFeeder: {address_link(EXPECTED_POR_FEEDER)} → {address_link(state.chainlink_reserve_feeder)}"
         )
     if state.unibtc_supply_feeder.lower() != EXPECTED_SUPPLY_FEEDER.lower():
         diffs.append(
-            f"uniBTCSupplyFeeder: {_etherscan(EXPECTED_SUPPLY_FEEDER)} → {_etherscan(state.unibtc_supply_feeder)}"
+            f"uniBTCSupplyFeeder: {address_link(EXPECTED_SUPPLY_FEEDER)} → {address_link(state.unibtc_supply_feeder)}"
         )
     if state.feeder_heartbeat != EXPECTED_HEARTBEAT:
         diffs.append(f"feederHeartbeat: {EXPECTED_HEARTBEAT} → {state.feeder_heartbeat}")
@@ -851,13 +816,10 @@ def check_reserve_gate(state: UnibtcState) -> None:
         "*uniBTC reserve gate changed*\n"
         "Operational EOA with Vault MANAGER_ROLE can change these without a Safe tx.\n"
         + "\n".join(f"- {line}" for line in diffs)
-        + f"\n🔗 Vault {_etherscan(VAULT)}"
+        + f"\n🔗 Vault {address_link(VAULT)}"
     )
-    _alert_on_change(
-        CACHE_KEY_RESERVE_GATE,
-        _fingerprint(diffs),
-        Alert(AlertSeverity.CRITICAL, message, PROTOCOL),
-    )
+    alert = Alert(AlertSeverity.CRITICAL, message, PROTOCOL) if diffs else None
+    _update_breach(CACHE_KEY_RESERVE_GATE, alert, _fingerprint(diffs))
 
 
 def check_paused(state: UnibtcState) -> None:
@@ -871,14 +833,15 @@ def check_paused(state: UnibtcState) -> None:
     """
     flags = []
     if state.vault_out_of_service:
-        flags.append(f"Vault.outOfService() = true {_etherscan(VAULT)}")
+        flags.append(f"Vault.outOfService() = true {address_link(VAULT)}")
     if state.vault_paused:
-        flags.append(f"Vault.paused() = true {_etherscan(VAULT)}")
+        flags.append(f"Vault.paused() = true {address_link(VAULT)}")
     if state.router_paused:
-        flags.append(f"Router.paused() = true {_etherscan(ROUTER)}")
+        flags.append(f"Router.paused() = true {address_link(ROUTER)}")
     logger.info("uniBTC pause flags=%s", flags)
     message = "*uniBTC Vault or router paused*\n" + "\n".join(f"- {line}" for line in flags)
-    _alert_on_change(CACHE_KEY_PAUSED, _fingerprint(flags), Alert(AlertSeverity.HIGH, message, PROTOCOL))
+    alert = Alert(AlertSeverity.HIGH, message, PROTOCOL) if flags else None
+    _update_breach(CACHE_KEY_PAUSED, alert, _fingerprint(flags))
 
 
 def por_coverage_ratio(por_answer: int, por_decimals: int, api_total_supply: Decimal) -> Decimal:
@@ -905,16 +868,15 @@ def check_por_coverage(state: UnibtcState, api_total_supply: Decimal | None) -> 
         f"(CRITICAL < {POR_CRITICAL_RATIO:.0%}, HIGH < {POR_HIGH_RATIO:.0%})\n"
         f"Chainlink PoR: {format_decimal_amount(reserves)} BTC\n"
         f"API total supply: {format_decimal_amount(api_total_supply)} uniBTC\n"
-        f"🔗 PoR {_etherscan(POR_FEED)}"
+        f"🔗 PoR {address_link(POR_FEED)}"
     )
-    _alert_on_band_escalation(
-        CACHE_KEY_POR_BAND,
-        severity_band(ratio, POR_CRITICAL_RATIO, POR_HIGH_RATIO),
-        {
-            "critical": Alert(AlertSeverity.CRITICAL, f"*uniBTC reserves below supply*\n{body}", PROTOCOL),
-            "high": Alert(AlertSeverity.HIGH, f"*uniBTC reserves thin versus supply*\n{body}", PROTOCOL),
-        },
-    )
+    severity = band_severity(ratio, None, high=POR_HIGH_RATIO, critical=POR_CRITICAL_RATIO)
+    titles = {
+        AlertSeverity.CRITICAL: "*uniBTC reserves below supply*",
+        AlertSeverity.HIGH: "*uniBTC reserves thin versus supply*",
+    }
+    alert = Alert(severity, f"{titles[severity]}\n{body}", PROTOCOL) if severity else None
+    _update_breach(CACHE_KEY_POR_BAND, alert)
 
 
 def por_stale_threshold(state: UnibtcState) -> int:
@@ -950,9 +912,9 @@ def check_por_stale(state: UnibtcState) -> None:
         "*uniBTC PoR stale*\n"
         f"latestRoundData.updatedAt is {format_duration(age)} old "
         f"(Vault mint() reverts after {format_duration(threshold)}).\n"
-        f"🔗 PoR {_etherscan(POR_FEED)}"
+        f"🔗 PoR {address_link(POR_FEED)}"
     )
-    _alert_while_true(CACHE_KEY_POR_STALE, stale, Alert(AlertSeverity.HIGH, message, PROTOCOL))
+    _update_breach(CACHE_KEY_POR_STALE, Alert(AlertSeverity.HIGH, message, PROTOCOL) if stale else None)
 
 
 def feeder_shortfall(feeder_supply_raw: int, api_total_supply: Decimal) -> Decimal:
@@ -1010,9 +972,9 @@ def check_feeder_gap(state: UnibtcState, api: ApiStats) -> None:
         f"{hint}"
         f"Feeder totalTokenSupply: {_fmt_btc(state.feeder_supply)} uniBTC\n"
         f"API total supply: {format_decimal_amount(api.total_supply)} uniBTC\n"
-        f"🔗 Feeder {_etherscan(SUPPLY_FEEDER)}"
+        f"🔗 Feeder {address_link(SUPPLY_FEEDER)}"
     )
-    _alert_while_true(CACHE_KEY_FEEDER_GAP, wrong, Alert(AlertSeverity.HIGH, message, PROTOCOL))
+    _update_breach(CACHE_KEY_FEEDER_GAP, Alert(AlertSeverity.HIGH, message, PROTOCOL) if wrong else None)
 
 
 def check_feeder_zero(state: UnibtcState) -> None:
@@ -1029,10 +991,10 @@ def check_feeder_zero(state: UnibtcState) -> None:
     message = (
         "*uniBTC supply feeder reports zero*\n"
         "totalTokenSupply() is 0, so the Vault reserve check passes for any mint amount.\n"
-        f"🔗 Feeder {_etherscan(SUPPLY_FEEDER)}\n"
-        f"🔗 Vault {_etherscan(VAULT)}"
+        f"🔗 Feeder {address_link(SUPPLY_FEEDER)}\n"
+        f"🔗 Vault {address_link(VAULT)}"
     )
-    _alert_while_true(CACHE_KEY_FEEDER_ZERO, zero, Alert(AlertSeverity.CRITICAL, message, PROTOCOL))
+    _update_breach(CACHE_KEY_FEEDER_ZERO, Alert(AlertSeverity.CRITICAL, message, PROTOCOL) if zero else None)
 
 
 def check_supply_feeder(state: UnibtcState, api: ApiStats | None) -> None:
@@ -1096,8 +1058,8 @@ def check_redemptions_underfunded(state: UnibtcState) -> None:
         f"{_fmt_btc(state.vault_wbtc_balance, WBTC_DECIMALS)} for {format_duration(duration)}"
         f"{' and is growing' if growing else ''}.\n"
         f"Includes requests still inside the 8-day delay.\n"
-        f"🔗 Router {_etherscan(ROUTER)}\n"
-        f"🔗 Vault {_etherscan(VAULT)}",
+        f"🔗 Router {address_link(ROUTER)}\n"
+        f"🔗 Vault {address_link(VAULT)}",
         PROTOCOL,
     )
     if already:
@@ -1119,40 +1081,36 @@ def check_peg(price_in_wbtc: Decimal | None) -> None:
     """
     if price_in_wbtc is None:
         return
-    band = severity_band(price_in_wbtc, PEG_CRITICAL_FLOOR, PEG_HIGH_FLOOR)
-    logger.info("uniBTC/WBTC peg=%s band=%s", price_in_wbtc, band)
+    severity = band_severity(price_in_wbtc, None, high=PEG_HIGH_FLOOR, critical=PEG_CRITICAL_FLOOR)
+    logger.info("uniBTC/WBTC peg=%s severity=%s", price_in_wbtc, severity.value if severity else "ok")
     body = (
         f"Price: {format_decimal_amount(price_in_wbtc)} WBTC "
         f"(CRITICAL < {PEG_CRITICAL_FLOOR}, HIGH < {PEG_HIGH_FLOOR})\n"
-        f"🔗 Token {_etherscan(UNIBTC)}"
+        f"🔗 Token {address_link(UNIBTC)}"
     )
-    _alert_on_band_escalation(
-        CACHE_KEY_PEG_BAND,
-        band,
-        {
-            "critical": Alert(
-                AlertSeverity.CRITICAL, f"*uniBTC peg below {PEG_CRITICAL_FLOOR} WBTC*\n{body}", PROTOCOL
-            ),
-            "high": Alert(AlertSeverity.HIGH, f"*uniBTC peg below {PEG_HIGH_FLOOR} WBTC*\n{body}", PROTOCOL),
-        },
-    )
+    floors = {AlertSeverity.CRITICAL: PEG_CRITICAL_FLOOR, AlertSeverity.HIGH: PEG_HIGH_FLOOR}
+    alert = Alert(severity, f"*uniBTC peg below {floors[severity]} WBTC*\n{body}", PROTOCOL) if severity else None
+    _update_breach(CACHE_KEY_PEG_BAND, alert)
 
 
 def main() -> None:
-    """Run all Bedrock uniBTC state-polling checks."""
+    """Run every Bedrock uniBTC state-polling check, then fail if any of them failed."""
     client = ChainManager.get_client(Chain.MAINNET)
     state = load_state(client)
     api = load_api_stats(state)
     price_in_wbtc = fetch_price_in_wbtc()
 
-    check_unexpected_minting(state)
-    check_reserve_gate(state)
-    check_paused(state)
-    check_por_coverage(state, api.total_supply if api is not None else None)
-    check_por_stale(state)
-    check_supply_feeder(state, api)
-    check_redemptions_underfunded(state)
-    check_peg(price_in_wbtc)
+    checks: list[tuple[str, Callable[[], None]]] = [
+        ("minting", lambda: check_unexpected_minting(state)),
+        ("reserve gate", lambda: check_reserve_gate(state)),
+        ("pauses", lambda: check_paused(state)),
+        ("PoR coverage", lambda: check_por_coverage(state, api.total_supply if api is not None else None)),
+        ("PoR staleness", lambda: check_por_stale(state)),
+        ("supply feeder", lambda: check_supply_feeder(state, api)),
+        ("redemptions", lambda: check_redemptions_underfunded(state)),
+        ("peg", lambda: check_peg(price_in_wbtc)),
+    ]
+    run_checks(checks, f"uniBTC block {state.block_number}")
 
     logger.info(
         "uniBTC monitoring complete at block=%s supply=%s",

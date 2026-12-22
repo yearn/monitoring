@@ -24,6 +24,7 @@ from utils.chains import Chain
 from utils.drawdown import peak_drawdown_dispatch_eligible
 from utils.formatting import address_link, normalize_token_amount
 from utils.logger import get_logger
+from utils.runner import run_checks
 from utils.web3_wrapper import ChainManager
 
 logger = get_logger(PROTOCOL)
@@ -56,14 +57,6 @@ KEY_RATE = "FX_FXSAVE_RATE"
 KEY_RATE_PEAK = "FX_FXSAVE_RATE_PEAK"
 KEY_NAV_SAMPLES = "FX_FXSAVE_NAV_SAMPLES"
 KEY_NAV_BREACH_HIGH = "FX_FXSAVE_NAV_BREACH_HIGH"
-
-
-# An RPC error can carry a whole response body; the full text is in the log.
-MAX_ERROR_LENGTH = 300
-
-
-class FxCheckError(Exception):
-    """At least one f(x) check failed; the others still ran."""
 
 
 class CollateralPriceError(Exception):
@@ -350,15 +343,7 @@ def main() -> None:
         ("pauses", lambda: check_pauses(state)),
         ("fxSAVE NAV", lambda: check_nav(load_nav(client, block_number))),
     ]
-    failed: list[str] = []
-    for name, check in checks:
-        try:
-            check()
-        except Exception as error:  # noqa: BLE001 - one failed check must not hide the others
-            logger.exception("f(x) %s check failed", name)
-            failed.append(f"{name} ({type(error).__name__}: {str(error)[:MAX_ERROR_LENGTH]})")
-    if failed:
-        raise FxCheckError(f"f(x) checks failed at block {block_number}: {', '.join(failed)}")
+    run_checks(checks, f"f(x) block {block_number}")
 
 
 if __name__ == "__main__":

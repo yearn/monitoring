@@ -11,16 +11,46 @@ Usage:
 
 import signal
 import threading
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from types import FrameType
-from typing import Callable
 
 from utils.logger import get_logger
 from utils.process_groups import kill_registered_process_groups
 from utils.telegram import get_github_run_url, send_error_message
 
 logger = get_logger("utils.runner")
+
+# An RPC error can carry a whole response body; the full text is in the log.
+MAX_ERROR_LENGTH = 300
+
+
+class CheckFailuresError(Exception):
+    """At least one check of a monitoring run failed; the others still ran."""
+
+
+def run_checks(checks: Sequence[tuple[str, Callable[[], None]]], label: str) -> None:
+    """Run every check, then fail if any of them failed.
+
+    One failed check must not hide the others: a check that cannot deliver its
+    alert, or cannot read its data, would otherwise stop the checks after it.
+
+    Args:
+        checks: Name and zero-arg callable of each check, in run order.
+        label: What is being checked, e.g. ``"uniBTC block 123"``. Starts the error message.
+
+    Raises:
+        CheckFailuresError: Names each failed check and its error.
+    """
+    failed: list[str] = []
+    for name, check in checks:
+        try:
+            check()
+        except Exception as error:  # noqa: BLE001 - one failed check must not hide the others
+            logger.exception("%s %s check failed", label, name)
+            failed.append(f"{name} ({type(error).__name__}: {str(error)[:MAX_ERROR_LENGTH]})")
+    if failed:
+        raise CheckFailuresError(f"{label} checks failed: {', '.join(failed)}")
 
 
 def _terminate_on_sigterm(signum: int, _frame: FrameType | None) -> None:

@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from utils.runner import run_with_alert
+from utils.runner import MAX_ERROR_LENGTH, CheckFailuresError, run_checks, run_with_alert
 
 
 class TestRunWithAlert(unittest.TestCase):
@@ -106,6 +106,29 @@ class TestRunWithAlert(unittest.TestCase):
 
         message = mock_send.call_args.args[0]
         self.assertIn(boom.__module__, message)
+
+
+class TestRunChecks(unittest.TestCase):
+    def test_runs_every_check_and_names_the_failed_ones(self) -> None:
+        ran: list[str] = []
+
+        def broken() -> None:
+            ran.append("broken")
+            raise ValueError("x" * (MAX_ERROR_LENGTH + 50))
+
+        checks = [("first", lambda: ran.append("first")), ("second", broken), ("third", lambda: ran.append("third"))]
+        with self.assertRaises(CheckFailuresError) as raised:
+            run_checks(checks, "demo block 7")
+
+        self.assertEqual(ran, ["first", "broken", "third"])
+        self.assertEqual(
+            str(raised.exception), f"demo block 7 checks failed: second (ValueError: {'x' * MAX_ERROR_LENGTH})"
+        )
+
+    def test_returns_when_every_check_passes(self) -> None:
+        ran: list[str] = []
+        run_checks([("only", lambda: ran.append("only"))], "demo")
+        self.assertEqual(ran, ["only"])
 
 
 class TestRunWithAlertRedaction(unittest.TestCase):

@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from decimal import Decimal
 
-from protocols.infinifi.common import REDEEM_CONTROLLER, address_link, token_amount, usd, view
+from protocols.infinifi.common import REDEEM_CONTROLLER, token_amount, usd, view
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.cache import (
     HOURLY_CACHE_STALE_AFTER_SECONDS,
@@ -11,6 +11,7 @@ from utils.cache import (
     get_fresh_last_value_for_key_from_file,
     write_last_value_with_timestamp_to_file,
 )
+from utils.formatting import address_link
 from utils.web3_wrapper import Web3Client
 
 PROTOCOL = "infinifi"

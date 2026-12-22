@@ -13,7 +13,7 @@ them, and the monitors do not scan logs over RPC, so that check is not run.
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from protocols.infinifi.common import USD_STABLE_SYMBOLS, address_link, token_amount, usd, view
+from protocols.infinifi.common import USD_STABLE_SYMBOLS, token_amount, usd, view
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.cache import (
     cache_filename,
@@ -21,6 +21,7 @@ from utils.cache import (
     write_last_value_with_timestamp_to_file,
 )
 from utils.chains import Chain
+from utils.formatting import address_link
 from utils.logger import get_logger
 from utils.telegram import send_error_message
 from utils.web3_wrapper import ChainManager, Web3Client

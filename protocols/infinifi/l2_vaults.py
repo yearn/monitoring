@@ -51,6 +51,7 @@ from utils.cache import (
 )
 from utils.chains import Chain
 from utils.config import Config
+from utils.formatting import address_link
 from utils.logger import get_logger
 from utils.telegram import send_error_message
 from utils.web3_wrapper import ChainManager, Web3Client
@@ -58,7 +59,6 @@ from utils.web3_wrapper import ChainManager, Web3Client
 PROTOCOL = "infinifi"
 logger = get_logger(f"{PROTOCOL}.l2_vaults")
 
-EXPLORER = "https://etherscan.io/address"
 
 DROP_THRESHOLD = Decimal(Config.get_env("INFINIFI_L2_VAULT_DROP_THRESHOLD", "0.5") or "0.5")
 INFLATE_THRESHOLD = Decimal(Config.get_env("INFINIFI_L2_VAULT_INFLATE_THRESHOLD", "0.2") or "0.2")
@@ -120,10 +120,6 @@ class VaultUpdate:
     previous_value: Decimal
     value: Decimal
     transaction_hash: str
-
-
-def _link(address: str) -> str:
-    return f"[{address}]({EXPLORER}/{address})"
 
 
 def _chain_name(chain_id: int) -> str:
@@ -192,7 +188,7 @@ def check_indexed_vaults(reports: list[VaultReport]) -> None:
         reports: Every vault PortalHub lists at the finalized block.
     """
     missing = [report for report in reports if report.vault not in INDEXED_OUTLAND_VAULTS]
-    lines = "\n".join(f"- {_chain_name(report.chain_id)}: {_link(report.vault)}" for report in missing)
+    lines = "\n".join(f"- {_chain_name(report.chain_id)}: {address_link(report.vault)}" for report in missing)
     message = (
         "⚠️ *Infinifi Outland Vault Not Indexed*\n\n"
         f"PortalHub lists vaults that yearn-envio does not index:\n{lines}\n\n"
@@ -218,7 +214,7 @@ def drop_message(report: VaultReport, update: VaultUpdate) -> str | None:
     return (
         "⚠️ *Infinifi L2 Vault Value Drop*\n\n"
         f"Chain: {_chain_name(report.chain_id)}\n"
-        f"Vault: {_link(report.vault)}\n"
+        f"Vault: {address_link(report.vault)}\n"
         f"Booked farm value: ${update.previous_value:,.2f} → ${update.value:,.2f} "
         f"(−{fall / update.previous_value:.1%})\n"
         f"Assets update: {_time(update.timestamp)}\n"
@@ -245,7 +241,7 @@ def inflate_message(report: VaultReport, update: VaultUpdate) -> str | None:
     return (
         "⚠️ *Infinifi L2 Vault Value Increase*\n\n"
         f"Chain: {_chain_name(report.chain_id)}\n"
-        f"Vault: {_link(report.vault)}\n"
+        f"Vault: {address_link(report.vault)}\n"
         f"Booked farm value: ${update.previous_value:,.2f} → ${update.value:,.2f} "
         f"(+{rise / update.previous_value:.1%})\n"
         f"Assets update: {_time(update.timestamp)}\n"
@@ -264,7 +260,7 @@ def stale_message(report: VaultReport, now: int) -> str | None:
     return (
         "⚠️ *Infinifi L2 Vault Report Stale*\n\n"
         f"Chain: {_chain_name(report.chain_id)}\n"
-        f"Vault: {_link(report.vault)}\n"
+        f"Vault: {address_link(report.vault)}\n"
         f"Reported value: ${report.value:,.2f}\n"
         f"Last assets update: {_time(report.last_update)} ({age_hours:.0f}h ago, threshold {STALE_HOURS}h)\n\n"
         "Mainnet is carrying this chain's deposits at a value nobody has confirmed recently."
