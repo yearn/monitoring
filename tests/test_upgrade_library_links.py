@@ -2,14 +2,22 @@
 
 from collections.abc import Iterator
 from dataclasses import replace
+from time import monotonic
 from typing import Any
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import pytest
-from requests import HTTPError
+from requests import HTTPError, Timeout
 
 from utils.impl_diff import diff_implementations, format_impl_diff, reset_provenance_registry
-from utils.linked_libraries import NOT_LINKED, Relink, compare_libraries, linked_libraries, unconfirmed_libraries
+from utils.linked_libraries import (
+    NOT_LINKED,
+    Relink,
+    compare_deployed_libraries,
+    compare_libraries,
+    linked_libraries,
+    unconfirmed_libraries,
+)
 from utils.source_context import _disk_key, _source_disk_cache, reset_cache
 from utils.source_pair import align_source_providers
 from utils.storage_layout import StorageCompatibility
@@ -113,16 +121,30 @@ def _sourcify_bridge(libraries: dict) -> VerifiedContract:
     return replace(_etherscan_bridge(), sources=SOURCES, settings={"libraries": libraries}, provider="Sourcify")
 
 
+def _code(*addresses: str) -> bytes:
+    """Return runtime bytecode that calls the given libraries."""
+    return b"".join(b"\x73" + bytes.fromhex(address[2:]) + b"\xf4" for address in addresses)
+
+
 @pytest.fixture
 def sourcify(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
-    """Serve Sourcify payloads by address with the old Bridge cached from Etherscan."""
+    """Serve Sourcify payloads and bytecode by address, with the old Bridge cached from Etherscan."""
     contracts: dict[str, Any] = {
         OLD_BRIDGE: _bridge(OLD_DEPOSIT),
         NEW_BRIDGE: _bridge(NEW_DEPOSIT),
         OLD_DEPOSIT: _deposit(VALIDATING_DEPOSIT),
         STALE_DEPOSIT: _deposit(DEPOSIT_SOURCE),
     }
+    codes = {
+        OLD_BRIDGE: _code(OLD_DEPOSIT, SWEEP, WALLETS),
+        NEW_BRIDGE: _code(NEW_DEPOSIT, SWEEP, WALLETS),
+        OLD_DEPOSIT: _code(WALLETS),
+        NEW_DEPOSIT: _code(WALLETS),
+    }
     requested: list[str] = []
+
+    def runtime_codes(_chain: int, old: str, new: str, _deadline: float | None = None) -> tuple[bytes, bytes] | None:
+        return (codes[old], codes[new]) if old in codes and new in codes else None
 
     def lookup(_method: str, url: str, **_kwargs: Any) -> Mock:
         address = url.rsplit("/", 1)[-1]
@@ -133,6 +155,7 @@ def sourcify(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
 
     monkeypatch.setenv("WAVEY_GIST_API_KEY", "test-key")
     monkeypatch.setattr("utils.sourcify_contract.request_with_retry", lookup)
+    monkeypatch.setattr("utils.linked_libraries._runtime_codes", runtime_codes)
     # Etherscan has no source for anything that is not already cached.
     unverified = {"status": "1", "result": [{"SourceCode": ""}]}
     monkeypatch.setenv("ETHERSCAN_TOKEN", "test-key")
@@ -141,7 +164,7 @@ def sourcify(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
     reset_cache()
     reset_provenance_registry()
     _source_disk_cache.set_positive(_disk_key(1, OLD_BRIDGE), _etherscan_bridge().to_cache_dict())
-    yield {"contracts": contracts, "requested": requested}
+    yield {"contracts": contracts, "requested": requested, "codes": codes}
     reset_cache()
 
 
@@ -202,6 +225,7 @@ def test_mixed_providers_still_resolve_the_same_libraries(sourcify: dict[str, An
 
 def test_missing_runtime_links_leave_the_library_unconfirmed(sourcify: dict[str, Any]) -> None:
     """Configured addresses the compiler ignored are a gap, not a relink."""
+    sourcify["codes"].clear()
     sourcify["contracts"][NEW_BRIDGE] = _payload("Bridge", BRIDGE_FILE, SOURCES, STALE_SETTINGS, None)
     diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
     assert diff is not None and diff.settings is not None
@@ -285,54 +309,69 @@ def test_creation_only_matches_do_not_replace_runtime_evidence(
     assert {record.provider for record in aligned} == {providers[-1]}
 
 
-def _code(*addresses: str) -> bytes:
-    """Return runtime bytecode that calls the given libraries."""
-    return b"".join(b"\x73" + bytes.fromhex(address[2:]) + b"\xf4" for address in addresses)
-
-
-def _with_codes(old: bytes, new: bytes) -> Any:
-    """Serve runtime bytecode for the two implementations."""
-    client = MagicMock()
-    client.execute_batch.return_value = [old, new]
-    return patch("utils.linked_libraries.ChainManager.get_client", return_value=client)
-
-
 def test_configured_but_unused_library_is_not_a_change(sourcify: dict[str, Any]) -> None:
     """Projects list all their libraries for every contract; only those in the bytecode count."""
     for address, unused in ((OLD_BRIDGE, "0x" + "11" * 20), (NEW_BRIDGE, "0x" + "22" * 20)):
         settings = {"evmVersion": "london", "libraries": {WALLETS_FILE: {"Wallets": unused}}}
         links = {f"{SWEEP_FILE}:DepositSweep": SWEEP}
         sourcify["contracts"][address] = _payload("Bridge", BRIDGE_FILE, SOURCES, settings, links)
-    with _with_codes(_code(SWEEP), _code(SWEEP)):
-        diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
-        assert diff is not None
-        assert diff.libraries == []
-        assert "Wallets" not in format_impl_diff(diff)
-        with patch("utils.upgrade_diff.upload_to_gist", return_value="https://gist.wavey.info/x") as upload:
-            publish_upgrade_diff(OLD_BRIDGE, NEW_BRIDGE, 1)
+        sourcify["codes"][address] = _code(SWEEP)
+    diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
+    assert diff is not None
+    assert diff.libraries == []
+    assert "Wallets" not in format_impl_diff(diff)
+    with patch("utils.upgrade_diff.upload_to_gist", return_value="https://gist.wavey.info/x") as upload:
+        publish_upgrade_diff(OLD_BRIDGE, NEW_BRIDGE, 1)
     assert "Wallets" not in upload.call_args.args[0].split("## Deployment changes")[-1]
 
 
 def test_bytecode_confirms_configured_addresses(sourcify: dict[str, Any]) -> None:
     """Without observed links, only addresses found in the bytecode are compared."""
     sourcify["contracts"][NEW_BRIDGE] = _payload("Bridge", BRIDGE_FILE, SOURCES, STALE_SETTINGS, None)
-    with _with_codes(_code(OLD_DEPOSIT, SWEEP, WALLETS), _code(NEW_DEPOSIT, SWEEP, WALLETS)):
-        diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
+    diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
     assert diff is not None and diff.settings is not None
     assert diff.libraries == []
     assert diff.settings.unconfirmed_libraries == ["Deposit", "DepositSweep"]
     assert diff.storage_status is StorageCompatibility.UNKNOWN
 
 
-@pytest.mark.parametrize("checked", [True, False])
-def test_unconfirmed_bytecode_is_stated(sourcify: dict[str, Any], checked: bool) -> None:
-    """A relink resting on metadata alone says so."""
-    codes = (_code(OLD_DEPOSIT, SWEEP, WALLETS), _code(NEW_DEPOSIT, SWEEP, WALLETS)) if checked else (b"", b"")
-    with _with_codes(*codes):
-        diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
+def _declared_stale_bridge() -> dict:
+    """Return a Bridge whose settings name a stale address under the declaring file."""
+    libraries = {
+        DEPOSIT_FILE: {"Deposit": STALE_DEPOSIT},
+        SWEEP_FILE: {"DepositSweep": SWEEP},
+        WALLETS_FILE: {"Wallets": WALLETS},
+    }
+    settings = {"evmVersion": "london", "libraries": libraries}
+    return _payload("Bridge", BRIDGE_FILE, SOURCES, settings, None)
+
+
+def test_metadata_alone_supports_no_source_diff(sourcify: dict[str, Any]) -> None:
+    """Without bytecode, a changed address may be stale, so its source is not even fetched."""
+    sourcify["codes"].clear()
+    sourcify["contracts"][NEW_BRIDGE] = _declared_stale_bridge()
+    diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
     assert diff is not None
-    assert [lib.new_address for lib in diff.libraries] == [NEW_DEPOSIT]
-    assert ("runtime bytecode was unavailable" in format_impl_diff(diff)) != checked
+    assert [lib.files for lib in diff.libraries] == [None]
+    rendered = format_impl_diff(diff)
+    assert "validateVin" not in rendered
+    assert "may be stale; the runtime bytecode was unavailable" in rendered
+    assert STALE_DEPOSIT not in sourcify["requested"]
+    assert diff.storage_status is StorageCompatibility.UNKNOWN
+    with patch("utils.upgrade_diff.upload_to_gist", return_value="https://gist.wavey.info/x") as upload:
+        publish_upgrade_diff(OLD_BRIDGE, NEW_BRIDGE, 1)
+    assert "may be stale; the runtime bytecode was unavailable" in upload.call_args.args[0]
+
+
+def test_address_missing_from_one_bytecode_is_not_a_removal(sourcify: dict[str, Any]) -> None:
+    """A library used on one side and absent under its configured address on the other is unconfirmed."""
+    sourcify["contracts"][NEW_BRIDGE] = _declared_stale_bridge()
+    sourcify["contracts"][OLD_DEPOSIT] = _deposit(DEPOSIT_SOURCE)
+    diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
+    assert diff is not None and diff.settings is not None
+    assert diff.libraries == []
+    assert diff.settings.unconfirmed_libraries == ["Deposit"]
+    assert diff.storage_status is StorageCompatibility.UNKNOWN
 
 
 def test_creation_only_library_source_is_not_diffed(sourcify: dict[str, Any]) -> None:
@@ -360,11 +399,12 @@ def test_library_linked_by_a_library_is_covered(sourcify: dict[str, Any], nested
     """A verified library that delegates to a changed one leaves storage unchecked."""
     sourcify["contracts"][OLD_DEPOSIT] = _nested_deposit(WALLETS)
     sourcify["contracts"][NEW_DEPOSIT] = _nested_deposit(nested)
+    sourcify["codes"][NEW_DEPOSIT] = _code(nested)
     diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
     assert diff is not None
     changed = nested != WALLETS
     assert diff.storage_status is (StorageCompatibility.UNKNOWN if changed else StorageCompatibility.COMPATIBLE)
-    assert ("own linked libraries changed or are unconfirmed (Wallets)" in format_impl_diff(diff)) == changed
+    assert ("its own linked libraries changed or are unconfirmed (Wallets)" in format_impl_diff(diff)) == changed
 
 
 @pytest.mark.parametrize(
@@ -404,6 +444,7 @@ def test_ambiguous_library_addresses_are_reported_but_not_diffed(sourcify: dict[
     )
     _source_disk_cache.set_positive(_disk_key(1, OLD_BRIDGE), old.to_cache_dict())
     del sourcify["contracts"][OLD_BRIDGE]
+    sourcify["codes"][OLD_BRIDGE], sourcify["codes"][NEW_BRIDGE] = _code(OLD_DEPOSIT), _code(STALE_DEPOSIT)
     links = {f"{VENDORED_WALLETS_FILE}:Wallets": STALE_DEPOSIT}
     sourcify["contracts"][NEW_BRIDGE] = _payload("Bridge", BRIDGE_FILE, old.sources, {"evmVersion": "london"}, links)
     diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
@@ -420,10 +461,9 @@ def test_missing_settings_leave_libraries_unconfirmed_in_both_reports(sourcify: 
     old = replace(_etherscan_bridge(), settings={})
     _source_disk_cache.set_positive(_disk_key(1, OLD_BRIDGE), old.to_cache_dict())
     del sourcify["contracts"][OLD_BRIDGE]
-    with _with_codes(_code(OLD_DEPOSIT, SWEEP, WALLETS), _code(NEW_DEPOSIT, SWEEP, WALLETS)):
-        diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
-        with patch("utils.upgrade_diff.upload_to_gist", return_value="https://gist.wavey.info/x") as upload:
-            publish_upgrade_diff(OLD_BRIDGE, NEW_BRIDGE, 1)
+    diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
+    with patch("utils.upgrade_diff.upload_to_gist", return_value="https://gist.wavey.info/x") as upload:
+        publish_upgrade_diff(OLD_BRIDGE, NEW_BRIDGE, 1)
     assert diff is not None and diff.settings is not None
     assert diff.libraries == []
     assert diff.settings.unconfirmed_libraries == ["Deposit"]
@@ -433,3 +473,89 @@ def test_missing_settings_leave_libraries_unconfirmed_in_both_reports(sourcify: 
     assert body.count("linked library ") == 1
     assert "linked library Deposit: deployed address unconfirmed" in body
     assert "compiler settings unavailable" in body
+
+
+@pytest.mark.parametrize("nested_verified", [True, False])
+def test_newly_reached_function_of_a_nested_library(sourcify: dict[str, Any], nested_verified: bool) -> None:
+    """An upgraded library calling a new function of its unchanged library needs that source."""
+    wallets = "library Wallets { function close() external {} function open() external {} }"
+    for bridge, deposit, call in ((OLD_BRIDGE, OLD_DEPOSIT, "close"), (NEW_BRIDGE, NEW_DEPOSIT, "open")):
+        sources = {
+            DEPOSIT_FILE: f'import "./Wallets.sol"; library Deposit {{ function reveal() external {{ Wallets.{call}(); }} }}',
+            WALLETS_FILE: wallets,
+        }
+        links = {f"{WALLETS_FILE}:Wallets": WALLETS}
+        sourcify["contracts"][deposit] = _payload("Deposit", DEPOSIT_FILE, sources, {"evmVersion": "london"}, links)
+        payload = _bridge(deposit)
+        payload["sources"] = {path: {"content": text} for path, text in {**SOURCES, **sources}.items()}
+        sourcify["contracts"][bridge] = payload
+    if nested_verified:
+        sourcify["contracts"][WALLETS] = _payload(
+            "Wallets", WALLETS_FILE, {WALLETS_FILE: wallets}, {"evmVersion": "london"}, None
+        )
+    diff = diff_implementations(OLD_BRIDGE, NEW_BRIDGE, 1)
+    assert diff is not None
+    expected = StorageCompatibility.COMPATIBLE if nested_verified else StorageCompatibility.UNKNOWN
+    assert diff.storage_status is expected
+    assert ("linked library Deposit newly reaches open()" in format_impl_diff(diff)) != nested_verified
+
+
+def test_two_ambiguous_records_stay_ambiguous() -> None:
+    """Sharing the referring file's key does not show that both sides mean the same library."""
+    record = _etherscan_bridge()
+    sources = {**record.sources, BRIDGE_FILE: "contract Bridge {}"}
+    old, new = (
+        replace(record, sources=sources, settings={"libraries": {BRIDGE_FILE: {"Wallets": address}}})
+        for address in (OLD_DEPOSIT, STALE_DEPOSIT)
+    )
+    assert compare_libraries(old, new).relinked == [Relink("Wallets", OLD_DEPOSIT, STALE_DEPOSIT, ambiguous=True)]
+
+
+def _compare_with_rpc(responses: list[Any], *, deadline: float | None = None) -> tuple[Any, Mock]:
+    """Compare a changed library with the given replies from two RPC providers."""
+    old, new = (_sourcify_bridge({DEPOSIT_FILE: {"Deposit": address}}) for address in (OLD_DEPOSIT, NEW_DEPOSIT))
+    client = Mock(provider_urls=["https://one.example", "https://two.example"])
+    with (
+        patch("utils.linked_libraries.ChainManager.get_client", return_value=client),
+        patch("utils.linked_libraries.request_with_retry", side_effect=responses) as request,
+    ):
+        links = compare_deployed_libraries(1, (OLD_BRIDGE, old), (NEW_BRIDGE, new), deadline=deadline)
+    return links, request
+
+
+def test_bytecode_lookup_tries_each_provider_once() -> None:
+    """A failing provider is not retried, and batch replies may come in any order."""
+    codes = [{"id": 1, "result": f"0x{_code(NEW_DEPOSIT).hex()}"}, {"id": 0, "result": f"0x{_code(OLD_DEPOSIT).hex()}"}]
+    links, request = _compare_with_rpc([Timeout(), Mock(**{"json.return_value": codes})])
+    assert links.checked_on_chain
+    assert links.relinked == [Relink("Deposit", OLD_DEPOSIT, NEW_DEPOSIT)]
+    assert [call.args[1] for call in request.call_args_list] == ["https://one.example", "https://two.example"]
+    assert all(call.kwargs["retries"] == 0 for call in request.call_args_list)
+
+
+def test_malformed_bytecode_replies_leave_addresses_unchecked() -> None:
+    """RPC errors and empty code are not evidence."""
+    replies = [{"error": {"code": -32000}}, [{"id": 0, "result": "0x"}, {"id": 1, "result": "0x"}]]
+    links, request = _compare_with_rpc([Mock(**{"json.return_value": reply}) for reply in replies])
+    assert not links.checked_on_chain
+    assert request.call_count == 2
+
+
+@pytest.mark.parametrize(("remaining", "requests"), [(0.5, 0), (3, 2), (60, 2)])
+def test_bytecode_lookup_respects_the_deadline(remaining: float, requests: int) -> None:
+    """No lookup starts near the deadline, and none may run past it."""
+    links, request = _compare_with_rpc([Timeout(), Timeout()], deadline=monotonic() + remaining)
+    assert not links.checked_on_chain
+    assert request.call_count == requests
+    assert all(0 < call.kwargs["timeout"] <= min(5, remaining) for call in request.call_args_list)
+
+
+def test_gist_passes_its_deadline_to_the_bytecode_lookup(sourcify: dict[str, Any]) -> None:
+    """The published diff shares one deadline across every request."""
+    deadline = monotonic() + 30
+    with (
+        patch("utils.linked_libraries._runtime_codes", return_value=None) as lookup,
+        patch("utils.upgrade_diff.upload_to_gist", return_value="https://gist.wavey.info/x"),
+    ):
+        publish_upgrade_diff(OLD_BRIDGE, NEW_BRIDGE, 1, deadline=deadline)
+    assert lookup.call_args.args[-1] == deadline

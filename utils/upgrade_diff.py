@@ -11,6 +11,7 @@ from time import monotonic
 from utils.chains import EXPLORER_URLS
 from utils.disk_cache import DiskCache
 from utils.file_lock import LockTimeout, file_lock
+from utils.library_diff import UNCHECKED_ADDRESSES_NOTE
 from utils.linked_libraries import LibraryLinks, compare_deployed_libraries
 from utils.logger import get_logger
 from utils.source_context import fetch_verified_contract
@@ -223,7 +224,7 @@ def _create_upgrade_diff(old_impl: str, new_impl: str, chain_id: int, deadline: 
     if old.provider != new.provider:
         body += f"> {MIXED_PROVIDERS_NOTE}\n\n"
     body += _format_source_diff(old.sources, new.sources)
-    links = compare_deployed_libraries(chain_id, (old_impl, old), (new_impl, new))
+    links = compare_deployed_libraries(chain_id, (old_impl, old), (new_impl, new), deadline=deadline)
     if deployment := _format_deployment_changes(old, new, links):
         body += "\n\n" + deployment
     if len(f"# {title}\n\n{body}".encode("utf-8")) > MAX_GIST_BYTES:
@@ -269,6 +270,8 @@ def _format_deployment_changes(old: VerifiedContract, new: VerifiedContract, lin
     changes.extend(
         f"linked library {name}: deployed address unconfirmed, not compared" for name in settings.unconfirmed_libraries
     )
+    if links.relinked and not links.checked_on_chain:
+        changes.append(UNCHECKED_ADDRESSES_NOTE)
     args = (old.constructor_arguments, new.constructor_arguments)
     if None not in args and args[0] != args[1]:
         changes.append("constructor arguments: differ (see the linked deployments for the encoded values)")

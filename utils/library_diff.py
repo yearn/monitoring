@@ -27,13 +27,20 @@ from utils.source_pair import align_source_providers
 from utils.storage_scope import storage_scope
 from utils.verified_contract import VerifiedContract, is_creation_only_match
 
+UNCHECKED_ADDRESSES_NOTE = (
+    "linked library addresses come from verified metadata and may be stale; the runtime bytecode was unavailable to "
+    "confirm them"
+)
+_RUNS_ON_PROXY = "linked library {} runs against the proxy's storage, but"
+
 
 @dataclass(frozen=True)
 class LibraryChange:
     """A linked library whose address differs between the implementations.
 
-    ``files`` and ``settings`` are None unless both deployments have source verified
-    against their runtime bytecode and are known to be the same library.
+    ``files`` and ``settings`` are None unless both addresses were found in the
+    implementations' bytecode, both deployments have source verified against their own
+    runtime bytecode, and they are known to be the same library.
     """
 
     name: str
@@ -42,7 +49,7 @@ class LibraryChange:
     files: SourceFilesDiff | None = None
     settings: SettingsDiff | None = None
     mixed_providers: bool = False  # the two sources could not be read from one provider
-    source_problems: list[str] = field(default_factory=list)  # why the storage check can't cover it
+    storage_gaps: list[str] = field(default_factory=list)  # code the storage check can't see
     ambiguous: bool = False  # the addresses may belong to different libraries sharing a name
 
 
@@ -60,13 +67,18 @@ def diff_linked_libraries(
     changes: list[LibraryChange] = []
     for link in links.relinked:
         old_addr, new_addr = link.old_address, link.new_address
+        if not links.checked_on_chain:
+            # The addresses may be stale, so what is deployed there proves nothing.
+            gap = f"{_RUNS_ON_PROXY.format(link.name)} its address could not be confirmed against the runtime bytecode"
+            changes.append(LibraryChange(link.name, old_addr, new_addr, storage_gaps=[gap], ambiguous=link.ambiguous))
+            continue
         old_lib = None if old_addr == NOT_LINKED else fetch_verified_contract(chain_id, old_addr)
         new_lib = None if new_addr == NOT_LINKED else fetch_verified_contract(chain_id, new_addr)
         if old_lib and new_lib:
             old_lib, new_lib = align_source_providers(chain_id, (old_addr, old_lib), (new_addr, new_lib))
         sides = (("old", old_addr, old_lib, old), ("new", new_addr, new_lib, new))
-        problems = [
-            f"{side} deployment {address} {problem}"
+        gaps = [
+            f"{_RUNS_ON_PROXY.format(link.name)} its {side} deployment {address} {problem}"
             for side, address, library, implementation in sides
             if address != NOT_LINKED and (problem := _source_problem(library, implementation))
         ]
@@ -75,7 +87,11 @@ def diff_linked_libraries(
             nested = compare_deployed_libraries(chain_id, (old_addr, old_lib), (new_addr, new_lib))
             names = sorted({*(item.name for item in nested.relinked), *nested.unconfirmed})
             if names:
-                problems.append(f"own linked libraries changed or are unconfirmed ({', '.join(names)})")
+                gaps.append(
+                    f"{_RUNS_ON_PROXY.format(link.name)} its own linked libraries changed or are unconfirmed "
+                    f"({', '.join(names)})"
+                )
+            gaps.extend(_newly_reached_gaps(nested, old_lib, new_lib, chain_id, caller=f"linked library {link.name}"))
             if not link.ambiguous:
                 change = replace(
                     change,
@@ -84,8 +100,10 @@ def diff_linked_libraries(
                     mixed_providers=old_lib.provider != new_lib.provider,
                 )
         elif new_lib and (names := _own_libraries(new_lib)):
-            problems.append(f"own linked libraries were not checked ({', '.join(names)})")
-        changes.append(replace(change, source_problems=problems))
+            gaps.append(
+                f"{_RUNS_ON_PROXY.format(link.name)} its own linked libraries were not checked ({', '.join(names)})"
+            )
+        changes.append(replace(change, storage_gaps=gaps))
     return changes
 
 
@@ -101,16 +119,9 @@ def library_storage_gaps(
         new: Verified record of the proposed implementation.
         chain_id: Chain on which the libraries are deployed.
     """
-    gaps = [
-        f"linked library {lib.name} runs against the proxy's storage, but its {problem}"
-        for lib in libraries
-        for problem in lib.source_problems
-    ]
-    gaps.extend(
-        f"linked library {name} runs against the proxy's storage, but its deployed address is unconfirmed"
-        for name in links.unconfirmed
-    )
-    gaps.extend(_newly_reached_gaps(links, old, new, chain_id))
+    gaps = [gap for lib in libraries for gap in lib.storage_gaps]
+    gaps.extend(f"{_RUNS_ON_PROXY.format(name)} its deployed address is unconfirmed" for name in links.unconfirmed)
+    gaps.extend(_newly_reached_gaps(links, old, new, chain_id, caller="the new implementation"))
     return gaps
 
 
@@ -123,7 +134,7 @@ def unvalidated_libraries(links: LibraryLinks, libraries: list[LibraryChange]) -
                 f"linked library {lib.name}: several bundled libraries share this name, so {lib.old_address} and "
                 f"{lib.new_address} may be different libraries and their source was not compared"
             )
-        elif lib.files is None and NOT_LINKED not in (lib.old_address, lib.new_address):
+        elif links.checked_on_chain and lib.files is None and NOT_LINKED not in (lib.old_address, lib.new_address):
             notes.append(
                 f"linked library {lib.name}: source of {lib.old_address} or {lib.new_address} is not verified against "
                 "its runtime bytecode, so how its behavior changed is unknown; a copy in the implementation's bundle "
@@ -140,9 +151,7 @@ def unvalidated_libraries(links: LibraryLinks, libraries: list[LibraryChange]) -
         for name in links.unconfirmed
     )
     if links.relinked and not links.checked_on_chain:
-        notes.append(
-            "linked library addresses come from verified metadata; the runtime bytecode was unavailable to confirm them"
-        )
+        notes.append(UNCHECKED_ADDRESSES_NOTE)
     return notes
 
 
@@ -150,7 +159,7 @@ def format_library_change(lib: LibraryChange) -> list[str]:
     """Render one relinked library, with its own source diff when it was compared."""
     head = f"Linked library {lib.name}: {lib.old_address} → {lib.new_address}"
     if lib.files is None:
-        return [f"{head} — source NOT COMPARED (unlinked on one side, unverified or ambiguous)."]
+        return [f"{head} — source NOT COMPARED (unlinked on one side, unverified, ambiguous or unconfirmed)."]
     lines = format_source_files(lib.files, f"{head} — source changes")
     if lib.settings and lib.settings.changes:
         lines.append("  Compiler settings changed:")
@@ -160,8 +169,10 @@ def format_library_change(lib: LibraryChange) -> list[str]:
     return lines
 
 
-def _newly_reached_gaps(links: LibraryLinks, old: VerifiedContract, new: VerifiedContract, chain_id: int) -> list[str]:
-    """Unchanged libraries in which the new implementation reaches functions the old one did not.
+def _newly_reached_gaps(
+    links: LibraryLinks, old: VerifiedContract, new: VerifiedContract, chain_id: int, *, caller: str
+) -> list[str]:
+    """Unchanged libraries in which the new contract reaches functions the old one did not.
 
     Code at an unchanged address is not new, but a function called for the first
     time has not run against this proxy's storage before.
@@ -180,7 +191,7 @@ def _newly_reached_gaps(links: LibraryLinks, old: VerifiedContract, new: Verifie
             problem = f"links to further libraries that were not checked ({', '.join(names)})"
         if problem:
             gaps.append(
-                f"linked library {lib.name} is unchanged, but the new implementation newly reaches "
+                f"linked library {lib.name} is unchanged, but {caller} newly reaches "
                 f"{', '.join(added)} in it and its deployment {lib.address} {problem}"
             )
     return gaps

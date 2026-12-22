@@ -19,10 +19,12 @@ runtime bytecode, which contains the address of every library it calls.
 
 import posixpath
 from dataclasses import dataclass, field, replace
+from time import monotonic
 
-from eth_utils import to_checksum_address
+from requests import RequestException
 
 from utils.chains import Chain
+from utils.http_client import request_with_retry
 from utils.logger import get_logger
 from utils.solidity_text import declarations, import_paths_for
 from utils.verified_contract import VerifiedContract
@@ -31,6 +33,9 @@ from utils.web3_wrapper import ChainManager
 logger = get_logger("utils.linked_libraries")
 
 NOT_LINKED = "(not linked)"
+
+# Per provider, so an unresponsive RPC cannot hold up the alert.
+_CODE_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -89,7 +94,11 @@ def unconfirmed_libraries(contract: VerifiedContract, code: bytes | None = None)
 
 
 def compare_deployed_libraries(
-    chain_id: int, old: tuple[str, VerifiedContract], new: tuple[str, VerifiedContract]
+    chain_id: int,
+    old: tuple[str, VerifiedContract],
+    new: tuple[str, VerifiedContract],
+    *,
+    deadline: float | None = None,
 ) -> LibraryLinks:
     """Compare linked libraries, confirming any difference against runtime bytecode.
 
@@ -97,6 +106,7 @@ def compare_deployed_libraries(
         chain_id: Chain on which both contracts are deployed.
         old: Current contract address and its verified record.
         new: Proposed contract address and its verified record.
+        deadline: Monotonic deadline for reading the bytecode.
 
     Returns:
         The comparison. It rests on metadata alone when the bytecode is unavailable.
@@ -104,7 +114,7 @@ def compare_deployed_libraries(
     links = compare_libraries(old[1], new[1])
     if not links.relinked and not links.unconfirmed:
         return links
-    codes = _runtime_codes(chain_id, old[0], new[0])
+    codes = _runtime_codes(chain_id, old[0], new[0], deadline)
     if codes is None:
         return links
     return replace(compare_libraries(old[1], new[1], *codes), checked_on_chain=True)
@@ -114,9 +124,17 @@ def compare_libraries(
     old: VerifiedContract, new: VerifiedContract, old_code: bytes | None = None, new_code: bytes | None = None
 ) -> LibraryLinks:
     """Compare the linked libraries of two verified records without any lookup."""
-    old_entries, old_unconfirmed = _resolve(old, old_code)
-    new_entries, new_unconfirmed = _resolve(new, new_code)
-    unconfirmed = {*old_unconfirmed, *new_unconfirmed}
+    old_entries, old_unconfirmed, old_absent = _resolve(old, old_code)
+    new_entries, new_unconfirmed, new_absent = _resolve(new, new_code)
+    # A configured address missing from the bytecode means that the library is unused
+    # there. When the other side does use it, that is too weak to claim it was added or
+    # removed: the record may name the wrong address.
+    unconfirmed = {
+        *old_unconfirmed,
+        *new_unconfirmed,
+        *(old_absent & {lib.name for lib in new_entries}),
+        *(new_absent & {lib.name for lib in old_entries}),
+    }
     # A record without settings says nothing about its libraries, which is not "none linked".
     if not old.settings:
         unconfirmed.update(lib.name for lib in new_entries if not _contains(old_code, lib.address))
@@ -127,7 +145,10 @@ def compare_libraries(
 
     old_libs = {(lib.file, lib.name): lib for lib in old_entries if lib.name not in unconfirmed}
     new_libs = {(lib.file, lib.name): lib for lib in new_entries if lib.name not in unconfirmed}
-    pairs = [Relink(key[1], old_libs[key].address, new_libs[key].address) for key in old_libs.keys() & new_libs.keys()]
+    pairs = [
+        Relink(key[1], old_libs[key].address, new_libs[key].address, old_libs[key].ambiguous or new_libs[key].ambiguous)
+        for key in old_libs.keys() & new_libs.keys()
+    ]
     only_old = _by_name([lib for key, lib in old_libs.items() if key not in new_libs])
     only_new = _by_name([lib for key, lib in new_libs.items() if key not in old_libs])
     for name in only_old.keys() | only_new.keys():
@@ -162,18 +183,39 @@ def _by_name(libraries: list[LinkedLibrary]) -> dict[str, dict[str, LinkedLibrar
     return out
 
 
-def _runtime_codes(chain_id: int, old_address: str, new_address: str) -> tuple[bytes, bytes] | None:
-    """Runtime bytecode of both contracts, or None when either cannot be read."""
+def _runtime_codes(
+    chain_id: int, old_address: str, new_address: str, deadline: float | None = None
+) -> tuple[bytes, bytes] | None:
+    """Runtime bytecode of both contracts, or None when either cannot be read.
+
+    Each provider gets one short attempt. The shared client's retries and backoff can
+    take minutes, longer than an alert waits for its source diff.
+    """
+    addresses = (old_address, new_address)
+    payload = [
+        {"jsonrpc": "2.0", "id": index, "method": "eth_getCode", "params": [address, "latest"]}
+        for index, address in enumerate(addresses)
+    ]
     try:
-        client = ChainManager.get_client(Chain.from_chain_id(chain_id))
-        with client.batch_requests() as batch:
-            for address in (old_address, new_address):
-                batch.add(client.eth.get_code(to_checksum_address(address)))
-            old_code, new_code = (bytes(code) for code in client.execute_batch(batch))
-    except Exception as error:  # noqa: BLE001 - the comparison falls back to verified metadata
-        logger.info("No runtime bytecode for %s and %s on chain %s: %s", old_address, new_address, chain_id, error)
+        urls = ChainManager.get_client(Chain.from_chain_id(chain_id)).provider_urls
+    except ValueError as error:
+        logger.info("No RPC provider to read bytecode on chain %s: %s", chain_id, error)
         return None
-    return (old_code, new_code) if old_code and new_code else None
+    for url in urls:
+        remaining = _CODE_TIMEOUT_SECONDS if deadline is None else deadline - monotonic()
+        if remaining < 1:
+            break
+        try:
+            response = request_with_retry(
+                "post", url, json=payload, timeout=min(_CODE_TIMEOUT_SECONDS, remaining), retries=0, log_errors=False
+            )
+            codes = {item["id"]: bytes.fromhex(item["result"].removeprefix("0x")) for item in response.json()}
+            if codes[0] and codes[1]:
+                return codes[0], codes[1]
+        except (RequestException, ValueError, KeyError, TypeError, AttributeError) as error:
+            # Only the type: the message can contain the provider URL and its key.
+            logger.info("Reading bytecode failed on chain %s: %s", chain_id, type(error).__name__)
+    return None
 
 
 def _contains(code: bytes | None, address: str) -> bool:
@@ -182,19 +224,22 @@ def _contains(code: bytes | None, address: str) -> bool:
     return bool(code) and len(digits) == 40 and bytes.fromhex(digits) in (code or b"")
 
 
-def _resolve(contract: VerifiedContract, code: bytes | None) -> tuple[list[LinkedLibrary], list[str]]:
-    """Split configured libraries into resolved links and unconfirmed names."""
+def _resolve(contract: VerifiedContract, code: bytes | None) -> tuple[list[LinkedLibrary], list[str], set[str]]:
+    """Split configured libraries into resolved links, unconfirmed names and names absent from the bytecode."""
     entries = _configured(contract)
     declared = _declaring_files(contract, {entry.name for entry in entries})
     links: dict[tuple[str, str], LinkedLibrary] = {}
     referring: list[LinkedLibrary] = []
     unconfirmed: set[str] = set()
+    absent: set[str] = set()
     for entry in entries:
         if entry.file in declared[entry.name]:
             # solc compiles this address in wherever the library is used, so its
             # absence from the runtime bytecode means that the library is unused.
             if not code or _contains(code, entry.address):
                 links[(entry.file, entry.name)] = entry
+            else:
+                absent.add(entry.name)
         elif entry.file and entry.file not in contract.sources and (not code or _contains(code, entry.address)):
             links[(entry.file, entry.name)] = entry
         else:
@@ -215,7 +260,7 @@ def _resolve(contract: VerifiedContract, code: bytes | None) -> tuple[list[Linke
         key = file or entry.file
         ambiguous = file is None and len(declared[entry.name]) > 1
         links[(key, entry.name)] = LinkedLibrary(key, entry.name, entry.address, ambiguous)
-    return list(links.values()), sorted(unconfirmed)
+    return list(links.values()), sorted(unconfirmed), absent - {name for _, name in links}
 
 
 def _configured(contract: VerifiedContract) -> list[LinkedLibrary]:
