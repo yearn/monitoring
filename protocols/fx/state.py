@@ -25,6 +25,11 @@ ETH_USD_FEED = "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419"
 BTC_USD_FEED = "0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c"
 WBTC_BTC_FEED = "0xfdFD9C85aD200c506Cf9e21F1FD8dd01932FBB23"
 
+# Chainlink heartbeat of each feed, in seconds. A round older than its heartbeat plus
+# the buffer is stale: the feed has stopped, and its price may hide a shortfall.
+FEED_HEARTBEATS = {ETH_USD_FEED: 3600, BTC_USD_FEED: 3600, WBTC_BTC_FEED: 24 * 3600}
+FEED_STALENESS_BUFFER = 600
+
 
 @dataclass(frozen=True)
 class Pool:
@@ -44,6 +49,13 @@ POOLS = (
     Pool("WBTC short", "0xA0cC8162c523998856D59065fAa254F87D20A5b0", "0x5d2c6215555B36889ef235c6d5cCDE22E9964e6a"),
 )
 
+# Chainlink feeds whose product is the USD price of each long pool's collateral.
+# stETH is priced as ETH, as f(x) anchors it.
+COLLATERAL_FEEDS = {
+    WSTETH_POOL.address: (ETH_USD_FEED,),
+    WBTC_POOL.address: (BTC_USD_FEED, WBTC_BTC_FEED),
+}
+
 
 @dataclass(frozen=True)
 class LongPool:
@@ -53,6 +65,7 @@ class LongPool:
     collateral: Decimal  # stETH or WBTC units, the denomination of the pool's oracle
     price_usd: Decimal
     debt: Decimal  # fxUSD
+    stale_feeds: tuple[str, ...] = ()  # feeds behind price_usd that are past their heartbeat
 
     @property
     def collateral_ratio(self) -> Decimal | None:
@@ -107,19 +120,41 @@ def _amount(raw: int, unit: int = WAD) -> Decimal:
     return Decimal(raw) / unit
 
 
-def _collateral_prices(client: Web3Client, block_number: int) -> dict[str, Decimal]:
+def _collateral_prices(client: Web3Client, block_number: int) -> dict[str, tuple[Decimal, tuple[str, ...]]]:
     """Return the USD price of each long pool's collateral from Chainlink.
 
     The pools' own oracles are deliberately not used: replacing one is the attack
-    the collateral ratio has to survive. stETH is priced as ETH, as f(x) anchors it.
+    the collateral ratio has to survive.
+
+    Args:
+        client: Ethereum RPC client.
+        block_number: Block the feeds are read at.
+
+    Returns:
+        Pool address mapped to its collateral price and the feeds behind that price
+        whose last round is older than the heartbeat plus the buffer at that block.
+
+    Raises:
+        ValueError: A collateral price is zero or negative.
     """
-    feeds = read_feeds(client, [ETH_USD_FEED, BTC_USD_FEED, WBTC_BTC_FEED], block_identifier=block_number)
-    prices = {
-        WSTETH_POOL.address: feeds[ETH_USD_FEED].price,
-        WBTC_POOL.address: feeds[BTC_USD_FEED].price * feeds[WBTC_BTC_FEED].price,
+    feeds = read_feeds(client, list(FEED_HEARTBEATS), block_identifier=block_number)
+    block_timestamp = int(client.eth.get_block(block_number)["timestamp"])
+    stale = {
+        feed
+        for feed, reading in feeds.items()
+        if block_timestamp - reading.round_data.updated_at > FEED_HEARTBEATS[feed] + FEED_STALENESS_BUFFER
     }
-    if any(price <= 0 for price in prices.values()):
-        raise ValueError(f"Chainlink returned a non-positive collateral price at block {block_number}")
+    for feed in sorted(stale):
+        logger.warning("Chainlink feed %s is stale at block %s", feed, block_number)
+
+    prices: dict[str, tuple[Decimal, tuple[str, ...]]] = {}
+    for pool_address, pool_feeds in COLLATERAL_FEEDS.items():
+        price = Decimal(1)
+        for feed in pool_feeds:
+            price *= feeds[feed].price
+        if price <= 0:
+            raise ValueError(f"Chainlink returned a non-positive collateral price at block {block_number}")
+        prices[pool_address] = (price, tuple(feed for feed in pool_feeds if feed in stale))
     return prices
 
 
@@ -163,7 +198,8 @@ def load_state(client: Web3Client, block_number: int) -> FxState:
     long_pools = []
     for pool in (WSTETH_POOL, WBTC_POOL):
         info = values[f"info:{pool.name}"]
-        long_pools.append(LongPool(pool, _amount(info[2]), prices[pool.address], _amount(info[4])))
+        price_usd, stale_feeds = prices[pool.address]
+        long_pools.append(LongPool(pool, _amount(info[2]), price_usd, _amount(info[4]), stale_feeds))
 
     fxusd_out, usdc_out = values["mix"]
     fxusd_leg, usdc_leg = _amount(fxusd_out), _amount(usdc_out, USDC_UNIT)

@@ -37,6 +37,7 @@ COLLATERAL_RATIO_MARGIN = Decimal("0.02")
 
 FXSAVE_RATE_CRITICAL_DROP_BPS = 100
 NAV_MAX_DAILY_DROP = Decimal("0.0025")
+NAV_DROP_MARGIN = Decimal("0.0005")
 NAV_WINDOW_SECONDS = 24 * 60 * 60
 
 POOL_FXUSD_SHARE_LOW = Decimal("0.90")
@@ -52,10 +53,15 @@ CURVE_USDC_MARGIN = Decimal(100_000)
 KEY_RATE = "FX_FXSAVE_RATE"
 KEY_RATE_PEAK = "FX_FXSAVE_RATE_PEAK"
 KEY_NAV_SAMPLES = "FX_FXSAVE_NAV_SAMPLES"
+KEY_NAV_BREACH_HIGH = "FX_FXSAVE_NAV_BREACH_HIGH"
 
 
 class FxCheckError(Exception):
     """At least one f(x) check failed; the others still ran."""
+
+
+class StaleCollateralPriceError(Exception):
+    """A Chainlink feed behind a collateral ratio has stopped updating."""
 
 
 def link(address: str, label: str = "") -> str:
@@ -116,10 +122,22 @@ def check_supply(state: FxState) -> None:
 
 
 def check_collateral_ratios(state: FxState) -> None:
-    """Alert when a long pool's Chainlink-priced collateral ratio is low."""
+    """Alert when a long pool's Chainlink-priced collateral ratio is low.
+
+    A pool priced from a stale feed is not judged and keeps its latch: an old price
+    can hide a shortfall or fake a recovery. The check fails instead, after the
+    other pools are done.
+
+    Raises:
+        StaleCollateralPriceError: A feed behind a pool's price is past its heartbeat.
+    """
+    stale: list[str] = []
     for long_pool in state.long_pools:
         ratio = long_pool.collateral_ratio
         key = f"FX_COLLATERAL_RATIO_{long_pool.pool.address.lower()}"
+        if long_pool.stale_feeds:
+            stale.append(f"{long_pool.pool.name} ({', '.join(long_pool.stale_feeds)})")
+            continue
         if ratio is None:
             update_breach(key, None)
             continue
@@ -142,6 +160,8 @@ def check_collateral_ratios(state: FxState) -> None:
             PROTOCOL,
         )
         update_breach(key, alert or None)
+    if stale:
+        raise StaleCollateralPriceError(f"Stale Chainlink price, collateral ratio not checked: {'; '.join(stale)}")
 
 
 def check_fxsave_rate(rate: int) -> None:
@@ -189,25 +209,38 @@ def _nav_samples(now: int) -> list[tuple[int, Decimal]]:
 
 
 def check_nav(nav: Decimal) -> None:
-    """Alert when fxSAVE's NAV is 0.25% below its highest sample of the last 24 hours."""
+    """Alert when fxSAVE's NAV is 0.25% below its highest sample of the last 24 hours.
+
+    The high that set off a breach is kept after it leaves the 24-hour window, so
+    the breach lasts, and is reminded, until NAV is back within 0.20% of that high.
+    A window that moved on would clear a loss that never recovered.
+    """
     now = int(time.time())
+    key = "FX_FXSAVE_NAV_DROP"
     samples = [*_nav_samples(now), (now, nav)]
-    high = max(value for _, value in samples)
+    stored_high = str(get_last_value_for_key_from_file(cache_filename, KEY_NAV_BREACH_HIGH) or "")
+    high = max(Decimal(stored_high or 0), *(value for _, value in samples))
     drop = (high - nav) / high
-    logger.info("fxSAVE NAV: %s (24h high %s)", nav, high)
+    # Once alerted, the breach holds until the drop is clearly back under the limit.
+    limit = NAV_MAX_DAILY_DROP - (NAV_DROP_MARGIN if latched(key)[0] else 0)
+    logger.info("fxSAVE NAV: %s (reference high %s)", nav, high)
     alert = None
-    if drop >= NAV_MAX_DAILY_DROP:
+    if drop >= limit:
         alert = Alert(
             AlertSeverity.HIGH,
             "*fxSAVE NAV Dropped*\n"
-            f"24h high: ${high:.6f}\n"
+            f"Reference high: ${high:.6f}\n"
             f"Current: ${nav:.6f}\n"
             f"Drop: {drop:.3%} (limit {NAV_MAX_DAILY_DROP:.2%})\n"
             f"Vault: {link(FXSAVE)}",
             PROTOCOL,
         )
     write_last_value_to_file(cache_filename, KEY_NAV_SAMPLES, ";".join(f"{ts}={value}" for ts, value in samples))
-    update_breach("FX_FXSAVE_NAV_DROP", alert)
+    # Stored before the send, so an alert that fails for a day is still measured from this high.
+    breach_high = str(high) if alert else ""
+    if breach_high != stored_high:
+        write_last_value_to_file(cache_filename, KEY_NAV_BREACH_HIGH, breach_high)
+    update_breach(key, alert)
 
 
 def check_pool_mix(state: FxState) -> None:

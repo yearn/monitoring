@@ -145,6 +145,20 @@ def test_pool_without_debt_has_no_ratio(fx: Harness) -> None:
     assert fx.sent == []
 
 
+def test_stale_price_fails_the_check_and_keeps_the_latch(fx: Harness) -> None:
+    low = state.LongPool(state.WSTETH_POOL, D("1.19"), D(1000), D(1000))
+    other = state.LongPool(state.WBTC_POOL, D("1.19"), D(1000), D(1000))
+    main.check_collateral_ratios(replace(healthy(), long_pools=(low, other)))
+    assert fx.severities() == [HIGH, HIGH]
+
+    # xstETH looks recovered, but from a stale price: it is not judged and stays latched.
+    stale = replace(low, collateral=D("1.50"), stale_feeds=(state.ETH_USD_FEED,))
+    with pytest.raises(main.StaleCollateralPriceError, match=state.ETH_USD_FEED):
+        main.check_collateral_ratios(replace(healthy(), long_pools=(stale, replace(other, collateral=D("1.04")))))
+    assert fx.severities() == [CRITICAL]  # the pool after the stale one is still checked
+    assert fx.cache[f"FX_COLLATERAL_RATIO_{state.WSTETH_POOL.address.lower()}"] == "HIGH|"
+
+
 def test_pool_mix_levels_and_hysteresis(fx: Harness) -> None:
     def check(share: str) -> list[AlertSeverity]:
         main.check_pool_mix(replace(healthy(), pool_fxusd_share=D(share)))
@@ -221,11 +235,61 @@ def test_nav_compares_with_the_rolling_24h_high(fx: Harness) -> None:
     assert check("1.1380") == []
     assert check("1.1370") == []
     assert check("1.1351") == [HIGH]  # 0.25% below the first sample, 0.17% below the last
-    for _ in range(22):
-        assert check("1.1351") == []
-    assert check("1.1351") == []  # the old high left the window, so the latch clears
-    assert fx.cache["FX_FXSAVE_NAV_DROP"] == ""
     assert len(fx.cache[main.KEY_NAV_SAMPLES].split(";")) <= 25
+
+
+def test_nav_breach_outlasts_the_window_until_nav_recovers(fx: Harness) -> None:
+    def check(nav: str) -> list[AlertSeverity]:
+        fx.now += 3600
+        main.check_nav(D(nav))
+        return fx.severities()
+
+    assert check("1.1380") == []
+    assert check("1.1000") == [HIGH]
+    for _ in range(23):
+        assert check("1.1000") == []
+    fx.now += 3600
+    main.check_nav(D("1.1000"))  # 24h after the alert: the old high has left the window
+    assert fx.sent[0].message.startswith(alert_reminder.REMINDER_PREFIX)
+    assert "1.138000" in fx.sent[0].message
+    assert fx.severities() == [HIGH]
+    for _ in range(30):
+        assert check("1.1000") in ([], [HIGH])
+    assert fx.cache["FX_FXSAVE_NAV_DROP"] == "HIGH|"
+    assert check("1.1379") == []  # recovered: the latch and the stored high clear
+    assert fx.cache["FX_FXSAVE_NAV_DROP"] == ""
+    assert fx.cache[main.KEY_NAV_BREACH_HIGH] == ""
+    assert check("1.1370") == []  # measured from the window again, not from the old high
+
+
+def test_nav_hovering_at_the_limit_alerts_once(fx: Harness) -> None:
+    def check(nav: str) -> list[AlertSeverity]:
+        fx.now += 3600
+        main.check_nav(D(nav))
+        return fx.severities()
+
+    assert check("1.1380") == []
+    assert check("1.1351") == [HIGH]  # 0.255% below the high
+    assert check("1.1353") == []  # 0.237%: under the limit but not recovered by the margin
+    assert check("1.1351") == []
+    assert check("1.1353") == []
+    assert check("1.1360") == []  # 0.176%: recovered
+    assert fx.cache["FX_FXSAVE_NAV_DROP"] == ""
+    assert check("1.1353") == []  # 0.237% from a clear latch is no breach
+    assert check("1.1351") == [HIGH]
+
+
+def test_nav_failed_delivery_keeps_the_high_past_the_window(fx: Harness) -> None:
+    fx.deliver = False
+    main.check_nav(D("1.1380"))
+    for _ in range(30):
+        fx.now += 3600
+        with pytest.raises(RuntimeError):
+            main.check_nav(D("1.1000"))
+    fx.deliver = True
+    fx.now += 3600
+    main.check_nav(D("1.1000"))
+    assert fx.severities() == [HIGH]
 
 
 def test_undelivered_breach_stays_pending(fx: Harness) -> None:
@@ -291,15 +355,32 @@ def test_load_state_decodes_a_batch_at_one_block(monkeypatch: pytest.MonkeyPatch
             return None
 
     prices = {state.ETH_USD_FEED: D(1500), state.BTC_USD_FEED: D(50_000), state.WBTC_BTC_FEED: D("0.99")}
-    monkeypatch.setattr(
-        state,
-        "read_feeds",
-        lambda _client, feeds, block_identifier: {feed: SimpleNamespace(price=prices[feed]) for feed in feeds},
+    block_time = 1_800_000_000
+    # ETH/USD is past its 1h heartbeat plus buffer; WBTC/BTC is inside its 24h one.
+    ages = {state.ETH_USD_FEED: 4201, state.BTC_USD_FEED: 4200, state.WBTC_BTC_FEED: 80_000}
+
+    def read_feeds(_client: Any, feeds: list[str], block_identifier: int) -> dict[str, Any]:
+        return {
+            feed: SimpleNamespace(price=prices[feed], round_data=SimpleNamespace(updated_at=block_time - ages[feed]))
+            for feed in feeds
+        }
+
+    def get_block(block_identifier: int) -> dict[str, int]:
+        blocks.append(block_identifier)
+        return {"timestamp": block_time}
+
+    monkeypatch.setattr(state, "read_feeds", read_feeds)
+    client: Any = SimpleNamespace(
+        get_contract=get_contract,
+        batch_requests=Batch,
+        execute_batch=list,
+        eth=SimpleNamespace(get_block=get_block),
     )
-    client: Any = SimpleNamespace(get_contract=get_contract, batch_requests=Batch, execute_batch=list)
     current = state.load_state(client, 123)
 
     assert set(blocks) == {123}
+    assert current.long_pools[0].stale_feeds == (state.ETH_USD_FEED,)
+    assert current.long_pools[1].stale_feeds == ()
     assert current.paused == ("ShortPoolManager",)
     assert current.oracles == healthy().oracles
     assert current.long_pools[1].collateral_ratio == D(200) * D(49_500) / D(5_000_000)
