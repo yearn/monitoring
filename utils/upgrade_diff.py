@@ -5,15 +5,16 @@ import io
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor, wait
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from time import monotonic
 
 from utils.chains import EXPLORER_URLS
 from utils.disk_cache import DiskCache
 from utils.file_lock import LockTimeout, file_lock
 from utils.logger import get_logger
-from utils.source_context import fetch_contract_from_provider, fetch_verified_contract
+from utils.source_context import fetch_verified_contract
 from utils.source_diff import diff_compiler_settings, pair_moved_sources
+from utils.source_pair import MIXED_PROVIDERS_NOTE, align_source_providers
 from utils.verified_contract import VerifiedContract
 from utils.wavey_gist import upload_to_gist
 
@@ -32,7 +33,8 @@ MIN_REQUEST_SECONDS = 1
 # Extra wait after the deadline for a job finishing its last bounded request.
 DEADLINE_GRACE_SECONDS = 2
 MAX_DIFF_WORKERS = 4
-_diff_cache = DiskCache("wavey-upgrade-diffs-v1", max_entries=2048)
+# Bump the version when a comparison fix makes already published gists wrong.
+_diff_cache = DiskCache("wavey-upgrade-diffs-v2", max_entries=2048)
 
 
 @dataclass(frozen=True)
@@ -204,7 +206,9 @@ def _create_upgrade_diff(old_impl: str, new_impl: str, chain_id: int, deadline: 
     new = _fetch_for_diff(chain_id, new_impl, deadline)
     if not new or not new.sources:
         return ""
-    old, new = _same_provider_pair(chain_id, (old_impl, old), (new_impl, new), deadline)
+    old, new = align_source_providers(
+        chain_id, (old_impl, old), (new_impl, new), timeout=REQUEST_TIMEOUT_SECONDS, deadline=deadline
+    )
 
     contract_name = new.contract_name if new.contract_name.isidentifier() else new_impl
     title = f"{contract_name} upgrade source diff"
@@ -216,10 +220,7 @@ def _create_upgrade_diff(old_impl: str, new_impl: str, chain_id: int, deadline: 
         f"- New implementation {new_link} ({_source_label(new)})\n\n"
     )
     if old.provider != new.provider:
-        body += (
-            "> The implementations come from different source providers. File paths, flattening and "
-            "compiler version strings can differ even where the deployed code does not.\n\n"
-        )
+        body += f"> {MIXED_PROVIDERS_NOTE}\n\n"
     body += _format_source_diff(old.sources, new.sources)
     if deployment := _format_deployment_changes(old, new):
         body += "\n\n" + deployment
@@ -233,45 +234,6 @@ def _create_upgrade_diff(old_impl: str, new_impl: str, chain_id: int, deadline: 
         )
         return ""
     return upload_to_gist(body, title=title, timeout=timeout, retries=0)
-
-
-def _same_provider_pair(
-    chain_id: int,
-    old: tuple[str, VerifiedContract],
-    new: tuple[str, VerifiedContract],
-    deadline: float,
-) -> tuple[VerifiedContract, VerifiedContract]:
-    """Read both implementations from one source provider when they came from different ones.
-
-    Cached records are usually from Etherscan and new lookups from Sourcify. The
-    providers name files and compiler versions differently, so a mixed pair would
-    report changes that are only formatting. The new implementation is refetched
-    from the old one's provider first, then the old from the new one's provider.
-
-    Args:
-        chain_id: Chain on which both implementations are deployed.
-        old: Current implementation address and its verified record.
-        new: Proposed implementation address and its verified record.
-        deadline: Monotonic deadline for the alert's gists.
-
-    Returns:
-        The old and new records, from one provider when either refetch succeeded.
-    """
-    (old_impl, old_record), (new_impl, new_record) = old, new
-    if old_record.provider == new_record.provider:
-        return old_record, new_record
-    for address, provider, keep_old in ((new_impl, old_record.provider, True), (old_impl, new_record.provider, False)):
-        timeout = _request_timeout(deadline)
-        if timeout is None:
-            break
-        aligned = fetch_contract_from_provider(chain_id, address, provider, timeout=timeout, deadline=deadline)
-        if aligned and aligned.sources:
-            original = new_record if keep_old else old_record
-            if original.constructor_arguments is not None:
-                aligned = replace(aligned, constructor_arguments=original.constructor_arguments)
-            return (old_record, aligned) if keep_old else (aligned, new_record)
-    logger.info("Source diff for chain=%s old=%s new=%s mixes source providers", chain_id, old_impl, new_impl)
-    return old_record, new_record
 
 
 def _source_label(contract: VerifiedContract) -> str:
@@ -297,7 +259,11 @@ def _format_deployment_changes(old: VerifiedContract, new: VerifiedContract) -> 
     Returns:
         A Markdown section listing each change, or an empty string.
     """
-    changes = [str(change) for change in diff_compiler_settings(old, new).changes]
+    settings = diff_compiler_settings(old, new)
+    changes = [str(change) for change in settings.changes]
+    changes.extend(
+        f"linked library {name}: deployed address unconfirmed, not compared" for name in settings.unconfirmed_libraries
+    )
     args = (old.constructor_arguments, new.constructor_arguments)
     if None not in args and args[0] != args[1]:
         changes.append("constructor arguments: differ (see the linked deployments for the encoded values)")
@@ -305,7 +271,13 @@ def _format_deployment_changes(old: VerifiedContract, new: VerifiedContract) -> 
         return ""
     text = "\n".join(changes)
     fence = _backtick_fence(text, minimum=3)
-    return f"## Deployment changes\n\n{fence}text\n{text}\n{fence}"
+    section = f"## Deployment changes\n\n{fence}text\n{text}\n{fence}"
+    if "linked library " in text:
+        section += (
+            "\n\n> Linked libraries run the code deployed at their own address. That code is not compared here, so "
+            "its behavior is unknown: a copy in the source above is not proof of what is deployed."
+        )
+    return section
 
 
 def _backtick_fence(text: str, minimum: int = 1) -> str:

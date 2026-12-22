@@ -102,9 +102,11 @@ these rules: a tx that never reached the queue has no calldata to check, so it a
 The **Diff** link opens a Wavey Gist, published with `WAVEY_GIST_API_KEY`, with the verified
 source diff of both implementations. Uncached source lookups try Sourcify first, then Etherscan
 if needed. When the two implementations come from different providers, one is refetched from
-the other's provider, because the providers lay out file paths and compiler versions differently.
+the other's provider, Sourcify first, because the providers lay out file paths and compiler
+versions differently. The AI summary uses the same pairing.
 If that fails, the gist says the providers differ. The gist names the source provider for each
-implementation and lists compiler, linked-library or constructor-argument changes. Refetching
+implementation and lists compiler, linked-library or constructor-argument changes. It does not
+compare the source of the linked libraries themselves. Refetching
 source preserves any constructor arguments already verified for the deployment. Proxies upgraded
 to the same implementation pair share one gist. An alert waits up to 60 seconds for its gists. A comparison that is not
 ready by then, or whose source is unavailable, keeps the explorer link.

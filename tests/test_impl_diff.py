@@ -384,6 +384,7 @@ class TestStorageVerdicts(ImplDiffTestCase):
             with (
                 self.subTest(creation_only_layout=layout.creation_only),
                 patch("utils.impl_diff.fetch_verified_contract", side_effect=[old, contract]),
+                patch("utils.source_pair.fetch_contract_from_provider", return_value=None),
                 patch("utils.impl_diff.fetch_storage_layout", side_effect=[OLD_LAYOUT, layout]),
             ):
                 diff = diff_implementations("0xOld", "0xNew", 1)

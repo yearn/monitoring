@@ -3,12 +3,12 @@
 import unittest
 
 from utils import source_diff
+from utils.linked_libraries import linked_libraries
 from utils.source_diff import (
     SettingsDiff,
     diff_compiler_settings,
     diff_source_files,
     format_source_files,
-    linked_libraries,
 )
 from utils.verified_contract import VerifiedContract
 

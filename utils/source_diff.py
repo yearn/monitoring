@@ -18,14 +18,13 @@ import json
 import posixpath
 from dataclasses import dataclass, field
 
+from utils.linked_libraries import relinked_libraries, unconfirmed_libraries
 from utils.verified_contract import VerifiedContract
 
 # Prompt budget: enough to show what changed, not enough to drown the alert.
 # Files past the cap are still listed with their line counts.
 MAX_DIFFED_FILES = 6
 MAX_FILE_DIFF_LINES = 60
-
-NOT_LINKED = "(not linked)"
 
 # Vendored dependencies sort after the project's own files, so the budget goes
 # to the protocol's code first.
@@ -79,20 +78,13 @@ class SettingsDiff:
 
     ``complete`` is False when either side has no standard-json settings: only
     the compiler version was compared, so an empty ``changes`` then means
-    "same compiler", not "same settings".
+    "same compiler", not "same settings". ``unconfirmed_libraries`` names the
+    linked libraries whose deployed address one of the records does not establish.
     """
 
     changes: list[SettingChange] = field(default_factory=list)
     complete: bool = True
-
-
-@dataclass(frozen=True)
-class LinkedLibrary:
-    """An externally deployed library the contract was linked against."""
-
-    file: str
-    name: str
-    address: str
+    unconfirmed_libraries: list[str] = field(default_factory=list)
 
 
 def diff_source_files(old_sources: dict[str, str], new_sources: dict[str, str]) -> SourceFilesDiff:
@@ -155,37 +147,8 @@ def diff_compiler_settings(old: VerifiedContract, new: VerifiedContract) -> Sett
             changes.append(SettingChange(key, before, after))
     for name, old_addr, new_addr in relinked_libraries(old, new):
         changes.append(SettingChange(f"linked library {name}", old_addr, new_addr))
-    return SettingsDiff(changes=changes, complete=True)
-
-
-def relinked_libraries(old: VerifiedContract, new: VerifiedContract) -> list[tuple[str, str, str]]:
-    """(name, old address, new address) for each linked library whose address differs.
-
-    A library linked on one side only gets :data:`NOT_LINKED` for the other.
-    """
-    old_libs = {(lib.file, lib.name): lib.address for lib in linked_libraries(old)}
-    new_libs = {(lib.file, lib.name): lib.address for lib in linked_libraries(new)}
-    out: list[tuple[str, str, str]] = []
-    for key in sorted(set(old_libs) | set(new_libs)):
-        old_addr, new_addr = old_libs.get(key, NOT_LINKED), new_libs.get(key, NOT_LINKED)
-        if old_addr.lower() != new_addr.lower():
-            out.append((key[1], old_addr, new_addr))
-    return out
-
-
-def linked_libraries(contract: VerifiedContract) -> list[LinkedLibrary]:
-    """Libraries linked into the bytecode, from standard-json ``settings.libraries``."""
-    libraries = contract.settings.get("libraries")
-    if not isinstance(libraries, dict):
-        return []
-    out: list[LinkedLibrary] = []
-    for file, entries in libraries.items():
-        if not isinstance(entries, dict):
-            continue
-        for name, address in entries.items():
-            if isinstance(address, str) and address:
-                out.append(LinkedLibrary(file=str(file), name=str(name), address=address))
-    return out
+    unconfirmed = sorted({*unconfirmed_libraries(old), *unconfirmed_libraries(new)})
+    return SettingsDiff(changes=changes, complete=True, unconfirmed_libraries=unconfirmed)
 
 
 def format_source_files(diff: SourceFilesDiff, label: str) -> list[str]:
