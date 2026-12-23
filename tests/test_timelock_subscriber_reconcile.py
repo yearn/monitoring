@@ -10,7 +10,16 @@ import pytest
 
 from protocols.timelock.event_stream import TIMELOCK_STREAM
 from tests.timelock_subscriber_fakes import OTHER_TIMELOCK, TIMELOCK, FakeEnvio, make_event
-from utils.subscriber.envio import EnvioQueryError, entity_rows, fetch_range, range_query
+from utils.subscriber.envio import (
+    EnvioQueryError,
+    EnvioResponseError,
+    RangeRequest,
+    batch_range_query,
+    entity_rows,
+    fetch_range,
+    fetch_range_pages,
+    range_query,
+)
 from utils.subscriber.inbox import SCHEMA_VERSION, SOURCE_HTTP, SOURCE_WS, EventInbox, event_fingerprint
 from utils.subscriber.reconcile import ReconcileConfig, build_scope, in_scope, reconcile_all
 
@@ -182,6 +191,134 @@ def test_chain_failure_does_not_hold_back_other_chains(inbox: EventInbox) -> Non
     report = reconcile_all(envio.post, inbox, SCOPE, CONFIG)
     assert report.ok
     assert sorted(_event_ids(inbox)) == ["1_10_0", "8453_10_0"]
+
+
+def test_steady_cycle_reads_every_chain_in_one_request(inbox: EventInbox) -> None:
+    envio = FakeEnvio()
+    _seed(envio, inbox)
+    envio.add(make_event(1, 10), make_event(8453, 12))
+
+    report = reconcile_all(envio.post, inbox, SCOPE, CONFIG)
+
+    assert report.ok and all(c.caught_up for c in report.chains)
+    assert envio.range_requests == 1
+    assert sorted(_event_ids(inbox)) == ["1_10_0", "8453_12_0"]
+    assert (_checkpoint(inbox, 1), _checkpoint(inbox, 8453)) == (10, 12)
+    # Each chain kept its own block range inside the shared request.
+    assert {q["chain_id"]: (q["from"], q["to"]) for q in envio.queries} == {1: (-1, 10), 8453: (-1, 12)}
+
+
+def test_batched_query_gives_each_chain_its_own_range_and_addresses() -> None:
+    requests = [
+        RangeRequest(1, frozenset({TIMELOCK}), 10, 20),
+        RangeRequest(8453, frozenset({OTHER_TIMELOCK}), 5, 9, offset=200, since_ts=17),
+    ]
+    query = batch_range_query(TIMELOCK_STREAM, requests, 200)
+    assert "$addresses_1: [String!]!, $addresses_8453: [String!]!" in query
+    mainnet, base = query.split("chain_8453: TimelockEvent(")
+    assert "chain_1: TimelockEvent(" in mainnet
+    assert "timelockAddress: { _in: $addresses_1 }" in mainnet
+    assert "blockNumber: { _gt: 10, _lte: 20 }" in mainnet and "offset: 0" in mainnet
+    assert "chainId: { _eq: 8453 }" in base and "timelockAddress: { _in: $addresses_8453 }" in base
+    assert "blockNumber: { _gt: 5, _lte: 9 }, blockTimestamp: { _gte: 17 }" in base and "offset: 200" in base
+
+    sent: list[dict] = []
+
+    def post(_query: str, variables: dict) -> dict:
+        sent.append(variables)
+        return {"data": {"chain_1": [{"id": "a"}], "chain_8453": []}}
+
+    assert fetch_range_pages(post, TIMELOCK_STREAM, requests, 200) == {1: [{"id": "a"}], 8453: []}
+    assert TIMELOCK in sent[0]["addresses_1"] and OTHER_TIMELOCK not in sent[0]["addresses_1"]
+    assert OTHER_TIMELOCK in sent[0]["addresses_8453"]
+
+
+@pytest.mark.parametrize("chain_ids", [[], [1, 1]], ids=repr)
+def test_batched_query_needs_one_request_per_chain(chain_ids: list[int]) -> None:
+    requests = [RangeRequest(chain_id, frozenset({TIMELOCK}), 0, 5) for chain_id in chain_ids]
+    with pytest.raises(ValueError, match="one request per chain"):
+        batch_range_query(TIMELOCK_STREAM, requests, 10)
+
+
+def test_batch_missing_one_chain_is_refused_whole() -> None:
+    requests = [RangeRequest(1, frozenset({TIMELOCK}), 0, 5), RangeRequest(8453, frozenset({TIMELOCK}), 0, 5)]
+    with pytest.raises(EnvioResponseError, match="no chain_8453 list"):
+        fetch_range_pages(lambda _q, _v: {"data": {"chain_1": []}}, TIMELOCK_STREAM, requests, 10)
+
+
+def test_backlog_on_one_chain_pages_only_that_chain(inbox: EventInbox) -> None:
+    envio = FakeEnvio()
+    _seed(envio, inbox)
+    envio.add(*(make_event(1, block) for block in range(2, 27)), make_event(8453, 2))
+
+    report = reconcile_all(envio.post, inbox, SCOPE, CONFIG)
+
+    assert report.ok and all(c.caught_up for c in report.chains)
+    assert envio.range_requests == 3  # 25 Mainnet rows at 10 a page; Base rode along in the first
+    assert [q["offset"] for q in envio.queries if q["chain_id"] == 1] == [0, 10, 20]
+    assert [q["offset"] for q in envio.queries if q["chain_id"] == 8453] == [0]
+    assert len(_event_ids(inbox)) == 26
+
+
+def test_failed_request_fails_every_chain_without_more_requests(inbox: EventInbox) -> None:
+    envio = FakeEnvio()
+    _seed(envio, inbox)
+    envio.add(make_event(1, 10), make_event(8453, 10))
+    envio.fail_requests = 1
+
+    report = reconcile_all(envio.post, inbox, SCOPE, CONFIG)
+
+    assert {c.chain_id: c.error for c in report.chains} == {
+        1: "GraphQL request failed: Envio down",
+        8453: "GraphQL request failed: Envio down",
+    }
+    # A throttled or unreachable Envio is not asked again chain by chain.
+    assert envio.range_requests == 1
+    assert _event_ids(inbox) == [] and (_checkpoint(inbox, 1), _checkpoint(inbox, 8453)) == (1, 1)
+
+    assert reconcile_all(envio.post, inbox, SCOPE, CONFIG).ok
+    assert sorted(_event_ids(inbox)) == ["1_10_0", "8453_10_0"]
+
+
+def test_rejected_batch_is_retried_chain_by_chain(inbox: EventInbox) -> None:
+    envio = FakeEnvio()
+    _seed(envio, inbox)
+    envio.add(make_event(1, 10), make_event(8453, 10))
+    envio.fail_chain[8453] = 1
+
+    report = reconcile_all(envio.post, inbox, SCOPE, CONFIG)
+
+    errors = {c.chain_id: c.error for c in report.chains}
+    assert errors[1] is None and "chain 8453 down" in (errors[8453] or "")
+    assert envio.range_requests == 3  # the batch, then each chain alone
+    assert _event_ids(inbox) == ["1_10_0"]
+
+
+def test_failed_chain_keeps_what_its_completed_chunks_found(inbox: EventInbox) -> None:
+    envio = FakeEnvio()
+    _seed(envio, inbox)
+    envio.add(*(make_event(1, block) for block in range(2, 31)))
+    config = ReconcileConfig(page_size=50, overlap_blocks={1: 5}, max_block_span={1: 10})
+    range_requests = 0
+
+    def post(query: str, variables: dict) -> dict:
+        nonlocal range_requests
+        if "chain_metadata" not in query:
+            range_requests += 1
+            if range_requests == 2:
+                raise EnvioQueryError("GraphQL request failed: Envio down")
+        return envio.post(query, variables)
+
+    (mainnet,) = reconcile_all(post, inbox, {1: {TIMELOCK}}, config).chains
+
+    # The first chunk, blocks 2-11, was committed before the second request failed.
+    assert mainnet.error == "GraphQL request failed: Envio down" and not mainnet.caught_up
+    assert mainnet.new == 10 and len(mainnet.new_ids) == 10 and mainnet.to_block == 11
+    assert _checkpoint(inbox, 1) == 11
+
+    (mainnet,) = reconcile_all(post, inbox, {1: {TIMELOCK}}, config).chains
+    assert mainnet.error is None and mainnet.caught_up
+    assert len(_event_ids(inbox)) == 29
 
 
 def test_metadata_outage_changes_nothing(inbox: EventInbox) -> None:

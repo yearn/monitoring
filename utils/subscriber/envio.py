@@ -20,6 +20,14 @@ class EnvioQueryError(Exception):
     """The Envio endpoint was unreachable or answered with GraphQL errors."""
 
 
+class EnvioResponseError(EnvioQueryError):
+    """Envio answered, but with GraphQL errors or without the expected rows.
+
+    Unlike a failed request, this can be specific to one root field of a batched
+    query, so a caller may retry the fields one by one.
+    """
+
+
 @dataclass(frozen=True)
 class ChainHead:
     """Indexer progress for one chain, as reported by ``chain_metadata``."""
@@ -78,18 +86,18 @@ def entity_rows(payload: Any, field: str) -> list[dict[str, Any]]:
     response, not an empty range, and raises before anything is changed.
 
     Raises:
-        EnvioQueryError: GraphQL ``errors``, or a response without the expected list.
+        EnvioResponseError: GraphQL ``errors``, or a response without the expected list.
     """
     if not isinstance(payload, dict):
-        raise EnvioQueryError(f"GraphQL response is not an object: {str(payload)[:200]}")
+        raise EnvioResponseError(f"GraphQL response is not an object: {str(payload)[:200]}")
     if payload.get("errors"):
-        raise EnvioQueryError(f"GraphQL errors: {json.dumps(payload['errors'])[:500]}")
+        raise EnvioResponseError(f"GraphQL errors: {json.dumps(payload['errors'])[:500]}")
     data = payload.get("data")
     if not isinstance(data, dict):
-        raise EnvioQueryError(f"GraphQL response has no data object: {json.dumps(payload)[:200]}")
+        raise EnvioResponseError(f"GraphQL response has no data object: {json.dumps(payload)[:200]}")
     rows = data.get(field)
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-        raise EnvioQueryError(f"GraphQL response has no {field} list: {json.dumps(data)[:200]}")
+        raise EnvioResponseError(f"GraphQL response has no {field} list: {json.dumps(data)[:200]}")
     return rows
 
 
@@ -144,31 +152,95 @@ class SharedChainHeads:
             return self._heads
 
 
-def range_query(
-    stream: EventStream, chain_id: int, from_block: int, to_block: int, limit: int, offset: int, since_ts: int | None
-) -> str:
-    """Build a page query for one chain's events in the block range ``(from_block, to_block]``.
+@dataclass(frozen=True)
+class RangeRequest:
+    """One page of one chain's events in the block range ``(from_block, to_block]``."""
+
+    chain_id: int
+    addresses: frozenset[str]
+    from_block: int
+    to_block: int
+    offset: int = 0
+    since_ts: int | None = None
+
+
+def _range_field(stream: EventStream, request: RangeRequest, limit: int, variable: str, alias: str = "") -> str:
+    """Build one root field selecting a page of ``request``'s range.
 
     Numbers are inlined rather than passed as ``Int!`` variables: Hasura rejects an
     ``Int`` variable for a ``numeric``/``bigint`` column, and these are ints we
     generate. The order (block, logIndex, id) is total within a chain and the range
     never exceeds the indexer's processed head, so offset pagination is stable.
     """
-    since = f", blockTimestamp: {{ _gte: {int(since_ts)} }}" if since_ts is not None else ""
+    since = f", blockTimestamp: {{ _gte: {int(request.since_ts)} }}" if request.since_ts is not None else ""
+    name = f"{alias}: {stream.entity}" if alias else stream.entity
     return f"""
-    query {stream.entity}Range($addresses: [String!]!) {{
-      {stream.entity}(
+      {name}(
         where: {{
-          chainId: {{ _eq: {int(chain_id)} }}
-          {stream.address_field}: {{ _in: $addresses }}
-          blockNumber: {{ _gt: {int(from_block)}, _lte: {int(to_block)} }}{since}
+          chainId: {{ _eq: {int(request.chain_id)} }}
+          {stream.address_field}: {{ _in: ${variable} }}
+          blockNumber: {{ _gt: {int(request.from_block)}, _lte: {int(request.to_block)} }}{since}
         }}
         order_by: [{{ blockNumber: asc }}, {{ logIndex: asc }}, {{ id: asc }}]
         limit: {int(limit)}
-        offset: {int(offset)}
-      ) {{{stream.fields}      }}
+        offset: {int(request.offset)}
+      ) {{{stream.fields}      }}"""
+
+
+def range_query(
+    stream: EventStream, chain_id: int, from_block: int, to_block: int, limit: int, offset: int, since_ts: int | None
+) -> str:
+    """Build a page query for one chain's events in the block range ``(from_block, to_block]``."""
+    request = RangeRequest(chain_id, frozenset(), from_block, to_block, offset, since_ts)
+    return f"""
+    query {stream.entity}Range($addresses: [String!]!) {{{_range_field(stream, request, limit, "addresses")}
     }}
     """
+
+
+def range_alias(chain_id: int) -> str:
+    """Return the root-field alias of ``chain_id`` in a batched range query."""
+    return f"chain_{int(chain_id)}"
+
+
+def batch_range_query(stream: EventStream, requests: list[RangeRequest], limit: int) -> str:
+    """Build one query holding a page of every request, one aliased root field per chain.
+
+    Each chain keeps its own block range, offset and address list, so the result
+    of a field is the same page ``range_query`` returns for that chain alone.
+
+    Raises:
+        ValueError: ``requests`` is empty or names a chain twice.
+    """
+    chain_ids = [request.chain_id for request in requests]
+    if not chain_ids or len(set(chain_ids)) != len(chain_ids):
+        raise ValueError(f"a batched range query needs one request per chain, got {chain_ids}")
+    variables = ", ".join(f"$addresses_{int(c)}: [String!]!" for c in chain_ids)
+    fields = "".join(
+        _range_field(stream, r, limit, f"addresses_{int(r.chain_id)}", range_alias(r.chain_id)) for r in requests
+    )
+    return f"""
+    query {stream.entity}Ranges({variables}) {{{fields}
+    }}
+    """
+
+
+def fetch_range_pages(
+    post: GraphQLPost, stream: EventStream, requests: list[RangeRequest], page_size: int
+) -> dict[int, list[dict[str, Any]]]:
+    """Fetch one page per request in a single GraphQL request.
+
+    Returns:
+        Chain id to that chain's page, in (block, logIndex) order.
+
+    Raises:
+        EnvioResponseError: Envio answered without a list for some chain. No page
+            of the batch may be used then.
+        EnvioQueryError: The request failed.
+    """
+    variables = {f"addresses_{int(r.chain_id)}": address_variants(set(r.addresses)) for r in requests}
+    payload = post(batch_range_query(stream, requests, page_size), variables)
+    return {r.chain_id: entity_rows(payload, range_alias(r.chain_id)) for r in requests}
 
 
 def fetch_range(
@@ -203,6 +275,20 @@ def fetch_range(
         f"chain {chain_id} range ({from_block}, {to_block}] exceeds {max_pages} pages of {page_size}; "
         "lower --max-block-span"
     )
+
+
+def fetch_range_page(
+    post: GraphQLPost, stream: EventStream, request: RangeRequest, page_size: int
+) -> list[dict[str, Any]]:
+    """Fetch the page of one request on its own, with the same result as its field in a batch.
+
+    Raises:
+        EnvioQueryError: The request failed or the response holds no list.
+    """
+    query = range_query(
+        stream, request.chain_id, request.from_block, request.to_block, page_size, request.offset, request.since_ts
+    )
+    return entity_rows(post(query, {"addresses": address_variants(set(request.addresses))}), stream.entity)
 
 
 def live_subscription(stream: EventStream, limit: int, chain_ids: list[int]) -> str:
