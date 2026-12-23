@@ -29,6 +29,7 @@ from protocols.infinifi.junior import (
     wave_amount,
 )
 from utils.alert import AlertSeverity
+from utils.subscriber.envio import EnvioQueryError
 
 USER = "0x00000000000000000000000000000000000000a1"
 OTHER = "0x00000000000000000000000000000000000000b2"
@@ -257,7 +258,7 @@ def test_live_wave_uses_event_order_within_the_block(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr("protocols.infinifi.junior.read_junior_total", lambda *_: 1_000_000 * unit)
     monkeypatch.setattr(
         "protocols.infinifi.junior.indexed_positions",
-        lambda *_: [
+        lambda *_, **__: [
             {"eventName": "UnwindingStarted", "blockNumber": 10, "logIndex": 0, "amount": str(90_000 * unit)},
             {"eventName": "UnwindingStarted", "blockNumber": 10, "logIndex": 2, "amount": str(15_000 * unit)},
         ],
@@ -281,7 +282,8 @@ def test_live_wave_counts_only_indexed_starts(monkeypatch: pytest.MonkeyPatch) -
     row = {"blockNumber": start_block + 1_000, "logIndex": 1, "transactionHash": "0xab"}
 
     assert live_unwind_message(client, row, log) is None
-    indexed.assert_called_once_with(start_block, row["blockNumber"], SUNDAY - 7 * 24 * 3600)
+    # The live delivery loop reads with the fail-fast budget.
+    indexed.assert_called_once_with(start_block, row["blockNumber"], SUNDAY - 7 * 24 * 3600, fail_fast=True)
     client.get_contract.return_value.events.UnwindingStarted.return_value.get_logs.assert_not_called()
 
 
@@ -339,3 +341,53 @@ def test_floor_alert_names_untracked_unwinding(monkeypatch: pytest.MonkeyPatch) 
     assert alerts[0].severity == AlertSeverity.LOW
     assert "left out of the floor: $3,560,000.00" in alerts[0].message
     assert "🚨" not in alerts[0].message
+
+
+def test_throttled_envio_read_skips_the_run_and_the_next_one_rescans(monkeypatch: pytest.MonkeyPatch) -> None:
+    saved = {"state": encode_state(JuniorState(50, {}, []))}
+    errors: list[str] = []
+    scans: list[tuple[int, int]] = []
+    envio_down = True
+    client = MagicMock()
+    client.eth.get_block.return_value = {"number": 100, "timestamp": SUNDAY}
+    monkeypatch.delenv("INFINIFI_LIVE_DELIVERY", raising=False)
+    monkeypatch.setattr("protocols.infinifi.junior.ChainManager.get_client", lambda _chain: client)
+    monkeypatch.setattr("protocols.infinifi.junior.get_last_value_for_key_from_file", lambda *_args: saved["state"])
+    monkeypatch.setattr(
+        "protocols.infinifi.junior.write_last_value_with_timestamp_to_file",
+        lambda _file, _key, value: saved.__setitem__("state", value),
+    )
+
+    def indexed(from_block: int, to_block: int) -> list[dict]:
+        scans.append((from_block, to_block))
+        if envio_down:
+            raise EnvioQueryError("GraphQL request failed: HTTP 429 Too Many Requests")
+        return [_row("UnwindingStarted", 60, SUNDAY, amount=str(10**18), epoch="4")]
+
+    monkeypatch.setattr("protocols.infinifi.junior.indexed_positions", indexed)
+    monkeypatch.setattr("protocols.infinifi.junior.read_buckets", lambda *_args: {})
+    monkeypatch.setattr("protocols.infinifi.junior.read_balances", lambda *_args: {})
+    monkeypatch.setattr("protocols.infinifi.junior.read_junior_totals", lambda *_args: (0, 0))
+    monkeypatch.setattr("protocols.infinifi.junior.read_books", lambda *_args: ([], Decimal(0)))
+    monkeypatch.setattr("protocols.infinifi.junior.check_flights", lambda *_args: None)
+    monkeypatch.setattr("protocols.infinifi.junior.check_floor", lambda *_args: None)
+    monkeypatch.setattr(
+        "protocols.infinifi.junior.send_error_message", lambda message, _protocol: errors.append(message)
+    )
+
+    main()
+
+    assert len(errors) == 1
+    assert "skipped at block 100" in errors[0] and "HTTP 429" in errors[0]
+    assert decode_state(saved["state"]).cursor == 50
+
+    envio_down = False
+    client.eth.get_block.return_value = {"number": 130, "timestamp": SUNDAY + 3600}
+    main()
+
+    # The failed range is scanned again from the unchanged cursor, exactly once.
+    assert scans == [(51, 100), (51, 130)]
+    assert len(errors) == 1
+    state = decode_state(saved["state"])
+    assert state.cursor == 130
+    assert list(state.positions) == [position_key(USER, SUNDAY)]

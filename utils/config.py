@@ -25,6 +25,9 @@ class Config:
     DEFAULT_TIMEOUT = 30  # seconds
     DEFAULT_RETRY_COUNT = 3
     DEFAULT_BACKOFF_FACTOR = 1.0
+    # Hosted Envio throttles longer than the default budget: 2s, 4s, 8s and 16s waits.
+    DEFAULT_ENVIO_RETRY_COUNT = 4
+    DEFAULT_ENVIO_BACKOFF_FACTOR = 2.0
 
     @staticmethod
     @overload
@@ -85,3 +88,13 @@ class Config:
     def get_backoff_factor(cls) -> float:
         """Get backoff factor for retries."""
         return cls.get_env_float("BACKOFF_FACTOR", cls.DEFAULT_BACKOFF_FACTOR)
+
+    @classmethod
+    def get_envio_retry_count(cls) -> int:
+        """Get number of retry attempts for Envio indexer requests."""
+        return cls.get_env_int("ENVIO_RETRY_COUNT", cls.DEFAULT_ENVIO_RETRY_COUNT)
+
+    @classmethod
+    def get_envio_backoff_factor(cls) -> float:
+        """Get backoff factor for Envio indexer request retries."""
+        return cls.get_env_float("ENVIO_BACKOFF_FACTOR", cls.DEFAULT_ENVIO_BACKOFF_FACTOR)

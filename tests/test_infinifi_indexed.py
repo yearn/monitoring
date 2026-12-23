@@ -75,10 +75,26 @@ def test_range_before_the_index_is_reported_and_clamped(monkeypatch) -> None:
 
 def test_fetch_waits_for_envio_to_reach_the_block(monkeypatch) -> None:
     monkeypatch.setenv("ENVIO_GRAPHQL_URL", "https://envio.example/v1/graphql")
-    monkeypatch.setattr(indexed, "http_poster", lambda _url: object())
+    monkeypatch.setattr(indexed, "http_poster", lambda _url, **_retry: object())
     monkeypatch.setattr(indexed, "fetch_chain_heads", lambda _post: {1: SimpleNamespace(latest_processed_block=199)})
     with pytest.raises(indexed.EnvioQueryError, match="block 200"):
         indexed.fetch_indexed_rows({LOCKING_CONTROLLER}, 150, 200)
+
+
+def test_scheduled_reads_wait_out_throttling_and_live_reads_fail_fast(monkeypatch) -> None:
+    monkeypatch.setenv("ENVIO_GRAPHQL_URL", "https://envio.example/v1/graphql")
+    monkeypatch.delenv("ENVIO_RETRY_COUNT", raising=False)
+    monkeypatch.delenv("ENVIO_BACKOFF_FACTOR", raising=False)
+    budgets: list[dict] = []
+    monkeypatch.setattr(indexed, "http_poster", lambda _url, **retry: budgets.append(retry))
+    monkeypatch.setattr(indexed, "fetch_chain_heads", lambda _post: {1: SimpleNamespace(latest_processed_block=200)})
+    monkeypatch.setattr(indexed, "fetch_range", lambda *_args: ([], 1))
+
+    indexed.fetch_indexed_rows({LOCKING_CONTROLLER}, 150, 200)
+    indexed.fetch_indexed_rows({LOCKING_CONTROLLER}, 150, 200, fail_fast=True)
+
+    # The live loop keeps the short default retries and gives up on a long Retry-After.
+    assert budgets == [{"retries": 4, "backoff_factor": 2.0}, {"max_retry_after": 5.0}]
 
 
 def test_unindexed_alert_once_per_change_and_retry_when_skipped(monkeypatch) -> None:

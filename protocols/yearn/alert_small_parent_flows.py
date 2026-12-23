@@ -4,11 +4,10 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from decimal import Decimal, getcontext
 from typing import Callable
 
@@ -17,10 +16,11 @@ from dotenv import load_dotenv
 
 from protocols.yearn.kong import fetch_kong_parent_vaults
 from protocols.yearn.small_parent_flows_config import IGNORED_TRANSACTION_SENDERS
-from utils import store
+from utils import envio_cursor
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.chains import EXPLORER_URLS, Chain
-from utils.http_client import envio_auth_headers, request_with_retry
+from utils.envio_cursor import EventCursor, cursor_from_event
+from utils.http_client import envio_auth_headers, envio_retry_options, request_with_retry
 from utils.logger import get_logger
 from utils.telegram import MAX_MESSAGE_LENGTH, YEARN_MAINTENANCE_CHANNEL, resolve_channel, send_envio_error_message
 
@@ -242,20 +242,6 @@ def render_flow_line(flow: SmallFlowRecord) -> str:
     return f"{asset} {arrow} {vault} — Tx {tx_part}"
 
 
-@dataclass(frozen=True, order=True)
-class EventCursor:
-    """Per-chain Envio event cursor.
-
-    ``block_timestamp`` is not part of the ordering; it lets queries filter on the
-    ``blockTimestamp`` index, which is comparable across chains. Block numbers are not,
-    so a ``blockNumber`` range alone scans other chains' rows and Envio times out.
-    """
-
-    block_number: int
-    log_index: int
-    block_timestamp: int | None = field(default=None, compare=False)
-
-
 def http_json(url: str, body: dict) -> dict:
     """POST a JSON body with retries on transient errors and return the decoded response."""
     response = request_with_retry(
@@ -264,6 +250,7 @@ def http_json(url: str, body: dict) -> dict:
         timeout=ENVIO_REQUEST_TIMEOUT_SECONDS,
         json=body,
         headers={"Accept": "application/json", **envio_auth_headers()},
+        **envio_retry_options(),
     )
     payload: object = response.json()
     if not isinstance(payload, dict):
@@ -438,11 +425,6 @@ def address_link(address: str, explorer: str | None) -> str:
     return address
 
 
-def cursor_from_event(event: dict) -> EventCursor:
-    """Return the sortable cursor represented by an Envio event."""
-    return EventCursor(int(event["blockNumber"]), int(event["logIndex"]), int(event["blockTimestamp"]))
-
-
 def state_key(chain_id: int, flow_type: str) -> str:
     """Return the persistent-state key for one chain and flow type."""
     if flow_type not in FLOW_ENTITY:
@@ -452,53 +434,17 @@ def state_key(chain_id: int, flow_type: str) -> str:
 
 def load_cursor(chain_id: int, flow_type: str) -> EventCursor | None:
     """Load a chain/flow cursor from persistent monitor state."""
-    key = state_key(chain_id, flow_type)
-    raw = store.state_get(STATE_NAMESPACE, key)
-    if raw is None:
-        return None
-    try:
-        payload = json.loads(raw)
-        block_timestamp = payload.get("block_timestamp")
-        return EventCursor(
-            int(payload["block_number"]),
-            int(payload["log_index"]),
-            None if block_timestamp is None else int(block_timestamp),
-        )
-    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"Invalid small-flow cursor for {key}: {raw}") from exc
+    return envio_cursor.load_cursor(STATE_NAMESPACE, state_key(chain_id, flow_type))
 
 
 def load_or_init_start_ts(chain_id: int, flow_type: str, default_ts: int) -> int:
-    """Return the persisted first-run lookback floor, storing ``default_ts`` if none exists.
-
-    Streams that have never seen an event have no block cursor. Persisting the
-    first run's lookback floor keeps later runs from sliding the window forward,
-    so a run gap longer than the lookback cannot silently drop events.
-    """
-    key = f"{state_key(chain_id, flow_type)}:start_ts"
-    raw = store.state_get(STATE_NAMESPACE, key)
-    if raw is None:
-        store.state_set(STATE_NAMESPACE, key, str(default_ts))
-        return default_ts
-    try:
-        return int(raw)
-    except ValueError as exc:
-        raise RuntimeError(f"Invalid small-flow start timestamp for {key}: {raw}") from exc
+    """Return the persisted first-run lookback floor, storing ``default_ts`` if none exists."""
+    return envio_cursor.load_or_init_start_ts(STATE_NAMESPACE, state_key(chain_id, flow_type), default_ts)
 
 
 def save_cursor(chain_id: int, flow_type: str, cursor: EventCursor) -> None:
     """Persist a successfully processed chain/flow cursor."""
-    store.state_set(
-        STATE_NAMESPACE,
-        state_key(chain_id, flow_type),
-        json.dumps(
-            {
-                "block_number": cursor.block_number,
-                "log_index": cursor.log_index,
-                "block_timestamp": cursor.block_timestamp,
-            }
-        ),
-    )
+    envio_cursor.save_cursor(STATE_NAMESPACE, state_key(chain_id, flow_type), cursor)
 
 
 def process_event(
@@ -713,6 +659,7 @@ def main() -> None:
     pending_cursors: dict[tuple[int, str], EventCursor] = {}
     total_processed = 0
     total_alerted = 0
+    envio_failed = False
     try:
         for chain in parse_chain_ids(args.chain_ids):
             processed, alerted = monitor_chain(
@@ -729,6 +676,7 @@ def main() -> None:
     except EnvioUnavailableError as exc:
         # Already reported to the Envio channel once; stop instead of repeating it per chain/flow.
         logger.error("Aborting run after Envio failure: %s", exc)
+        envio_failed = True
     finally:
         aggregator.send_summary()
         for (chain_id, flow_type), cursor in pending_cursors.items():
@@ -739,8 +687,10 @@ def main() -> None:
                 aggregator.collected,
                 aggregator.truncated,
             )
-    logger.info(
-        "complete: processed=%d alerted=%d collected=%d truncated=%d",
+    # An aborted run must not read as a finished check: unread streams resume from their cursors.
+    (logger.error if envio_failed else logger.info)(
+        "%s: processed=%d alerted=%d collected=%d truncated=%d",
+        "incomplete, Envio read failed" if envio_failed else "complete",
         total_processed,
         total_alerted,
         aggregator.collected,

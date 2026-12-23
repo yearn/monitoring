@@ -658,6 +658,40 @@ def test_failed_aggregate_send_leaves_cursors_for_retry(monkeypatch) -> None:
     assert delivered[0].message == delivered[1].message
 
 
+def test_throttled_envio_run_resumes_without_gaps_or_duplicates(monkeypatch) -> None:
+    deposit = make_event(block_number=100)
+    withdrawal = make_event(flow_type="withdrawal", block_number=101)
+    delivered: list[str] = []
+    throttled = True
+
+    monkeypatch.setattr(sys, "argv", ["alert_small_parent_flows.py", "--chain-ids", "1"])
+    monkeypatch.setattr(monitor, "fetch_kong_parent_vaults", lambda _chain: [VAULT])
+
+    def fake_load(flow_type, _chain, _addresses, cursor, _since, _limit):
+        if flow_type == "withdrawal" and throttled:
+            # gql_request has already reported the failure once when it raises this.
+            raise monitor.EnvioUnavailableError("Envio request failed: HTTP 429 Too Many Requests")
+        event = deposit if flow_type == "deposit" else withdrawal
+        return [event] if monitor.cursor_from_event(event) > cursor else []
+
+    monkeypatch.setattr(monitor, "load_events", fake_load)
+    monkeypatch.setattr(monitor, "send_alert", lambda alert: delivered.append(alert.message))
+
+    monitor.main()
+
+    # The deposit stream finished before the failure; the withdrawal stream did not move.
+    assert len(delivered) == 1 and "1 deposit(s)" in delivered[0]
+    assert monitor.load_cursor(1, "deposit") == monitor.EventCursor(100, 2)
+    assert monitor.load_cursor(1, "withdrawal") is None
+
+    throttled = False
+    monitor.main()
+
+    assert len(delivered) == 2
+    assert "1 withdrawal(s)" in delivered[1] and "deposit(s)" not in delivered[1]
+    assert monitor.load_cursor(1, "withdrawal") == monitor.EventCursor(101, 2)
+
+
 def test_flow_aggregator_groups_by_chain_and_sorts_chronologically(monkeypatch) -> None:
     """The body must group flows by chain (alphabetical) and within each chain sort
     chronologically by (block_number, log_index) so reviewers can read top-to-bottom
