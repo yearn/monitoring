@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
+"""Alert on large deposits and withdrawals for monitored Yearn vaults."""
+
 import argparse
 import logging
 import os
 import sys
 import time
+from dataclasses import dataclass, field
 from decimal import Decimal, getcontext
 from typing import TypedDict
 
-import requests
 from dotenv import load_dotenv
 
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity, send_alert
-from utils.cache import cache_filename, get_last_value_for_key_from_file, write_last_value_to_file
 from utils.chains import EXPLORER_URLS, Chain
 from utils.defillama import fetch_prices
-from utils.http_client import envio_auth_headers, request_with_retry
-from utils.telegram import send_envio_error_message
+from utils.envio_cursor import EventCursor, cursor_from_event, load_cursor, load_or_init_start_ts, save_cursor
+from utils.http_client import envio_retry_options
+from utils.subscriber.envio import EnvioQueryError, GraphQLPost, address_variants, entity_rows, http_poster
+from utils.telegram import send_envio_error_message, send_error_message
 from utils.web3_wrapper import ChainManager
 
 load_dotenv()
@@ -24,12 +27,22 @@ load_dotenv()
 getcontext().prec = 40
 
 ENVIO_GRAPHQL_URL = os.getenv("ENVIO_GRAPHQL_URL")
-# Per-attempt timeout; request_with_retry retries 5xx/timeouts so a brief Envio stall does not skip the run.
+# Per-attempt timeout; the Envio retry budget covers 5xx, timeouts and rate limits.
 ENVIO_REQUEST_TIMEOUT_SECONDS = 10
-DEFAULT_LOG_LEVEL = os.getenv("ALERT_LARGE_FLOWS_LOG_LEVEL", "WARNING")
+DEFAULT_LOG_LEVEL = os.getenv("ALERT_LARGE_FLOWS_LOG_LEVEL", "INFO")
 IGNORED_FROM_ADDRESS = "0x283132390ea87d6ecc20255b59ba94329ee17961"
 PROTOCOL = "yearn"
-CACHE_KEY_LAST_ALERT_TX = f"{PROTOCOL}_LARGE_FLOW_LAST_TX"
+STATE_NAMESPACE = "yearn.large_flows"
+FLOW_ENTITY = {"deposit": "Deposit", "withdraw": "Withdraw"}
+EVENT_FIELDS = "id assets vaultAddress chainId blockNumber blockTimestamp logIndex transactionHash transactionFrom"
+# Lookback of a stream's first run. Later runs resume from the stream's cursor.
+DEFAULT_LOOKBACK_SECONDS = 7200
+DEFAULT_PAGE_SIZE = 1000
+# Pages read per run. A longer backlog continues from the saved cursors on the next run.
+MAX_PAGES = 20
+
+# One ordered event stream: (chain ID, flow type).
+StreamKey = tuple[int, str]
 
 FALLBACK_LARGE_FLOW_RATIO = Decimal("0.1")
 # L2s (Base, Arbitrum, Katana) use a lower threshold than the mainnet default for both deposits and withdrawals.
@@ -193,47 +206,54 @@ _price_cache: dict[tuple[int, str], tuple[float, Decimal]] = {}
 _logger = logging.getLogger("alert_large_flows")
 
 
-def http_json(url: str, body: dict) -> dict:
-    """POST a JSON body with retries on transient errors and return the decoded response."""
-    _logger.info("http_json POST %s", url)
-    response = request_with_retry(
-        "post",
-        url,
-        timeout=ENVIO_REQUEST_TIMEOUT_SECONDS,
-        json=body,
-        headers={"Accept": "application/json", **envio_auth_headers()},
-    )
-    _logger.info("http_json status=%s", response.status_code)
-    payload: dict = response.json()
-    return payload
+class FlowValuationError(Exception):
+    """A flow has no token price and no readable vault totalSupply, so it cannot be judged."""
 
 
-def gql_request(query: str, variables: dict) -> dict | None:
-    if not ENVIO_GRAPHQL_URL:
-        raise RuntimeError(
-            "ENVIO_GRAPHQL_URL is not set. Set it to the Envio GraphQL endpoint, "
-            "e.g. export ENVIO_GRAPHQL_URL='https://.../graphql'."
-        )
-    _logger.info("gql_request")
-    payload = {"query": query, "variables": variables}
+@dataclass
+class RunResult:
+    """What one run read and alerted on."""
 
-    try:
-        return http_json(ENVIO_GRAPHQL_URL, body=payload)
-    except requests.HTTPError as exc:
-        status = exc.response.status_code if exc.response is not None else "unknown"
-        send_envio_error_message(
-            f"⚠️ Large Flow Alert: Envio GraphQL error (HTTP {status}). Skipping this run.",
-            PROTOCOL,
-        )
-        _logger.error("Envio request failed with HTTP %s", status)
-        return None
-    except (requests.Timeout, requests.ConnectionError) as exc:
-        send_envio_error_message(
-            f"⚠️ Large Flow Alert: Envio GraphQL request failed ({type(exc).__name__}). Skipping this run.",
-            PROTOCOL,
-        )
-        _logger.error("Envio request failed: %s", exc)
-        return None
+    processed: int = 0
+    alerted: int = 0
+    unvalued: list[str] = field(default_factory=list)
+
+
+def state_key(chain_id: int, flow_type: str) -> str:
+    """Return the persistent-state key for one chain and flow type."""
+    return f"{chain_id}:{flow_type}"
+
+
+def stream_alias(key: StreamKey) -> str:
+    """Return the GraphQL alias that carries one stream's page."""
+    chain_id, flow_type = key
+    return f"{flow_type}_{chain_id}"
+
+
+def vault_addresses(chain_id: int) -> list[str]:
+    """Return the monitored vault addresses on a chain, in both forms Envio may store."""
+    return address_variants({address for address, vault in VAULTS.items() if vault["chain_id"] == chain_id})
+
+
+def initial_cursor(chain_id: int, flow_type: str, floor_ts: int, use_state: bool) -> EventCursor:
+    """Return where a stream resumes: its saved cursor, else its first-run lookback floor.
+
+    Args:
+        chain_id: EVM chain ID of the stream.
+        flow_type: ``deposit`` or ``withdraw``.
+        floor_ts: Unix time a stream without saved state starts from.
+        use_state: False ignores saved state and always starts at ``floor_ts``.
+
+    Returns:
+        A cursor whose ``block_timestamp`` is the query's timestamp floor.
+    """
+    if not use_state:
+        return EventCursor(0, -1, floor_ts)
+    key = state_key(chain_id, flow_type)
+    cursor = load_cursor(STATE_NAMESPACE, key)
+    if cursor is not None:
+        return cursor
+    return EventCursor(0, -1, load_or_init_start_ts(STATE_NAMESPACE, key, floor_ts))
 
 
 def format_units(value: str, decimals: int) -> Decimal:
@@ -318,66 +338,57 @@ def get_token_price_usd(chain_id: int, token_address: str, symbol: str) -> Decim
     return price
 
 
-def load_events(limit: int, chain_ids: list[int], since_ts: int | None):
-    _logger.info(
-        "load_events limit=%s chain_ids=%s since_ts=%s",
-        limit,
-        chain_ids,
-        since_ts,
-    )
-    query = """
-    query GetRecentFlows($limit: Int!, $chainIds: [Int!]!, $sinceTs: Int) {
-      deposits: Deposit(
-        where: { chainId: { _in: $chainIds }, blockTimestamp: { _gte: $sinceTs } }
-        order_by: { blockTimestamp: desc, blockNumber: desc, logIndex: desc }
-        limit: $limit
-      ) {
-        id
-        assets
-        vaultAddress
-        chainId
-        blockNumber
-        blockTimestamp
-        transactionHash
-        transactionFrom
-      }
-      withdrawals: Withdraw(
-        where: { chainId: { _in: $chainIds }, blockTimestamp: { _gte: $sinceTs } }
-        order_by: { blockTimestamp: desc, blockNumber: desc, logIndex: desc }
-        limit: $limit
-      ) {
-        id
-        assets
-        vaultAddress
-        chainId
-        blockNumber
-        blockTimestamp
-        transactionHash
-        transactionFrom
-      }
-    }
+def flows_query(cursors: dict[StreamKey, EventCursor], page_size: int) -> str:
+    """Build one query that reads the next page of every stream in ``cursors``.
+
+    All chains and both flow types share a single request, so a run costs one
+    Envio call unless a stream has more than a page of new events. Each stream
+    filters to the monitored vaults and to events after its own cursor. Block
+    numbers are only comparable within a chain, so the cursor is per chain.
+    Numbers are inlined: they are ints this monitor generates.
     """
-    variables = {"limit": limit, "chainIds": chain_ids, "sinceTs": since_ts or 0}
-    return gql_request(query, variables)
+    chain_ids = sorted({chain_id for chain_id, _ in cursors})
+    variables = ", ".join(f"$addresses_{chain_id}: [String!]!" for chain_id in chain_ids)
+    selections = []
+    for key, cursor in cursors.items():
+        chain_id, flow_type = key
+        selections.append(f"""
+      {stream_alias(key)}: {FLOW_ENTITY[flow_type]}(
+        where: {{
+          chainId: {{ _eq: {int(chain_id)} }}
+          vaultAddress: {{ _in: $addresses_{int(chain_id)} }}
+          blockTimestamp: {{ _gte: {int(cursor.block_timestamp or 0)} }}
+          _or: [
+            {{ blockNumber: {{ _gt: {int(cursor.block_number)} }} }}
+            {{ blockNumber: {{ _eq: {int(cursor.block_number)} }}, logIndex: {{ _gt: {int(cursor.log_index)} }} }}
+          ]
+        }}
+        order_by: [{{ blockNumber: asc }}, {{ logIndex: asc }}]
+        limit: {int(page_size)}
+      ) {{ {EVENT_FIELDS} }}""")
+    return f"query LargeFlows({variables}) {{{''.join(selections)}\n    }}"
 
 
-def filter_events_since_last_alert(events: list[dict], use_cache: bool) -> list[dict]:
-    if not use_cache:
-        return events
-    last_alerted_tx = str(get_last_value_for_key_from_file(cache_filename, CACHE_KEY_LAST_ALERT_TX))
-    if not last_alerted_tx or last_alerted_tx == "0":
-        return events
+def load_flow_pages(
+    post: GraphQLPost, cursors: dict[StreamKey, EventCursor], page_size: int
+) -> dict[StreamKey, list[dict]]:
+    """Read the next page of every stream in one Envio request.
 
-    events_sorted = sorted(
-        events,
-        key=lambda e: int(e.get("blockNumber", 0)),
-        reverse=True,
-    )
-    for idx, event in enumerate(events_sorted):
-        if event.get("transactionHash") == last_alerted_tx:
-            return events_sorted[:idx]
+    Args:
+        post: GraphQL POST function for the Envio endpoint.
+        cursors: Last processed position of each stream to read.
+        page_size: Most events returned per stream.
 
-    return events_sorted
+    Returns:
+        Each stream's events after its cursor, oldest first.
+
+    Raises:
+        EnvioQueryError: The request failed, or the response carries GraphQL
+            errors or lacks a stream's list. No stream may advance on it.
+    """
+    variables = {f"addresses_{chain_id}": vault_addresses(chain_id) for chain_id in {chain for chain, _ in cursors}}
+    payload = post(flows_query(cursors, page_size), variables)
+    return {key: entity_rows(payload, stream_alias(key)) for key in cursors}
 
 
 def get_vault_total_supply(chain_id: int, vault_address: str, decimals: int) -> Decimal | None:
@@ -405,7 +416,8 @@ def send_large_flow_alert(
     vault: VaultConfig,
     amount: Decimal,
     value: Decimal | None,
-) -> str:
+) -> None:
+    """Send the alert for one large flow."""
     chain = Chain.from_chain_id(vault["chain_id"])
     explorer_base = EXPLORER_URLS.get(vault["chain_id"])
     tx_hash = event["transactionHash"]
@@ -429,7 +441,6 @@ def send_large_flow_alert(
 
     message = "\n".join(message_lines)
     send_alert(Alert(AlertSeverity.LOW, message, PROTOCOL))
-    return tx_hash
 
 
 def resolve_threshold_usd(event: dict, vault: VaultConfig, default_threshold_usd: Decimal) -> Decimal:
@@ -451,69 +462,141 @@ def resolve_threshold_usd(event: dict, vault: VaultConfig, default_threshold_usd
     return default_threshold_usd
 
 
-def alert_on_large_flows(events: list[dict], threshold_usd: Decimal, use_cache: bool):
-    _logger.info("evaluating %s events", len(events))
-    prefetch_prices(events)
-    events_to_alert = filter_events_since_last_alert(events, use_cache)
-    events_sorted = sorted(
-        events_to_alert,
-        key=lambda e: int(e.get("blockNumber", 0)),
-    )
-    cached_tx_to_write = None
-    for event in events_sorted:
-        tx_from = event.get("transactionFrom") or ""
-        tx_from = tx_from.lower()
-        if tx_from == IGNORED_FROM_ADDRESS:
-            _logger.info("skip ignored tx.from %s", tx_from)
-            continue
-        vault = VAULTS.get(event["vaultAddress"].lower())
-        if not vault:
-            _logger.warning("skip unknown vault %s", event["vaultAddress"])
-            continue
-        event_threshold = resolve_threshold_usd(event, vault, threshold_usd)
-        amount = format_units(event["assets"], vault["decimals"])
-        if vault["symbol"] in STABLES:
-            value = amount
-            if value >= event_threshold:
-                cached_tx_to_write = send_large_flow_alert(event, vault, amount, value)
-            continue
+def evaluate_event(event: dict, threshold_usd: Decimal) -> bool:
+    """Alert on one flow if it is large.
 
-        price = None
-        try:
-            price = get_token_price_usd(vault["chain_id"], vault["token_address"], vault["symbol"])
-        except Exception as exc:
-            _logger.warning("price unavailable for %s on %s: %s", vault["symbol"], vault["chain_id"], exc)
+    Args:
+        event: Deposit/withdraw event dict (must include ``type``).
+        threshold_usd: Default USD threshold (mainnet).
 
-        if price is not None:
-            value = amount * price
-            if value >= event_threshold:
-                cached_tx_to_write = send_large_flow_alert(event, vault, amount, value)
-            continue
+    Returns:
+        Whether an alert was sent.
 
-        total_supply = get_vault_total_supply(vault["chain_id"], event["vaultAddress"], vault["decimals"])
-        if total_supply is None or total_supply == 0:
-            continue
-        ratio = amount / total_supply
-        ratio_threshold = FALLBACK_LARGE_FLOW_RATIO
-        if ratio >= ratio_threshold:
-            cached_tx_to_write = send_large_flow_alert(
-                event,
-                vault,
-                amount,
-                None,
-            )
-    if use_cache and cached_tx_to_write:
-        write_last_value_to_file(cache_filename, CACHE_KEY_LAST_ALERT_TX, cached_tx_to_write)
+    Raises:
+        FlowValuationError: Neither a token price nor the vault totalSupply could
+            be read. The caller must not move the cursor past this event.
+    """
+    tx_from = (event.get("transactionFrom") or "").lower()
+    if tx_from == IGNORED_FROM_ADDRESS:
+        _logger.debug("skip ignored tx.from %s", tx_from)
+        return False
+    vault = VAULTS.get(event["vaultAddress"].lower())
+    if not vault:
+        _logger.warning("skip unknown vault %s", event["vaultAddress"])
+        return False
+    event_threshold = resolve_threshold_usd(event, vault, threshold_usd)
+    amount = format_units(event["assets"], vault["decimals"])
+    if vault["symbol"] in STABLES:
+        if amount < event_threshold:
+            return False
+        send_large_flow_alert(event, vault, amount, amount)
+        return True
+
+    price = None
+    try:
+        price = get_token_price_usd(vault["chain_id"], vault["token_address"], vault["symbol"])
+    except Exception as exc:
+        _logger.warning("price unavailable for %s on %s: %s", vault["symbol"], vault["chain_id"], exc)
+
+    if price is not None:
+        value = amount * price
+        if value < event_threshold:
+            return False
+        send_large_flow_alert(event, vault, amount, value)
+        return True
+
+    total_supply = get_vault_total_supply(vault["chain_id"], event["vaultAddress"], vault["decimals"])
+    if total_supply is None:
+        raise FlowValuationError(
+            f"{vault['symbol']} {event['type']} in tx {event['transactionHash']} on chain {vault['chain_id']}"
+        )
+    if total_supply == 0 or amount / total_supply < FALLBACK_LARGE_FLOW_RATIO:
+        return False
+    send_large_flow_alert(event, vault, amount, None)
+    return True
 
 
-def main():
+def monitor_flows(
+    post: GraphQLPost,
+    chain_ids: list[int],
+    threshold_usd: Decimal,
+    floor_ts: int,
+    page_size: int,
+    use_state: bool,
+    pending: dict[StreamKey, EventCursor],
+) -> RunResult:
+    """Read every stream's new events in order and alert on the large ones.
+
+    A stream's cursor is staged in ``pending`` only after its event was judged
+    and any alert for it was sent, so a failure leaves the event for the next run.
+
+    Args:
+        post: GraphQL POST function for the Envio endpoint.
+        chain_ids: Chains to read. Chains without monitored vaults are skipped.
+        threshold_usd: Default USD threshold (mainnet).
+        floor_ts: Unix time a stream without saved state starts from.
+        page_size: Most events read per stream and request.
+        use_state: False ignores saved cursors.
+        pending: Filled with the last processed cursor of each stream that advanced.
+
+    Returns:
+        Counts of processed and alerted events, and the flows that could not be valued.
+
+    Raises:
+        EnvioQueryError: An Envio read failed. ``pending`` holds the progress made before it.
+    """
+    cursors = {
+        (chain_id, flow_type): initial_cursor(chain_id, flow_type, floor_ts, use_state)
+        for chain_id in chain_ids
+        if vault_addresses(chain_id)
+        for flow_type in FLOW_ENTITY
+    }
+    result = RunResult()
+    for _ in range(MAX_PAGES):
+        if not cursors:
+            break
+        pages = load_flow_pages(post, cursors, page_size)
+        prefetch_prices([event for rows in pages.values() for event in rows])
+        unfinished: dict[StreamKey, EventCursor] = {}
+        for key, rows in pages.items():
+            cursor = cursors[key]
+            try:
+                for event in rows:
+                    event_cursor = cursor_from_event(event)
+                    if event_cursor <= cursor:
+                        continue
+                    event["type"] = key[1]
+                    if evaluate_event(event, threshold_usd):
+                        result.alerted += 1
+                    pending[key] = cursor = event_cursor
+                    result.processed += 1
+            except FlowValuationError as exc:
+                # The stream stops here and keeps its cursor, so the next run retries this flow.
+                _logger.error("cannot value %s; stream %s stops until the next run", exc, stream_alias(key))
+                result.unvalued.append(str(exc))
+                continue
+            if len(rows) >= page_size:
+                unfinished[key] = cursor
+        cursors = unfinished
+    if cursors:
+        _logger.warning("backlog exceeds %d pages for %d stream(s); continuing next run", MAX_PAGES, len(cursors))
+    return result
+
+
+def main() -> None:
+    """Run the large-flow monitor."""
     parser = argparse.ArgumentParser(description="Alert on large deposit/withdraw events.")
-    parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--threshold-usd", type=Decimal, default=Decimal("500000"))  # 500k USD
-    parser.add_argument("--since-seconds", type=int, default=7200)  # 2 hours is default
+    parser.add_argument(
+        "--since-seconds",
+        type=int,
+        default=DEFAULT_LOOKBACK_SECONDS,
+        help="Lookback for a stream with no saved cursor. Later runs resume from the cursor.",
+    )
+    parser.add_argument("--page-size", type=int, default=DEFAULT_PAGE_SIZE, help="Events read per stream and request.")
     default_chain_ids = ",".join(str(c) for c in sorted({v["chain_id"] for v in VAULTS.values()}))
     parser.add_argument("--chain-ids", type=str, default=default_chain_ids)
-    parser.add_argument("--no-cache", action="store_true", help="Disable caching of last alerted tx")
+    parser.add_argument("--no-cache", action="store_true", help="Ignore and do not save stream cursors")
     parser.add_argument(
         "--log-level",
         type=str,
@@ -521,6 +604,10 @@ def main():
         help="Logging level (DEBUG, INFO, WARNING, ERROR).",
     )
     args = parser.parse_args()
+    if args.page_size <= 0:
+        parser.error("--page-size must be positive")
+    if args.since_seconds < 0:
+        parser.error("--since-seconds must be non-negative")
     logging.basicConfig(
         level=args.log_level.upper(),
         format="[%(name)s] %(levelname)s %(message)s",
@@ -530,40 +617,59 @@ def main():
     from utils.logger import quiet_dependency_loggers
 
     quiet_dependency_loggers()
+    if not ENVIO_GRAPHQL_URL:
+        raise RuntimeError(
+            "ENVIO_GRAPHQL_URL is not set. Set it to the Envio GraphQL endpoint, "
+            "e.g. export ENVIO_GRAPHQL_URL='https://.../graphql'."
+        )
     _logger.info(
-        "start limit=%s threshold_usd=%s since_seconds=%s chain_ids=%s",
-        args.limit,
+        "start threshold_usd=%s since_seconds=%s page_size=%s chain_ids=%s",
         args.threshold_usd,
         args.since_seconds,
+        args.page_size,
         args.chain_ids,
     )
 
-    since_ts = None
-    if args.since_seconds:
-        since_ts = int(time.time()) - args.since_seconds
-
     chain_ids = [int(x.strip()) for x in args.chain_ids.split(",") if x.strip()]
-
-    response = load_events(args.limit, chain_ids, since_ts)
-    if response is None or "errors" in response:
-        _logger.warning("no response from load_events or gql errors: %s", response.get("errors"))
+    use_state = not args.no_cache
+    pending: dict[StreamKey, EventCursor] = {}
+    post = http_poster(ENVIO_GRAPHQL_URL, timeout=ENVIO_REQUEST_TIMEOUT_SECONDS, **envio_retry_options())
+    try:
+        result = monitor_flows(
+            post,
+            chain_ids,
+            args.threshold_usd,
+            int(time.time()) - args.since_seconds,
+            args.page_size,
+            use_state,
+            pending,
+        )
+    except EnvioQueryError as exc:
+        # Reported once here. The run ends cleanly and unread streams keep their cursors.
+        _logger.error("skipped: Envio read failed (%s); the next run resumes from the saved cursors", exc)
+        send_envio_error_message(
+            f"⚠️ Large Flow Alert: Envio read failed ({exc}). "
+            "This run's check was skipped; the next run resumes from the saved cursors.",
+            PROTOCOL,
+        )
         return
+    finally:
+        if use_state:
+            for (chain_id, flow_type), cursor in pending.items():
+                save_cursor(STATE_NAMESPACE, state_key(chain_id, flow_type), cursor)
 
-    data = response.get("data", {})
-    deposits = data.get("deposits", [])
-    withdrawals = data.get("withdrawals", [])
-    _logger.info(
-        "fetched deposits=%s withdrawals=%s",
-        len(deposits),
-        len(withdrawals),
-    )
-
-    for event in deposits:
-        event["type"] = "deposit"
-    for event in withdrawals:
-        event["type"] = "withdraw"
-
-    alert_on_large_flows(deposits + withdrawals, args.threshold_usd, not args.no_cache)
+    if result.unvalued:
+        _logger.error(
+            "incomplete: processed=%d alerted=%d unvalued=%d", result.processed, result.alerted, len(result.unvalued)
+        )
+        send_error_message(
+            f"⚠️ Large Flow Alert: {len(result.unvalued)} flow(s) had no token price and no readable "
+            "totalSupply. They and later flows on the same chain are retried on the next run:\n"
+            + "\n".join(result.unvalued),
+            PROTOCOL,
+        )
+        return
+    _logger.info("complete: processed=%d alerted=%d", result.processed, result.alerted)
 
 
 if __name__ == "__main__":

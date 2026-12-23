@@ -85,21 +85,31 @@ uv run protocols/yearn/check_strategy_keepers.py --dry-run
 
 ## Large Flows
 
-The script `yearn/alert_large_flows.py` checks recent deposit and withdrawal events and sends a Telegram alert when a single flow exceeds a USD threshold. It runs hourly via the [monitoring runner](../automation/jobs.yaml).
+The script `yearn/alert_large_flows.py` checks new deposit and withdrawal events and sends a Telegram alert when a single flow exceeds a USD threshold. It runs hourly via the [monitoring runner](../automation/jobs.yaml).
 
 ### Data Sources
 
-- **Events**: Envio indexer GraphQL API (configurable via `ENVIO_GRAPHQL_URL`).
+- **Events**: Envio indexer GraphQL API (configurable via `ENVIO_GRAPHQL_URL`). One request per run reads every chain's deposits and withdrawals, filtered in the query to the tracked vaults and to events after each stream's cursor. A stream with more than one page (`--page-size`) of new events is read again until it is drained, up to 20 pages per run.
 - **Pricing**: DeFiLlama token prices for non-stables.
 - **Fallback**: On-chain `totalSupply()` via ERC20 ABI when pricing fails.
 
 ### Alerts
 
-An alert is emitted when a single deposit or withdrawal for a tracked vault is greater than the configured USD threshold (default: `500,000`, applied to mainnet). L2 vaults (Base, Arbitrum, Katana) use a fixed threshold of `200,000` for both deposits and withdrawals. For stables, USD value is assumed to be the raw amount. For non-stables, if pricing fails, an alert triggers when the flow is >= 10% of the vault totalSupply. Alerts are sent in chronological order by block number and include vault and tx links.
+An alert is emitted when a single deposit or withdrawal for a tracked vault is greater than the configured USD threshold (default: `500,000`, applied to mainnet). L2 vaults (Base, Arbitrum, Katana) use a fixed threshold of `200,000` for both deposits and withdrawals. For stables, USD value is assumed to be the raw amount. For non-stables, if pricing fails, an alert triggers when the flow is >= 10% of the vault totalSupply. Alerts are sent in block order within each chain and include vault and tx links.
 
-### Caching
+### State and failed runs
 
-The script stores the last alerted transaction hash in `cache-id.txt` (key: `YEARN_LARGE_FLOW_LAST_TX`) to avoid duplicate alerts between hourly runs.
+Each chain and flow type is one stream with its own cursor (block number, log index, block timestamp), stored in the monitor state database under the `yearn.large_flows` namespace. Block numbers are only comparable within a chain, so cursors are never compared across chains. A cursor moves past an event only after the event was judged and any alert for it was sent. A stream that has never seen an event keeps the lookback floor of its first run (`--since-seconds`).
+
+A run ends in one of three ways, each named in its last log line:
+
+- `complete`: every stream was read to its end.
+- `skipped`: an Envio read failed after the retry budget, or the response carried GraphQL errors or lacked a stream. One error alert goes to the Envio chat, the process exits cleanly, and the streams keep their cursors, so the next successful run reads everything since the last completed one. Any number of failed runs in a row leaves no gap.
+- `incomplete`: a flow had no token price and no readable `totalSupply`. That stream stops at the flow and retries it next run, the other streams finish, and one error alert names the flows.
+
+If an alert cannot be delivered, the run fails with a crash alert and the flow is retried on the next run.
+
+The first run after this cursor state is introduced has no cursors and reads the last two hours, so a flow alerted in that window by the previous version can alert once more.
 
 ### Usage
 
@@ -110,10 +120,10 @@ uv run yearn/alert_large_flows.py
 Optional flags:
 
 - `--threshold-usd` (default: `500000`; mainnet only, L2s use a fixed `200000`)
-- `--limit` (default: `100`)
-- `--since-seconds` (default: `7200`)
+- `--page-size` (default: `1000`; events read per stream and request)
+- `--since-seconds` (default: `7200`; lookback of a stream with no saved cursor)
 - `--chain-ids` (default: all vault chain IDs — `1,8453,42161,747474`)
-- `--no-cache` (disable caching)
+- `--no-cache` (ignore and do not save cursors; reads the `--since-seconds` window)
 
 ## Small Parent Vault Flows
 

@@ -19,6 +19,7 @@ from protocols.infinifi.common import indexed_event_start_block
 from protocols.infinifi.risk_stream import INFINIFI_RISK_STREAM
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.cache import cache_filename, get_last_value_for_key_from_file, write_last_value_with_timestamp_to_file
+from utils.http_client import envio_retry_options
 from utils.logger import get_logger
 from utils.subscriber.envio import EnvioQueryError, fetch_chain_heads, fetch_range, http_poster
 from utils.telegram import send_error_message
@@ -76,7 +77,7 @@ def fetch_indexed_rows(
         EnvioQueryError: Envio has not processed ``last`` yet, or a page failed.
             The caller must not move its cursor.
     """
-    post = http_poster(os.environ["ENVIO_GRAPHQL_URL"])
+    post = http_poster(os.environ["ENVIO_GRAPHQL_URL"], **envio_retry_options())
     head = fetch_chain_heads(post).get(1)
     if head is None or head.latest_processed_block < last:
         raise EnvioQueryError(f"InfiniFi events have not been indexed through block {last}")

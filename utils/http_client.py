@@ -1,7 +1,10 @@
 """Simple HTTP helper for fetching JSON from APIs."""
 
 import os
+import random
 import time
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import requests
@@ -11,11 +14,67 @@ from utils.logger import get_logger
 
 logger = get_logger("utils.http_client")
 
+# Longest server-requested ``Retry-After`` wait that is honored. A longer one fails
+# the request at once: retrying before the server allows it only adds load, and the
+# caller's next scheduled run or cycle is the better retry.
+MAX_RETRY_AFTER_SECONDS = 30.0
+# Each wait grows by up to this share, so clients throttled together do not retry together.
+RETRY_JITTER_RATIO = 0.25
+
 
 def envio_auth_headers() -> dict[str, str]:
     """Return the ``Authorization: Bearer`` header the hosted Envio indexer requires (empty if unset)."""
     password = os.getenv("ENVIO_PASSWORD")
     return {"Authorization": f"Bearer {password}"} if password else {}
+
+
+def envio_retry_options() -> dict[str, Any]:
+    """Return the ``request_with_retry`` retry budget for the hosted Envio indexer.
+
+    Envio throttles for longer than the default budget lasts (three retries over
+    seven seconds), which skipped hourly checks. Scheduled monitors pass these;
+    the event subscriber keeps the default so its cycles stay short.
+    """
+    return {"retries": Config.get_envio_retry_count(), "backoff_factor": Config.get_envio_backoff_factor()}
+
+
+def describe_request_error(exc: Exception) -> str:
+    """Return a short failure description that leaves out the request URL."""
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        return f"HTTP {exc.response.status_code} {exc.response.reason or ''}".strip()
+    if isinstance(exc, requests.Timeout):
+        return "timed out"
+    if isinstance(exc, requests.ConnectionError):
+        return "connection error"
+    return str(exc)
+
+
+def retry_after_seconds(response: requests.Response | None) -> float | None:
+    """Return the wait a throttled or unavailable server asked for, in seconds.
+
+    Reads ``Retry-After`` on a 429 or 503 response, as either a number of seconds
+    or an HTTP date.
+
+    Args:
+        response: The failed response, if the request got one.
+
+    Returns:
+        The requested wait, or None when the header is absent or not valid.
+    """
+    if response is None or response.status_code not in (429, 503):
+        return None
+    raw = (response.headers.get("Retry-After") or "").strip()
+    if not raw:
+        return None
+    if raw.isdecimal():
+        return float(raw)
+    try:
+        retry_at = parsedate_to_datetime(raw)
+    except ValueError:
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=UTC)
+    return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
 
 
 def request_with_retry(
@@ -32,6 +91,10 @@ def request_with_retry(
 
     Retries on rate limiting (429), 5xx server errors, connection errors, and
     timeouts. Raises immediately on other 4xx client errors.
+
+    A valid ``Retry-After`` on a 429 or 503 replaces a shorter backoff wait, and one
+    above ``MAX_RETRY_AFTER_SECONDS`` raises at once. Every wait gets up to
+    ``RETRY_JITTER_RATIO`` of random jitter on top.
 
     Args:
         method: HTTP method (get, post, etc.).
@@ -59,6 +122,7 @@ def request_with_retry(
 
     last_exception: Exception | None = None
     for attempt in range(retries + 1):
+        retry_after: float | None = None
         try:
             response = (session or requests).request(method, url, timeout=timeout, **kwargs)
             response.raise_for_status()
@@ -70,11 +134,24 @@ def request_with_retry(
                     logger.error("HTTP %s for %s: %s", status_code, url, e.response.text[:200])
                 raise  # Do not retry permanent client errors.
             last_exception = e
+            retry_after = retry_after_seconds(e.response)
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
             last_exception = e
 
+        if retry_after is not None and retry_after > MAX_RETRY_AFTER_SECONDS:
+            if log_errors:
+                logger.error(
+                    "Request to %s asked to retry after %.0fs, above the %.0fs limit: %s",
+                    url,
+                    retry_after,
+                    MAX_RETRY_AFTER_SECONDS,
+                    last_exception,
+                )
+            raise last_exception
+
         if attempt < retries:
-            wait_time = backoff_factor * (2**attempt)
+            wait_time = max(backoff_factor * (2**attempt), retry_after or 0.0)
+            wait_time += random.uniform(0, RETRY_JITTER_RATIO * wait_time)
             logger.warning(
                 "Request to %s failed (attempt %d/%d): %s. Retrying in %.1fs...",
                 url,

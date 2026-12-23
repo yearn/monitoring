@@ -53,6 +53,7 @@ from utils.chains import Chain
 from utils.formatting import address_link
 from utils.logger import get_logger
 from utils.multicall import try_aggregate
+from utils.subscriber.envio import EnvioQueryError
 from utils.telegram import send_error_message
 from utils.web3_wrapper import ChainManager, Web3Client
 
@@ -810,6 +811,15 @@ def main() -> None:
             token_amount(untracked_wei, 18),
         )
         write_last_value_with_timestamp_to_file(cache_filename, _STATE_KEY, encode_state(state))
+        logger.info("Junior floor check completed at block %s", block_number)
+    except EnvioQueryError as error:
+        # Nothing was written, so the cursor still points at the last completed scan.
+        logger.error("Junior floor skipped at block %s: %s", block_number, error)
+        send_error_message(
+            f"Infinifi junior floor skipped at block {block_number}, Envio read failed: {error}. "
+            "The floor was not checked. The cursor is unchanged, so the next run rescans the same blocks.",
+            PROTOCOL,
+        )
     except Exception as error:
         logger.error("Junior floor failed: %s", error)
         send_error_message(f"Infinifi junior floor failed at block {block_number}: {error}", PROTOCOL)

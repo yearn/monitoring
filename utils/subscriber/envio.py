@@ -10,7 +10,7 @@ from typing import Any
 import requests
 from eth_utils import to_checksum_address
 
-from utils.http_client import envio_auth_headers, request_with_retry
+from utils.http_client import describe_request_error, envio_auth_headers, request_with_retry
 from utils.subscriber.stream import EventStream
 
 CHAIN_METADATA_QUERY = "{ chain_metadata { chain_id latest_processed_block block_height } }"
@@ -38,12 +38,23 @@ class ChainHead:
 GraphQLPost = Callable[[str, dict[str, Any]], dict[str, Any]]
 
 
-def http_poster(url: str, timeout: int = 30) -> GraphQLPost:
+def http_poster(
+    url: str, timeout: int = 30, retries: int | None = None, backoff_factor: float | None = None
+) -> GraphQLPost:
     """Return a GraphQL POST function bound to ``url`` with retries on transient errors.
 
     Requests go through one persistent ``requests.Session`` per calling thread, so
     every stream's reconcile cycle reuses pooled TCP/TLS connections without
     sharing a session across threads.
+
+    Args:
+        url: The Envio GraphQL endpoint.
+        timeout: Per-attempt timeout in seconds.
+        retries: Retry attempts. Defaults to the shared HTTP budget. Scheduled
+            monitors pass ``envio_retry_options()`` to outlast Envio rate limiting;
+            the subscriber keeps the short default so a throttled reconcile cycle
+            ends well inside its watchdog deadline and the next cycle retries.
+        backoff_factor: Multiplier for exponential backoff. Defaults as ``retries``.
     """
     local = threading.local()
 
@@ -60,10 +71,13 @@ def http_poster(url: str, timeout: int = 30) -> GraphQLPost:
                 session=session,
                 headers=envio_auth_headers(),
                 json={"query": query, "variables": variables},
+                retries=retries,
+                backoff_factor=backoff_factor,
             )
             return response.json()
         except (requests.RequestException, ValueError) as exc:
-            raise EnvioQueryError(f"GraphQL request failed: {exc}") from exc
+            # The description leaves the endpoint URL out of the alerts built from it.
+            raise EnvioQueryError(f"GraphQL request failed: {describe_request_error(exc)}") from exc
 
     return post
 

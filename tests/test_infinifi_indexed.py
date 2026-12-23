@@ -75,7 +75,7 @@ def test_range_before_the_index_is_reported_and_clamped(monkeypatch) -> None:
 
 def test_fetch_waits_for_envio_to_reach_the_block(monkeypatch) -> None:
     monkeypatch.setenv("ENVIO_GRAPHQL_URL", "https://envio.example/v1/graphql")
-    monkeypatch.setattr(indexed, "http_poster", lambda _url: object())
+    monkeypatch.setattr(indexed, "http_poster", lambda _url, **_retry: object())
     monkeypatch.setattr(indexed, "fetch_chain_heads", lambda _post: {1: SimpleNamespace(latest_processed_block=199)})
     with pytest.raises(indexed.EnvioQueryError, match="block 200"):
         indexed.fetch_indexed_rows({LOCKING_CONTROLLER}, 150, 200)
