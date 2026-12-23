@@ -3,7 +3,7 @@
 The adapter's ``burnShares(marketId)`` is the V2 equivalent of a V1
 ``submitMarketRemoval``: once executed it zeroes the adapter's supply shares in
 that market, so ``realAssets`` drops and the vault takes the loss. It is
-timelocked on the adapter itself, which the Morpho GraphQL API does not expose.
+timelocked on the adapter itself, which the Morpho API does not expose.
 
 Only batched ``eth_call`` reads are used (never ``eth_getLogs``):
 
@@ -31,9 +31,9 @@ from typing import Any, List
 from web3 import Web3
 
 from protocols.morpho._alerts import VaultDiff, due_loss_notice
+from protocols.morpho._market_data import fetch_market_metadata
 from protocols.morpho._shared import (
     MORPHO_BLUE_ABI_PATH,
-    fetch_market_metadata,
     format_amount_at_risk,
     format_countdown,
     format_timelock,

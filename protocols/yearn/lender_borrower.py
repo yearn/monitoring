@@ -38,8 +38,6 @@ MORPHO_TARGET_UTILIZATION_WAD = 9 * WAD // 10
 MORPHO_CURVE_STEEPNESS_WAD = 4 * WAD
 MORPHO_MIN_RATE_AT_TARGET = (WAD // 1_000) // MORPHO_SECONDS_PER_YEAR
 MORPHO_MAX_RATE_AT_TARGET = (2 * WAD) // MORPHO_SECONDS_PER_YEAR
-VIRTUAL_SHARES = 10**6
-VIRTUAL_ASSETS = 1
 
 YEARN_APR_ORACLE = "0x1981AD9F44F2EA9aDd2dC4AD7D075c102C70aF92"
 RATE_STATE_NAMESPACE = "yearn_lender_borrower_rates"
@@ -334,42 +332,6 @@ def validate_borrow_price_round(round_data: RoundData, now: int, max_age_seconds
     age = now - round_data.updated_at
     if age > max_age_seconds:
         raise ValueError(f"Borrow-token USD oracle is stale: age={age}s maximum={max_age_seconds}s")
-
-
-def taylor_compounded(rate_per_second_wad: int, elapsed_seconds: int) -> int:
-    """Reproduce Morpho's three-term compounded-interest approximation."""
-    first_term = rate_per_second_wad * elapsed_seconds
-    second_term = first_term * first_term // (2 * WAD)
-    third_term = second_term * first_term // (3 * WAD)
-    return first_term + second_term + third_term
-
-
-def accrue_market(market: tuple[int, int, int, int, int, int], rate_per_second_wad: int, now: int) -> tuple[int, ...]:
-    """Return Morpho market balances after expected interest accrual."""
-    total_supply_assets, total_supply_shares, total_borrow_assets, total_borrow_shares, last_update, fee = market
-    elapsed = max(0, now - last_update)
-    if elapsed == 0 or total_borrow_assets == 0:
-        return market
-
-    interest = total_borrow_assets * taylor_compounded(rate_per_second_wad, elapsed) // WAD
-    total_borrow_assets += interest
-    total_supply_assets += interest
-
-    if fee:
-        fee_amount = interest * fee // WAD
-        fee_shares = (
-            fee_amount * (total_supply_shares + VIRTUAL_SHARES) // (total_supply_assets - fee_amount + VIRTUAL_ASSETS)
-        )
-        total_supply_shares += fee_shares
-
-    return (
-        total_supply_assets,
-        total_supply_shares,
-        total_borrow_assets,
-        total_borrow_shares,
-        last_update,
-        fee,
-    )
 
 
 def prune_rate_samples(samples: list[RateSample], now: int, window_hours: int) -> list[RateSample]:

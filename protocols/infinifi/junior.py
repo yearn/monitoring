@@ -17,6 +17,8 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
+from eth_abi import decode
+from eth_abi.exceptions import DecodingError
 from eth_utils import to_checksum_address
 from web3.exceptions import BadFunctionCallOutput, ContractLogicError
 
@@ -26,6 +28,7 @@ from protocols.infinifi.common import (
     MATURITY_FARM_TYPE,
     UNWINDING_MODULE,
     USD_STABLE_SYMBOLS,
+    batch_call,
     event,
     indexed_event_start_block,
     live_event_cutover_block,
@@ -49,6 +52,7 @@ from utils.cache import (
 from utils.chains import Chain
 from utils.formatting import address_link
 from utils.logger import get_logger
+from utils.multicall import try_aggregate
 from utils.telegram import send_error_message
 from utils.web3_wrapper import ChainManager, Web3Client
 
@@ -375,13 +379,17 @@ def indexed_unwind_log(row: dict) -> dict:
     return {"event": name, "args": args}
 
 
-def read_junior_total(client: Web3Client, block_number: int) -> int:
-    """Return all locked and unwinding iUSD at a single block."""
+def read_junior_totals(client: Web3Client, block_number: int) -> tuple[int, int]:
+    """Return locked iUSD and unwinding iUSD at a single block, in one batch."""
     locking = client.get_contract(LOCKING_CONTROLLER, _LOCK_ABI).functions
     unwinding = client.get_contract(UNWINDING_MODULE, _UNWIND_ABI).functions
-    return int(locking.globalReceiptToken().call(block_identifier=block_number)) + int(
-        unwinding.totalReceiptTokens().call(block_identifier=block_number)
-    )
+    locked, unwound = batch_call(client, [locking.globalReceiptToken(), unwinding.totalReceiptTokens()], block_number)
+    return int(locked), int(unwound)
+
+
+def read_junior_total(client: Web3Client, block_number: int) -> int:
+    """Return all locked and unwinding iUSD at a single block."""
+    return sum(read_junior_totals(client, block_number))
 
 
 def wave_message(waved: int, junior_wei: int) -> str:
@@ -419,16 +427,6 @@ def live_unwind_message(client: Web3Client, event_row: dict, log: dict) -> str |
     return None
 
 
-def _batch_call(client: Web3Client, functions: list, block_number: int) -> list:
-    """Read contract calls at one block in a single JSON-RPC batch."""
-    if not functions:
-        return []
-    with client.batch_requests() as batch:
-        for fn in functions:
-            batch.add(fn.call(block_identifier=block_number))
-        return list(client.execute_batch(batch))
-
-
 def read_buckets(client: Web3Client, block_number: int) -> dict[int, int]:
     """Read each enabled lock bucket's receipt-token balance.
 
@@ -443,7 +441,7 @@ def read_buckets(client: Web3Client, block_number: int) -> dict[int, int]:
     weeks = list(locking.functions.getEnabledBuckets().call(block_identifier=block_number))
     if not weeks:
         return {}
-    rows = _batch_call(client, [locking.functions.buckets(week) for week in weeks], block_number)
+    rows = batch_call(client, [locking.functions.buckets(week) for week in weeks], block_number)
     return {int(week): int(row[1]) for week, row in zip(weeks, rows, strict=True)}
 
 
@@ -462,7 +460,7 @@ def read_balances(client: Web3Client, positions: dict[str, Position], block_numb
     if not items:
         return {}
     module = client.get_contract(UNWINDING_MODULE, _UNWIND_ABI)
-    raw = _batch_call(
+    raw = batch_call(
         client,
         [module.functions.balanceOf(position.user, position.start) for _key, position in items],
         block_number,
@@ -470,12 +468,38 @@ def read_balances(client: Web3Client, positions: dict[str, Position], block_numb
     return {key: int(value) for (key, _position), value in zip(items, raw, strict=True)}
 
 
-def _escrow_addresses(client: Web3Client, contracts: list, block_number: int) -> list[str | None]:
-    """Return each farm's escrow, or None when ``escrow()`` reverts."""
+def _decode_escrow(data: bytes | None) -> str | None:
+    """Decode one ``escrow()`` result the way web3 decodes the single call.
+
+    Args:
+        data: Raw return data, or None when the call reverted.
+
+    Returns:
+        The escrow address. None when the call reverted or the data is not an
+        ABI-encoded address, which web3 reports as ``BadFunctionCallOutput``.
+    """
+    if data is None:
+        return None
     try:
-        raw = _batch_call(client, [contract.functions.escrow() for contract in contracts], block_number)
-        return [to_checksum_address(value) for value in raw]
+        (escrow,) = decode(["address"], data)
+    except DecodingError:
+        return None
+    return to_checksum_address(escrow)
+
+
+def _escrow_addresses(client: Web3Client, contracts: list, block_number: int) -> list[str | None]:
+    """Return each farm's escrow, or None when ``escrow()`` reverts.
+
+    Most maturity farms have no escrow, and a JSON-RPC batch fails as a whole on
+    the first revert, so every farm is probed in one Multicall3 read instead.
+    """
+    try:
+        raw = try_aggregate(
+            client, [(contract.address, contract.encode_abi("escrow")) for contract in contracts], block_number
+        )
+        return [_decode_escrow(data) for data in raw]
     except Exception as batch_error:
+        logger.warning("Escrow multicall failed (%s); reading farms one by one", batch_error)
         found: list[str | None] = []
         for contract in contracts:
             try:
@@ -496,6 +520,47 @@ def _asset_usd(client: Web3Client, farm_contract: Any, block_number: int) -> Dec
     decimals = int(token.decimals().call(block_identifier=block_number))
     raw = int(farm_contract.functions.assets().call(block_identifier=block_number))
     return token_amount(raw, decimals)
+
+
+def _asset_books(client: Web3Client, contracts: list, block_number: int) -> list[Decimal | Exception]:
+    """Return each farm's booked assets in dollars, or the error that kept it from being read.
+
+    Two batches cover every farm. When either fails, each farm is read on its own,
+    so one unreadable farm cannot hide the others.
+    """
+    try:
+        raw = batch_call(
+            client,
+            [fn for contract in contracts for fn in (contract.functions.assetToken(), contract.functions.assets())],
+            block_number,
+        )
+        assets, amounts = raw[0::2], raw[1::2]
+        unique = list(dict.fromkeys(assets))
+        tokens = [client.get_contract(asset, _ERC20_ABI).functions for asset in unique]
+        metadata = batch_call(
+            client, [fn for token in tokens for fn in (token.symbol(), token.decimals())], block_number
+        )
+    except Exception as batch_error:
+        logger.warning("Maturity farm batch failed (%s); reading farms one by one", batch_error)
+        found: list[Decimal | Exception] = []
+        for contract in contracts:
+            try:
+                found.append(_asset_usd(client, contract, block_number))
+            except Exception as error:
+                found.append(error)
+        return found
+    tokens_by_asset = {
+        asset: (str(symbol), int(decimals))
+        for asset, symbol, decimals in zip(unique, metadata[0::2], metadata[1::2], strict=True)
+    }
+    books: list[Decimal | Exception] = []
+    for asset, amount in zip(assets, amounts, strict=True):
+        symbol, decimals = tokens_by_asset[asset]
+        if symbol in USD_STABLE_SYMBOLS:
+            books.append(token_amount(int(amount), decimals))
+        else:
+            books.append(ValueError(f"Farm asset {symbol} ({asset}) is not a known USD stable"))
+    return books
 
 
 def read_books(client: Web3Client, block_number: int) -> tuple[list[EscrowBook], Decimal]:
@@ -519,14 +584,13 @@ def read_books(client: Web3Client, block_number: int) -> tuple[list[EscrowBook],
     escrows = _escrow_addresses(client, contracts, block_number)
     books: list[EscrowBook] = []
     secondary = Decimal(0)
-    for farm, farm_contract, escrow in zip(farms, contracts, escrows, strict=True):
-        try:
-            book = _asset_usd(client, farm_contract, block_number)
-        except Exception as error:
+    values = _asset_books(client, contracts, block_number)
+    for farm, escrow, book in zip(farms, escrows, values, strict=True):
+        if isinstance(book, Exception):
             if escrow is None:
-                logger.warning("Skipping maturity farm %s: %s", farm, error)
+                logger.warning("Skipping maturity farm %s: %s", farm, book)
                 continue
-            raise
+            raise book
         if escrow is None:
             secondary += book
         elif book > 0:
@@ -715,9 +779,9 @@ def main() -> None:
         floor_wei = locked_floor(buckets, FLOOR_HORIZON_WEEKS) + unwinding_floor(
             state.positions, balances, current, FLOOR_HORIZON_WEEKS
         )
-        junior_wei = read_junior_total(client, block_number)
-        unwinding = client.get_contract(UNWINDING_MODULE, _UNWIND_ABI).functions.totalReceiptTokens()
-        untracked_wei = max(0, int(unwinding.call(block_identifier=block_number)) - sum(balances.values()))
+        locked_wei, unwinding_wei = read_junior_totals(client, block_number)
+        junior_wei = locked_wei + unwinding_wei
+        untracked_wei = max(0, unwinding_wei - sum(balances.values()))
         books, secondary = read_books(client, block_number)
         logger.info(
             "Junior floor %s, junior %s, %s open unwinds, %s unwinding untracked, RWA book %s",

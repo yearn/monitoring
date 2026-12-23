@@ -16,6 +16,7 @@ from protocols.infinifi.l2_vaults import (
     inflate_message,
     stale_message,
 )
+from tests.infinifi_fakes import use_batches
 from utils.chains import Chain
 
 VAULT = "0x4197F2ADFCe9fDeB36B02e96737Ddf646C841e45"
@@ -359,6 +360,7 @@ class TestMain(unittest.TestCase):
     def test_reads_only_mainnet_at_a_finalized_block(self, http_request: MagicMock, get_client: MagicMock) -> None:
         client = get_client.return_value
         client.eth.get_block.return_value = {"number": BLOCK}
+        use_batches(client)
         functions = client.get_contract.return_value.functions
         functions.getVaultChainIds.return_value.call.return_value = [143]
         functions.getVault.return_value.call.return_value = VAULT
@@ -395,6 +397,7 @@ class TestMain(unittest.TestCase):
 class TestFetchReports(unittest.TestCase):
     def test_reads_every_hub_chain_at_the_same_block(self) -> None:
         client = MagicMock()
+        use_batches(client)
         functions = client.get_contract.return_value.functions
         functions.getVaultChainIds.return_value.call.return_value = [8453]
         functions.getVault.return_value.call.return_value = VAULT.lower()
@@ -406,6 +409,8 @@ class TestFetchReports(unittest.TestCase):
         functions.getVaultChainIds.return_value.call.assert_called_once_with(block_identifier=BLOCK)
         functions.getVault.return_value.call.assert_called_once_with(block_identifier=BLOCK)
         functions.portalAssetsReport.return_value.call.assert_called_once_with(block_identifier=BLOCK)
+        # One batch for the vault addresses, one for their reports.
+        self.assertEqual(client.execute_batch.call_count, 2)
 
 
 class TestFetchUpdates(unittest.TestCase):

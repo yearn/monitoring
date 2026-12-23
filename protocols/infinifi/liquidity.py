@@ -24,6 +24,7 @@ from protocols.infinifi.common import (
     LOCKING_CONTROLLER,
     UNWINDING_MODULE,
     USD_STABLE_SYMBOLS,
+    batch_call,
     token_amount,
     usd,
     view,
@@ -92,16 +93,6 @@ class LiquidSnapshot:
         return self.liquidity_usd / self.free_supply_usd
 
 
-def _batch_call(client: Web3Client, functions: list, block_number: int) -> list:
-    """Read contract calls at one block in a single JSON-RPC batch."""
-    if not functions:
-        return []
-    with client.batch_requests() as batch:
-        for fn in functions:
-            batch.add(fn.call(block_identifier=block_number))
-        return list(client.execute_batch(batch))
-
-
 def _liquidity_by_farm(
     client: Web3Client, farms: list[str], contracts: list, block_number: int
 ) -> dict[str, int | None]:
@@ -111,7 +102,7 @@ def _liquidity_by_farm(
     """
     calls = [contract.functions.liquidity() for contract in contracts]
     try:
-        raw = _batch_call(client, calls, block_number)
+        raw = batch_call(client, calls, block_number)
         return {farm: int(value) for farm, value in zip(farms, raw, strict=True)}
     except _CALL_REVERT:
         pass
@@ -140,7 +131,20 @@ def fetch_liquid_snapshot(client: Web3Client, block_number: int) -> LiquidSnapsh
         so one unknown asset cannot hide the other farms' withdrawable liquidity.
     """
     registry = client.get_contract(FARM_REGISTRY, _REGISTRY_ABI)
-    farms = list(registry.functions.getTypeFarms(LIQUID_FARM_TYPE).call(block_identifier=block_number))
+    iusd = client.get_contract(IUSD, _ERC20_ABI)
+    accounting = client.get_contract(ACCOUNTING, _ACCOUNTING_ABI)
+    raw_farms, supply, locked, unwinding, tvl = batch_call(
+        client,
+        [
+            registry.functions.getTypeFarms(LIQUID_FARM_TYPE),
+            iusd.functions.totalSupply(),
+            iusd.functions.balanceOf(LOCKING_CONTROLLER),
+            iusd.functions.balanceOf(UNWINDING_MODULE),
+            accounting.functions.totalAssetsValue(),
+        ],
+        block_number,
+    )
+    farms = list(raw_farms)
     contracts = [client.get_contract(farm, _FARM_ABI) for farm in farms]
     raw_liquidity = _liquidity_by_farm(client, farms, contracts, block_number)
     liquidity = Decimal(0)
@@ -154,11 +158,11 @@ def fetch_liquid_snapshot(client: Web3Client, block_number: int) -> LiquidSnapsh
         if raw is not None and raw > 0
     ]
     if readable:
-        assets = _batch_call(
+        assets = batch_call(
             client, [contract.functions.assetToken() for _farm, contract, _raw in readable], block_number
         )
         tokens = [client.get_contract(asset, _ERC20_ABI) for asset in assets]
-        symbols = _batch_call(client, [token.functions.symbol() for token in tokens], block_number)
+        symbols = batch_call(client, [token.functions.symbol() for token in tokens], block_number)
         priced = [
             (farm, raw, asset, token)
             for (farm, _contract, raw), asset, token, symbol in zip(readable, assets, tokens, symbols, strict=True)
@@ -168,24 +172,12 @@ def fetch_liquid_snapshot(client: Web3Client, block_number: int) -> LiquidSnapsh
             if str(symbol) not in USD_STABLE_SYMBOLS:
                 unpriced.append(f"{symbol} farm {farm} asset {asset}")
         if priced:
-            decimals = _batch_call(
+            decimals = batch_call(
                 client, [token.functions.decimals() for _farm, _raw, _asset, token in priced], block_number
             )
             for (_farm, raw, _asset, _token), places in zip(priced, decimals, strict=True):
                 liquidity += token_amount(int(raw), int(places))
 
-    iusd = client.get_contract(IUSD, _ERC20_ABI)
-    accounting = client.get_contract(ACCOUNTING, _ACCOUNTING_ABI)
-    supply, locked, unwinding, tvl = _batch_call(
-        client,
-        [
-            iusd.functions.totalSupply(),
-            iusd.functions.balanceOf(LOCKING_CONTROLLER),
-            iusd.functions.balanceOf(UNWINDING_MODULE),
-            accounting.functions.totalAssetsValue(),
-        ],
-        block_number,
-    )
     return LiquidSnapshot(
         liquidity_usd=liquidity,
         free_supply_usd=token_amount(int(supply) - int(locked) - int(unwinding), 18),

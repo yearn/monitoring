@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from decimal import Decimal
 
-from protocols.infinifi.common import REDEEM_CONTROLLER, token_amount, usd, view
+from protocols.infinifi.common import REDEEM_CONTROLLER, batch_call, token_amount, usd, view
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.cache import (
     HOURLY_CACHE_STALE_AFTER_SECONDS,
@@ -44,19 +44,22 @@ class RedemptionQueue:
 def fetch_redemption_queue(client: Web3Client, block_number: int) -> RedemptionQueue:
     """Read the redemption queue and convert unfunded iUSD to collateral at the same block."""
     redeem = client.get_contract(REDEEM_CONTROLLER, _ABI).functions
-    asset = redeem.assetToken().call(block_identifier=block_number)
-    decimals = int(
-        client.get_contract(asset, [view("decimals", ["uint8"])])
-        .functions.decimals()
-        .call(block_identifier=block_number)
+    asset, enqueued_raw, length, pending_claims = batch_call(
+        client,
+        [redeem.assetToken(), redeem.totalEnqueuedRedemptions(), redeem.queueLength(), redeem.totalPendingClaims()],
+        block_number,
     )
-    enqueued = int(redeem.totalEnqueuedRedemptions().call(block_identifier=block_number))
+    enqueued = int(enqueued_raw)
+    token = client.get_contract(asset, [view("decimals", ["uint8"])]).functions
+    # The conversion depends on the enqueued amount, so it rides with the decimals read.
+    conversion = [redeem.receiptToAsset(enqueued)] if enqueued else []
+    decimals, *unfunded = batch_call(client, [token.decimals(), *conversion], block_number)
     return RedemptionQueue(
-        int(redeem.queueLength().call(block_identifier=block_number)),
-        int(redeem.totalPendingClaims().call(block_identifier=block_number)),
+        int(length),
+        int(pending_claims),
         enqueued,
-        decimals,
-        int(redeem.receiptToAsset(enqueued).call(block_identifier=block_number)) if enqueued else 0,
+        int(decimals),
+        int(unfunded[0]) if unfunded else 0,
     )
 
 

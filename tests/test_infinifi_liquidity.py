@@ -7,6 +7,7 @@ import pytest
 from protocols.infinifi import liquidity, redemptions
 from protocols.infinifi import main as infinifi
 from protocols.infinifi.liquidity import LiquidSnapshot, check_liquid_coverage
+from tests.infinifi_fakes import use_batches
 from utils.alert import AlertSeverity
 from utils.cache import HOURLY_CACHE_STALE_AFTER_SECONDS
 
@@ -252,21 +253,9 @@ def test_unpriced_farm_keeps_known_liquidity_and_does_not_dispatch(
             calls.functions.totalAssetsValue.return_value.call.return_value = 100_000_000 * 10**18
         return calls
 
-    class _Batch:
-        def __enter__(self) -> "_Batch":
-            self.items: list[object] = []
-            return self
-
-        def __exit__(self, *_args: object) -> bool:
-            return False
-
-        def add(self, payload: object) -> None:
-            self.items.append(payload)
-
     client = MagicMock()
     client.get_contract.side_effect = contract
-    client.batch_requests.side_effect = lambda: _Batch()
-    client.execute_batch.side_effect = lambda batch: batch.items
+    use_batches(client)
     snapshot = liquidity.fetch_liquid_snapshot(client, 10)
 
     assert snapshot.liquidity_usd == Decimal(1_000_000)

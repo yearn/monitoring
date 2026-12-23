@@ -535,7 +535,7 @@ def test_shadow_requests_are_delivered_in_order_and_failures_retried(tmp_path: P
     async def scenario() -> None:
         task = asyncio.create_task(consumer.run())
         deadline = time.monotonic() + 5
-        while len(sent) < 2 and time.monotonic() < deadline:
+        while (len(sent) < 2 or store.pending_alerts()) and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

@@ -110,7 +110,6 @@ MARKETS_RISK_2 = {
         "0x6a7e36eb088bd501d73f7ab4c5b8671358559341a78ce521c9e499dc0bc642b9",  # LBTC/PYUSD -> lltv 86%, oracle: Redstone LBTC_FUNDAMENTAL, chainlink BTC/USD and Chainlink PYUSD/USD.
         "0x85d59152eeeab7ca024804895b358868d8dd1e134171be400d7792d5604a212c",  # weETH/PYUSD -> lltv 86%, oracle: chainlink weETH/ETH and chainlink ETH/USD and Chainlink PYUSD/USD.
         "0x90ef0c5a0dc7c4de4ad4585002d44e9d411d212d2f6258e94948beecf8b4c0d5",  # sUSDe/PYUSD -> lltv 91.5%, oracle: sUSDe ERC4626 vault, chainlink USDe/USD and Chainlink PYUSD/USD.
-        "0x22fe4c688161863c73571a2b8db65cc11a4a6bceee4f0dea4aa83e4b784f1bd9",  # PT-sUSDS-26NOV2026/USDC -> lltv 91.5%, oracle: MetaOracleDeviationTimelock (Steakhouse) — primary MorphoChainlinkOracleV2 Ojo PT Feed (Pendle Chainlink-compatible, 900s AMM TWAP); backup MorphoChainlinkOracleV2 Ojo PT Feed + Chainlink USDS/USD + Morpho dummy quote (USDC = $1). Both legs read the same Ojo PT feed https://etherscan.io/address/0x16bDf4c1A1fbD0D3a181dCee4141BB106e22B002, so the deviation check moves in lockstep with a manipulated PT price instead of catching it.
         "0xd8a8e6667f58aa9229e8979bd619742b1660ee856c200a93e407dbccb7222323",  # cbBTC/PYUSD -> lltv 86%, oracle: chainlink cbBTC/USD and Chainlink PYUSD/USD.
         "0x6d2fba32b8649d92432d036c16aa80779034b7469b63abc259b17678857f31c2",  # wstETH/USDC -> lltv 86%, oracle: MorphoChainlinkOracleV2 —  Api3 wstETH/USD + Api3 USDC/USD.
         "0xba3ba077d9c838696b76e29a394ae9f0d1517a372e30fd9a0fc19c516fb4c5a7",  # cbBTC/USDC -> lltv 86%, oracle: MorphoChainlinkOracleV2, Api3 cbBTC/USD + Api3 USDC/USD.
@@ -134,6 +133,7 @@ MARKETS_RISK_2 = {
         "0x30767836635facec1282e6ef4a5981406ed4e72727b3a63a3a72c74e8279a8d7",  # LBTC/cbBTC -> lltv 94.5%, oracle: RedStone Price Feed for LBTC_FUNDAMENTAL: https://app.redstone.finance/app/feeds/base/lbtc_fundamental/
         "0x0b2df036bb06b49d893a8f5578cb5a31619f46d7a79cbf11783838204cfdf9e3",  # YFI/USDC -> lltv 77%, oracle: Chainlink YFI/USD and Chainlink USDC/USD.
         "0x0ca10126f6c94cbd9cf0a48cc9516ae5e3dec5aa68303e6d988ee37c5149bf0d",  # cbETH/USDC -> lltv 77%, oracle: MorphoChainlinkOracleV2 Chainlink cbETH/USD; no quote feed (USDC = $1).
+        "0x7d3f751bf7006ac705a32784935410ccd661f1c92a96b67df51107fc4ca56755",  # VVV/USDC -> lltv 62.5%, oracle: MorphoChainlinkOracleV2 — Chainlink VVV/USD and Chainlink USDC/USD.
     ],
     Chain.KATANA: [
         "0xfe6cb1b88d8830a884f2459962f4b96ae6e38416af086b8ae49f5d0f7f9fc0cd",  # POL/vbUSDC -> lltv 77%, oracle: Chainlink POL/USD and Chainlink USDC/USD
@@ -177,11 +177,9 @@ MARKETS_RISK_3 = {
         "0x7a7018e22a8bb2d08112eae9391e09f065a8ae7ae502c1c23dc96c21411a6efd",  # EIGEN/USDC -> lltv 77%, oracle: Redstone EIGEN/USD. USD = USDC.
         "0xce68c7aa336675e42bbc8eaa8b5ecc7ebd816bf8625b5316330c6ac2dabc4cf2",  # SolvBTC/BTC -> lltv 94.5%, oracle: upgradeable MetaOracleDeviationTimelock with prime oracle morpho oracle with 1:1 hardcoded rate. same assets
         "0xbbf7ce1b40d32d3e3048f5cf27eeaa6de8cb27b80194690aab191a63381d8c99",  # siUSD/USDC -> lltv 91.5%, oracle: infinity accouting contract provides the price iUSD, vault rate siUSD to iUSD. usdc = 1 using dummy oracle.
-        "0xdc113d1b16fb070de093b7e7beac43c02022d52dd04181cf59312417338a280d",  # PT-siUSD-22OCT2026/USDC -> lltv 86%, oracle: MorphoChainlinkOracleV2 — wrapper over PendleSparkLinearDiscountOracle 15%/yr, no AMM TWAP. Answer = linear * min(SY.exchangeRate(), YT.pyIndexStored()) / YT.pyIndexStored(), so a siUSD loss below the saved index scales the price down and yield above the index is ignored. InfiniFi RT (baseFeedTwo) and dummy USDC (quote, $1).
-        "0x0c93c623fd2a78a2ffa36b019f74c400c3f3d81fcb22851c88e0c96e510f9689",  # PT-siUSD-7JAN2027/USDC -> lltv 86%, oracle: same stack as PT-siUSD-22OCT2026. Different PT and YT, same SY, same 15%/yr linear discount, InfiniFi RT and dummy USDC.
+        "0x0c93c623fd2a78a2ffa36b019f74c400c3f3d81fcb22851c88e0c96e510f9689",  # PT-siUSD-7JAN2027/USDC -> lltv 86%, oracle: MorphoChainlinkOracleV2 — wrapper over PendleSparkLinearDiscountOracle 15%/yr, no AMM TWAP. Answer = linear * min(SY.exchangeRate(), YT.pyIndexStored()) / YT.pyIndexStored(), so a siUSD loss below the saved index scales the price down and yield above the index is ignored. InfiniFi RT (baseFeedTwo) and dummy USDC (quote, $1).
         "0xe3df58f9d3011b7481ff36b939fa5f8da642f34ea5792d25d3958dbf1efa26d7",  # USD3/USDC -> lltv 91.5%, oracle: MorphoChainlinkOracleV2, USD3 ERC4626 vault rate (underlying USDC). No price feeds; USDC = $1.
         "0xd10718e2454aab539f7b128f46fd4248347bf3da0b360f5e5496709b29d3a4b3",  # USD3/USDT -> lltv 91.5%, oracle: MorphoChainlinkOracleV2 — USD3 ERC4626 vault rate (underlying USDC) + Chainlink USDC/USD; quote Chainlink USDT/USD.
-        "0xf8c5aa31ea6b2a068a9eddb46dd110cae57bf0f12be9583a3f9a818effecba89",  # PT-USD3-17DEC2026/USDC -> lltv 86%, oracle: MorphoChainlinkOracleV2, PendleLinearDiscountOracleWrapper over a linear discount PT feed for PT-USD3, no AMM TWAP. No quote feed (USDC = $1). Discount 30% per year.
     ],
     Chain.BASE: [
         "0x4944a1169bc07b441473b830308ffe5bb535c10a9f824e33988b60738120c48e",  # LBTC/cbBTC -> lltv 91.5%, oracle: Custom moonwell oracle. Base feed is fetched from upgradeable oracle which uses 2 oracles. Primary oracle is redstone oracle, if the price changes more than 2% than it uses fallback oracle chainlink oracle. Chainlink didn't have an exchange rate feed. Redstone was the only provider for the LBTC reserves.
@@ -193,10 +191,8 @@ MARKETS_RISK_3 = {
         "0x0103cbcd14c690f68a91ec7c84607153311e9954c94ac6eac06c9462db3fabb6",  # rETH/EURC -> lltv 94.5%, oracle: Chainlink rETH/ETH, high risk oracle
         "0x73527ddd796e6d4f48387adaae36f6f3d49d606d7f2a15eb0c931416a58875d8",  # cbDOGE/USDC -> lltv 62.5%, oracle: Chainlink DOGE/USD
         "0x6b18063dad27c7493f47350f7c066f430e004feb78d00e9b1d46d6b5098fee92",  # VVV/USDC -> lltv 77%, oracle: MorphoChainlinkOracleV2 — Chainlink VVV/USD (OCR2); no quote feed (USDC = $1).
-        "0x7d3f751bf7006ac705a32784935410ccd661f1c92a96b67df51107fc4ca56755",  # VVV/USDC -> lltv 62.5%, oracle: MorphoChainlinkOracleV2 — Chainlink VVV/USD and Chainlink USDC/USD.
     ],
     Chain.KATANA: [
-        "0xd8a93a4cd16f843c385391e208a9a9f2fd75aedfcca05e4810e5fbfcaa6baec6",  # wsrUSD/vbUSDC -> lltv 91.5%, oracle: API3 wsrUSD/rUSD Exchange Rate, rUSD = vbUSDC.
         "0xf7fc5cc82200ddf8f23188ddbd6727eda2c8bc41863e91fb767bbc6e4f71890e",  # siUSD/vbUSDC -> lltv 86%, oracle: MorphoChainlinkOracleV2, Chainlink SIUSD/USD; no quote feed (vbUSDC = USD).
         "0xc715b319c48d69c9b176297a1ae175d61e4facb4e9a2c00ffd00026c5a54a5da",  # PT-siUSD-7JAN2027-(ETH)/vbUSDC -> lltv 86%, oracle: MorphoChainlinkOracleV2 — linear discount feed (15%/yr to 1 at 7 Jan 2027, no AMM TWAP, no InfiniFi exchange rate). No quote feed (vbUSDC = $1). Bridged Ethereum PT. A siUSD loss does not scale this price down, unlike the mainnet PT-siUSD oracle.
         "0xea8f588be62079a1ad874bf7c7217166b323e0fe8ea3e59b584430ed1b859ace",  # stcUSD/vbUSDC -> lltv 86%, oracle: MorphoChainlinkOracleV2, Chainlink STCAPUSD/CAPUSD exchange rate, Chainlink CAPUSD/USD and Chainlink USDC/USD.
@@ -303,6 +299,10 @@ LIQUIDITY_THRESHOLD = 0.02
 # market, so it cannot walk the whole withdraw queue like V1.
 V2_LIQUIDITY_THRESHOLD = 0.02
 MIN_VAULT_ASSETS_USD = 10_000
+# Bad debt is only calculated for markets where a vault's own position is worth at
+# least this much, since each market costs API requests. The vault cannot lose more
+# than its position, whatever the size of the market.
+MIN_BAD_DEBT_POSITION_USD = 100
 
 
 def get_market_allocation_threshold(market_risk_level: int, vault_risk_level: int) -> float:
@@ -340,12 +340,15 @@ def assess_exposure(
     market_risk_level: int,
     vault_risk_level: int,
     *,
-    bad_debt_usd: float = 0,
-    borrow_assets_usd: float = 0,
+    bad_debt: float = 0,
+    borrow_assets: float = 0,
 ) -> ExposureAssessment:
-    """Apply common allocation, weighted-risk, and bad-debt policy."""
+    """Apply common allocation, weighted-risk, and bad-debt policy.
+
+    ``bad_debt`` and ``borrow_assets`` only need to share a unit.
+    """
     allocation_ratio = min(max(allocation_ratio, 0), 1.0)
-    bad_debt_ratio = calculate_bad_debt_ratio(bad_debt_usd, borrow_assets_usd)
+    bad_debt_ratio = calculate_bad_debt_ratio(bad_debt, borrow_assets)
     return ExposureAssessment(
         allocation_ratio=allocation_ratio,
         market_risk_level=market_risk_level,
@@ -355,14 +358,14 @@ def assess_exposure(
     )
 
 
-def calculate_bad_debt_ratio(bad_debt_usd: float, borrow_assets_usd: float) -> float:
+def calculate_bad_debt_ratio(bad_debt: float, borrow_assets: float) -> float:
     """Return bad debt as a share of borrowed assets, or zero without borrows."""
-    return bad_debt_usd / borrow_assets_usd if borrow_assets_usd > 0 else 0
+    return bad_debt / borrow_assets if borrow_assets > 0 else 0
 
 
-def is_bad_debt_excessive(bad_debt_usd: float, borrow_assets_usd: float) -> bool:
+def is_bad_debt_excessive(bad_debt: float, borrow_assets: float) -> bool:
     """Return whether a market exceeds the common bad-debt alert threshold."""
-    return calculate_bad_debt_ratio(bad_debt_usd, borrow_assets_usd) > BAD_DEBT_RATIO
+    return calculate_bad_debt_ratio(bad_debt, borrow_assets) > BAD_DEBT_RATIO
 
 
 def is_low_liquidity(

@@ -57,7 +57,6 @@ ABI_ERC20_BALANCE = [
 
 # --- Thresholds ---
 TVL_CHANGE_THRESHOLD = 0.15  # 15% TVL change alert
-WITHDRAWAL_QUEUE_THRESHOLD = 0.80  # 80% of liquid funds
 WITHDRAWAL_QUEUE_TVL_THRESHOLD = 0.01  # 1% of TVL
 
 

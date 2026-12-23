@@ -208,7 +208,6 @@ def test_skipped_floor_alert_does_not_block_exit_alerts(monkeypatch: pytest.Monk
     order: list[str] = []
     client = MagicMock()
     client.eth.get_block.return_value = {"number": 100, "timestamp": SUNDAY}
-    client.get_contract.return_value.functions.totalReceiptTokens.return_value.call.return_value = 0
     monkeypatch.setenv("INFINIFI_LIVE_DELIVERY", "shadow")
     monkeypatch.setattr("protocols.infinifi.junior.ChainManager.get_client", lambda _chain: client)
     monkeypatch.setattr(
@@ -218,7 +217,7 @@ def test_skipped_floor_alert_does_not_block_exit_alerts(monkeypatch: pytest.Monk
     monkeypatch.setattr("protocols.infinifi.junior.sync_positions", lambda _client, _state, _block: [])
     monkeypatch.setattr("protocols.infinifi.junior.read_buckets", lambda *_args: {})
     monkeypatch.setattr("protocols.infinifi.junior.read_balances", lambda *_args: {})
-    monkeypatch.setattr("protocols.infinifi.junior.read_junior_total", lambda *_args: 0)
+    monkeypatch.setattr("protocols.infinifi.junior.read_junior_totals", lambda *_args: (0, 0))
     monkeypatch.setattr("protocols.infinifi.junior.read_books", lambda *_args: ([], Decimal(0)))
     monkeypatch.setattr("protocols.infinifi.junior.check_flights", lambda *_args: order.append("flights"))
 

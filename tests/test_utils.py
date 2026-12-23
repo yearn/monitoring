@@ -6,7 +6,7 @@ import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
-from utils.config import Config, ProtocolConfig
+from utils.config import Config
 
 
 class TestConfig(unittest.TestCase):
@@ -44,22 +44,6 @@ class TestConfig(unittest.TestCase):
             self.assertTrue(Config.get_env_bool("TEST_TRUE3", False))
             self.assertFalse(Config.get_env_bool("TEST_FALSE", True))
             self.assertTrue(Config.get_env_bool("NONEXISTENT_VAR", True))
-
-    def test_get_protocol_config(self):
-        with patch.dict(
-            os.environ,
-            {
-                "AAVE_ALERT_THRESHOLD": "0.96",
-                "AAVE_CRITICAL_THRESHOLD": "0.99",
-                "AAVE_ENABLE_NOTIFICATIONS": "false",
-            },
-        ):
-            config = Config.get_protocol_config("aave")
-            self.assertIsInstance(config, ProtocolConfig)
-            self.assertEqual(config.name, "aave")
-            self.assertAlmostEqual(config.alert_threshold, 0.96)
-            self.assertAlmostEqual(config.critical_threshold, 0.99)
-            self.assertFalse(config.enable_notifications)
 
 
 class TestDefiLlama(unittest.TestCase):

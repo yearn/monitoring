@@ -335,7 +335,7 @@ protocols:
       - protocols/morpho/governance_v2.py
     monitors:
       - name: "Bad Debt Ratio"
-        description: "Bad debt >0.5% of borrowed TVL in v1 and v2 vault markets"
+        description: "Bad debt >0.5% of borrowed assets in v1 and v2 vault markets, calculated from borrow positions at the on-chain oracle price"
       - name: "Market Allocation Ratios"
         description: "Per-market allocation vs risk-adjusted thresholds"
       - name: "Vault Risk Levels"

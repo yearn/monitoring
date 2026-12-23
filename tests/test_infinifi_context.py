@@ -21,7 +21,6 @@ from utils.llm.infinifi_context import (
     _looks_like_escrow,
     _rate_and_overrides,
     _rate_percent,
-    _resolve_configured_tokens,
     _resolve_whitelist,
     _TokenCandidate,
     format_infinifi_prompt,
@@ -169,10 +168,8 @@ class TestConfiguredTokenDiscovery(unittest.TestCase):
         mock_read.side_effect = [drop, None]
 
         state = _EscrowState(ESCROW, FARM, USDC, 0)
-        self.assertEqual(_resolve_configured_tokens(1, state), (drop,))
-        self.assertEqual(mock_read.call_count, 2)
-        mock_read.side_effect = [drop, None]
         tokens, contracts = _resolve_whitelist(1, state)
+        self.assertEqual(mock_read.call_count, 2)
         self.assertEqual((tokens, contracts), ((drop,), ((zero_token, "Jane"),)))
 
 

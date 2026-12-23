@@ -16,16 +16,16 @@ they resolve to, and those files are already diffed.
 import difflib
 import json
 import posixpath
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from utils.linked_libraries import Relink
 from utils.verified_contract import VerifiedContract
 
 # Prompt budget: enough to show what changed, not enough to drown the alert.
 # Files past the cap are still listed with their line counts.
 MAX_DIFFED_FILES = 6
 MAX_FILE_DIFF_LINES = 60
-
-NOT_LINKED = "(not linked)"
 
 # Vendored dependencies sort after the project's own files, so the budget goes
 # to the protocol's code first.
@@ -86,15 +86,6 @@ class SettingsDiff:
     complete: bool = True
 
 
-@dataclass(frozen=True)
-class LinkedLibrary:
-    """An externally deployed library the contract was linked against."""
-
-    file: str
-    name: str
-    address: str
-
-
 def diff_source_files(old_sources: dict[str, str], new_sources: dict[str, str]) -> SourceFilesDiff:
     """Diff two bundles file by file.
 
@@ -133,59 +124,35 @@ def diff_source_files(old_sources: dict[str, str], new_sources: dict[str, str]) 
     return SourceFilesDiff(changed=file_changes, added=added, removed=sorted(only_old), moved=sorted(moved))
 
 
-def diff_compiler_settings(old: VerifiedContract, new: VerifiedContract) -> SettingsDiff:
+def diff_compiler_settings(
+    old: VerifiedContract, new: VerifiedContract, relinks: Sequence[Relink] = ()
+) -> SettingsDiff:
     """Compiler settings that differ between two verified contracts.
 
     The compiler version is a top-level Etherscan field present for every
     verification, so it is always compared. Everything else (EVM version,
-    optimizer, ``viaIR``, linked libraries) lives in standard-json settings,
+    optimizer, ``viaIR``) lives in standard-json settings,
     which a single-file verification doesn't carry; when either side lacks
     them the result is marked incomplete rather than claiming "no difference"
     from nothing.
+
+    Args:
+        old: Verified record of the current contract.
+        new: Verified record of the proposed contract.
+        relinks: Linked libraries whose address changed, listed with the settings.
     """
     changes: list[SettingChange] = []
     if old.compiler_version != new.compiler_version:
         changes.append(SettingChange("compiler", old.compiler_version or "(unset)", new.compiler_version or "(unset)"))
+    libraries = [SettingChange(f"linked library {lib.name}", lib.old_address, lib.new_address) for lib in relinks]
     if not old.settings or not new.settings:
-        return SettingsDiff(changes=changes, complete=False)
+        return SettingsDiff(changes=[*changes, *libraries], complete=False)
 
     for key in ("evmVersion", "viaIR", "optimizer"):
         before, after = _setting(old.settings, key), _setting(new.settings, key)
         if before != after:
             changes.append(SettingChange(key, before, after))
-    for name, old_addr, new_addr in relinked_libraries(old, new):
-        changes.append(SettingChange(f"linked library {name}", old_addr, new_addr))
-    return SettingsDiff(changes=changes, complete=True)
-
-
-def relinked_libraries(old: VerifiedContract, new: VerifiedContract) -> list[tuple[str, str, str]]:
-    """(name, old address, new address) for each linked library whose address differs.
-
-    A library linked on one side only gets :data:`NOT_LINKED` for the other.
-    """
-    old_libs = {(lib.file, lib.name): lib.address for lib in linked_libraries(old)}
-    new_libs = {(lib.file, lib.name): lib.address for lib in linked_libraries(new)}
-    out: list[tuple[str, str, str]] = []
-    for key in sorted(set(old_libs) | set(new_libs)):
-        old_addr, new_addr = old_libs.get(key, NOT_LINKED), new_libs.get(key, NOT_LINKED)
-        if old_addr.lower() != new_addr.lower():
-            out.append((key[1], old_addr, new_addr))
-    return out
-
-
-def linked_libraries(contract: VerifiedContract) -> list[LinkedLibrary]:
-    """Libraries linked into the bytecode, from standard-json ``settings.libraries``."""
-    libraries = contract.settings.get("libraries")
-    if not isinstance(libraries, dict):
-        return []
-    out: list[LinkedLibrary] = []
-    for file, entries in libraries.items():
-        if not isinstance(entries, dict):
-            continue
-        for name, address in entries.items():
-            if isinstance(address, str) and address:
-                out.append(LinkedLibrary(file=str(file), name=str(name), address=address))
-    return out
+    return SettingsDiff(changes=[*changes, *libraries], complete=True)
 
 
 def format_source_files(diff: SourceFilesDiff, label: str) -> list[str]:
