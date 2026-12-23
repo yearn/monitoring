@@ -5,6 +5,7 @@ from web3.exceptions import Web3Exception
 
 from utils.abi import load_abi
 from utils.logger import get_logger
+from utils.multicall import ABI_MULTICALL3, MULTICALL3_ADDRESS
 from utils.web3_wrapper import Web3Client
 
 logger = get_logger("lido.steth.quotes")
@@ -21,37 +22,11 @@ CURVE_POOL_ADDRESS = "0xDC24316b9AE028F1497c275EB9192a3Ea0f67022"
 CURVE_NG_POOL_ADDRESS = "0x21E27a5E5513D6e65C4f830167390997aA84843a"
 WSTETH_ADDRESS = "0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0"
 WETH_ADDRESS = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
-MULTICALL3_ADDRESS = "0xcA11bde05977b3631167028862bE2a173976CA11"
 UNISWAP_QUOTER_ADDRESS = "0x61fFE014bA17989E743c5F6cB21bF9697530B21e"
 UNISWAP_FEE = 100  # 0.01%, in hundredths of a basis point
 UNISWAP_MIN_PRICE_LIMIT = 4_295_128_740  # TickMath.MIN_SQRT_RATIO + 1
 
 ABI_CURVE_POOL = load_abi("common-abi/CurvePool.json")
-ABI_MULTICALL3 = [
-    {
-        "type": "function",
-        "name": "aggregate3",
-        "stateMutability": "payable",
-        "inputs": [
-            {
-                "name": "calls",
-                "type": "tuple[]",
-                "components": [
-                    {"name": "target", "type": "address"},
-                    {"name": "allowFailure", "type": "bool"},
-                    {"name": "callData", "type": "bytes"},
-                ],
-            }
-        ],
-        "outputs": [
-            {
-                "name": "returnData",
-                "type": "tuple[]",
-                "components": [{"name": "success", "type": "bool"}, {"name": "returnData", "type": "bytes"}],
-            }
-        ],
-    }
-]
 ABI_WSTETH = [
     {
         "type": "function",

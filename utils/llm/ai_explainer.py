@@ -18,14 +18,16 @@ from eth_utils import function_signature_to_4byte_selector, to_checksum_address
 from utils.cache import cache_path
 from utils.calldata.decoder import MAX_BYTES_RECURSION_DEPTH, DecodedCall, decode_calldata, try_decode_inner_calldata
 from utils.calldata.role_names import normalize_role_hash, resolve_role_names
-from utils.calldata.wrappers import unwrap_call_values
+from utils.calldata.wrappers import InnerCall, unwrap_call_values
 from utils.erc20_metadata import ERC20Metadata, fetch_erc20_metadata
 from utils.formatting import format_decimal_amount, normalize_token_amount, parse_wei
 from utils.impl_diff import diff_implementations, format_impl_diff
 from utils.llm import get_llm_provider
 from utils.llm.base import LLMError, LLMProvider, LLMUsage
+from utils.llm.durations import duration_length, is_duration_param
 from utils.llm.protocol_context import expand_executed_calls, resolve_protocol_context
 from utils.llm.report import (
+    SIBLING_OPERATIONS_HEADING,
     TOKEN_MOVE_SIGS,
     CallEntry,
     ReportContext,
@@ -46,7 +48,7 @@ from utils.proxy import (
     get_current_implementation,
 )
 from utils.redact import redact_secrets
-from utils.related_tokens import RelatedToken, format_related_tokens_block, resolve_related_tokens
+from utils.related_tokens import ASSET_GETTER, RelatedToken, format_related_tokens_block, resolve_related_tokens
 from utils.revert_decoder import decode_revert
 from utils.risk_anchors import RiskAnchor, format_anchors_block
 from utils.risk_anchors import lookup as lookup_risk_anchor
@@ -149,6 +151,10 @@ Critical rules for parameter interpretation:
   A sole related token does NOT mean every uint is a token amount — timestamps, IDs,
   rates, epochs, shares, and unnamed integers stay raw. Share quantities must not inherit
   an underlying asset's decimals.
+- An ERC-4626 parameter named exactly `assets` (or `_assets`) is denominated in the
+  target's `asset()` token from Related Tokens, even when several tokens resolve: normalize
+  it with that token's symbol and decimals and do not hedge. `amount`, `value` and `shares`
+  on a vault get no such reading.
 - If a unit is ambiguous and nothing above resolves it — no Token Flows row, no known
   movement-signature amount, no Related Tokens entry for the target, or several candidate
   tokens with different decimals — say so explicitly rather than guessing. Quote the raw
@@ -183,6 +189,9 @@ Critical rules for parameter interpretation:
   funding: minting expands supply on claim, transferring draws down the stated balance.
   Compare a new allocation against the prior values the section lists before calling it large.
 - Never assign HIGH/CRITICAL risk on the basis of a guessed unit interpretation.
+- An argument annotated `[duration: 86,400 seconds = 1d]` is a duration in seconds: EVM
+  contracts measure time by block.timestamp. Report its length ("a 1-day delay") in the
+  TLDR and never call its unit unconfirmed or unknown.
 - Do not call a contract audited, battle-tested, low-fee, safe, or reputable, and do not
   characterize its fees or track record, unless a section of this prompt states it. A label
   names a contract; it is not evidence about its quality.
@@ -214,10 +223,10 @@ Critical rules for parameter interpretation:
   working and rate it at least MEDIUM.
 - A revocation is not a disruption when the Protocol Context shows another holder keeps the
   permission: say who still holds it.
-- An Execution Context may list other operations scheduled in the same transaction. They
-  are separate operations with their own alerts: describe and rate only this alert's calls,
-  but use the siblings to recognise a coordinated change (one operation grants what another
-  revokes) and mention it in one sentence.
+- An Other Operations in This Transaction section lists operations scheduled alongside this
+  one. They are separate operations with their own alerts: describe and rate only this alert's
+  calls, but use the siblings to recognise a coordinated change (one operation grants what
+  another revokes) and mention it in one sentence.
 - A call that only records a governance vote (any implementation) is LOW, even when the
   proposal contents are unknown. Exceptions: the vote itself executes the proposal (e.g. an
   Aragon-style `_executesIfDecided` flag set to true, or auto-execution on quorum) — judge
@@ -350,8 +359,11 @@ Check the TLDR above against this checklist. Each item is a yes/no question:
    revision. TLDRs longer than 10 sentences should be tightened.)
 3. Does it end with a risk tag in CAPS (LOW / MEDIUM / HIGH / CRITICAL)?
 4. Are all numeric magnitudes/units supported by the Token Flows section, the
-   Protocol Context section, the Contract Source Context section, or the Current
-   State section above? If a Token
+   Protocol Context section, the Contract Source Context section, the Current
+   State section, the Related Tokens section, or a
+   `[duration: … seconds = …]` annotation above? Related Tokens supports a unit
+   only where the system rules allow it: a sole token for a token-quantity
+   parameter, or the `asset()` token for an ERC-4626 `assets` argument. If a Token
    Flows section is present, do the amounts match its normalized values and "Total
    moved" exactly (no mis-scaling)? Or does it explicitly say the unit cannot be
    confirmed?
@@ -364,8 +376,8 @@ Check the TLDR above against this checklist. Each item is a yes/no question:
 Hard rules for the revision (if you choose to revise):
 - Do NOT introduce a unit/scale assumption that wasn't supported by the context.
   If the context shows "raw values 1e15–8e15", do NOT rewrite as "<0.008 ETH".
-  You don't know the decimals unless the source context, Protocol Context, or state
-  reads tell you.
+  You don't know the decimals unless the source context, Protocol Context, state
+  reads, or Related Tokens (in the cases item 4 allows) tell you.
 - Do NOT escalate a justifiable LOW out of caution.
 - Do NOT remove an explicit hedge ("unit cannot be confirmed", "without source
   context", etc.).
@@ -1394,6 +1406,7 @@ def _format_decoded_calls(
     param_names_per_call: list[list[str] | None] | None = None,
     _depth: int = 0,
     _indent: str = "  ",
+    chain_id: int | None = None,
 ) -> str:
     """Format decoded calls into a readable string for the LLM prompt.
 
@@ -1410,8 +1423,14 @@ def _format_decoded_calls(
     ``bytes`` parameters that themselves contain a known function call (e.g.
     ``upgradeToAndCall``'s init payload, governor ``execute(target,data)``
     wrappers) are recursively decoded one level deep so the LLM sees the
-    nested call instead of opaque hex. ``_depth`` and ``_indent`` are
-    internal recursion-control parameters; callers should leave them alone.
+    nested call instead of opaque hex. ``bytes[]`` elements are decoded the
+    same way, one nested call each. With ``chain_id``, the payloads of a
+    recognized wrapper (TimelockController ``schedule``/``scheduleBatch``,
+    Compound ``queueTransaction``, …) are decoded against their own target's
+    verified ABI, which also names their ``bytes4`` arguments, exactly as the
+    report's Call Flow does. Without it only offline-known selectors decode.
+    ``_depth`` and ``_indent`` are internal recursion-control parameters;
+    callers should leave them alone.
     """
     labels = address_labels or {}
     parts: list[str] = []
@@ -1419,6 +1438,11 @@ def _format_decoded_calls(
     for i, call in enumerate(calls):
         names = (param_names_per_call or [None] * len(calls))[i] if _depth == 0 else None
         lines = [f"{_indent}Call {i + 1}: {call.signature}"] if _depth else [f"Call {i + 1}: {call.signature}"]
+        wrapped = (
+            unwrap_call_values(call.signature, tuple(value for _, value in call.params)) if chain_id is not None else []
+        )
+        # Consumed in parameter order, one per `bytes` payload, as the report's Call Flow does.
+        nested_calls = iter(wrapped)
         for j, (type_str, value) in enumerate(call.params):
             name = names[j] if names is not None and j < len(names) else None
             label = _param_label(type_str, name)
@@ -1431,19 +1455,61 @@ def _format_decoded_calls(
                     lines.append(f"{_indent}  {label}:")
                     lines.extend(f"{_indent}    - {_annotate_address(v, labels)}" for v in value)
             elif type_str == "bytes" and call.script_calls:
-                lines.append(_format_script_calls(call, label, labels, _depth, _indent))
+                lines.append(_format_script_calls(call, label, labels, _depth, _indent, chain_id))
             elif type_str == "bytes" and _depth < MAX_BYTES_RECURSION_DEPTH:
-                inner = try_decode_inner_calldata(value)
+                inner = _decode_prompt_payload(value, next(nested_calls, None), chain_id)
                 if inner:
                     lines.append(f"{_indent}  {label}: ↳")
-                    lines.append(_format_decoded_calls([inner], labels, _depth=_depth + 1, _indent=nested_indent))
+                    lines.append(
+                        _format_decoded_calls(
+                            [inner], labels, _depth=_depth + 1, _indent=nested_indent, chain_id=chain_id
+                        )
+                    )
                 else:
                     lines.append(f"{_indent}  {label}: {_render_prompt_value(value)}")
+            elif (
+                type_str == "bytes[]"
+                and isinstance(value, (list, tuple))
+                and value
+                and _depth < MAX_BYTES_RECURSION_DEPTH
+            ):
+                lines.append(f"{_indent}  {label}:")
+                for k, payload in enumerate(value):
+                    inner = _decode_prompt_payload(payload, next(nested_calls, None), chain_id)
+                    if inner is None:
+                        lines.append(f"{nested_indent}[{k}]: {_render_prompt_value(payload)}")
+                        continue
+                    lines.append(f"{nested_indent}[{k}]: ↳")
+                    lines.append(
+                        _format_decoded_calls(
+                            [inner], labels, _depth=_depth + 1, _indent=nested_indent + "  ", chain_id=chain_id
+                        )
+                    )
             else:
                 rendered = f"{_indent}  {label}: {_render_prompt_value(value)}"
-                lines.append(rendered + _prompt_selector_note(call, type_str, value, labels))
+                lines.append(
+                    rendered
+                    + _prompt_selector_note(call, type_str, value, labels)
+                    + _prompt_duration_note(call.signature, j, name, type_str, value)
+                )
         parts.append("\n".join(lines))
     return "\n\n".join(parts)
+
+
+def _decode_prompt_payload(value: object, wrapped: InnerCall | None, chain_id: int | None) -> DecodedCall | None:
+    """Decode a ``bytes`` argument that carries calldata, or None when it stays hex.
+
+    A wrapper's payload is decoded against its own target, like the report's
+    Call Flow; any other blob only when its selector is known offline, so a
+    signature or hash never triggers a network lookup.
+    """
+    try:
+        if wrapped is not None and chain_id is not None:
+            return decode_calldata(wrapped.data, chain_id=chain_id, target=wrapped.target)
+        return try_decode_inner_calldata(value)
+    except Exception as error:  # noqa: BLE001 - keep the raw payload when enrichment fails
+        logger.info("Nested prompt calldata decoding failed: %s", error)
+        return None
 
 
 def _prompt_selector_note(call: DecodedCall, type_str: str, value: object, labels: dict[str, str]) -> str:
@@ -1464,11 +1530,23 @@ def _prompt_selector_note(call: DecodedCall, type_str: str, value: object, label
     return f"  [selector: {'; '.join(notes)}]" if notes else ""
 
 
-def _format_script_calls(call: DecodedCall, label: str, labels: dict[str, str], depth: int, indent: str) -> str:
+def _prompt_duration_note(signature: str, index: int, name: str | None, type_str: str, value: object) -> str:
+    """State that a delay/period argument counts seconds and how long it is: ``[duration: 86,400 seconds = 1d]``."""
+    if not is_duration_param(signature, index, name, type_str):
+        return ""
+    length = duration_length(value)
+    return f"  [duration: {value:,} seconds = {length}]" if length else ""
+
+
+def _format_script_calls(
+    call: DecodedCall, label: str, labels: dict[str, str], depth: int, indent: str, chain_id: int | None = None
+) -> str:
     """Prompt lines for a Yearn Executor script, one entry per packed call.
 
     The script is packed (32-byte ``target | size`` header + calldata per call),
     not ABI-encoded, so it is split by code here; the LLM must never slice it.
+    ``chain_id`` reaches each script call so a wrapper inside the script (a
+    timelock ``schedule``) decodes its payloads against their targets.
     """
     count = len(call.script_calls)
     noun = "call" if count == 1 else "calls"
@@ -1477,7 +1555,9 @@ def _format_script_calls(call: DecodedCall, label: str, labels: dict[str, str], 
     for k, script_call in enumerate(call.script_calls, start=1):
         header = f"{nested_indent}Script call {k} → {_annotate_address(script_call.target, labels)}"
         if script_call.decoded is not None and depth < MAX_BYTES_RECURSION_DEPTH:
-            rendered = _format_decoded_calls([script_call.decoded], labels, _depth=depth + 1, _indent=nested_indent)
+            rendered = _format_decoded_calls(
+                [script_call.decoded], labels, _depth=depth + 1, _indent=nested_indent, chain_id=chain_id
+            )
             lines.append(rendered.replace(f"{nested_indent}Call 1:", f"{header}:", 1))
         elif script_call.decoded is not None:
             lines.append(f"{header}: {script_call.decoded.signature}")
@@ -1495,19 +1575,21 @@ def _format_prepared_calldata(
     items: list[_PreparedCall],
     address_labels: dict[str, str] | None = None,
     param_names_per_item: list[list[str] | None] | None = None,
+    chain_id: int | None = None,
 ) -> str:
     """Format every input call, including payloads that failed to decode.
 
     Decoded calls reuse ``_format_decoded_calls`` so nested bytes handling stays
     in one place; unknown and empty-calldata calls keep their original index,
-    target, value, and raw payload.
+    target, value, and raw payload. ``chain_id`` lets wrapper payloads decode
+    against their own targets.
     """
     labels = address_labels or {}
     parts: list[str] = []
     for i, item in enumerate(items):
         names = (param_names_per_item or [None] * len(items))[i]
         if item.decoded is not None:
-            rendered = _format_decoded_calls([item.decoded], labels, [names])
+            rendered = _format_decoded_calls([item.decoded], labels, [names], chain_id=chain_id)
             # _format_decoded_calls always numbers from 1; restore the original index.
             rendered = rendered.replace("Call 1:", f"Call {item.index}:", 1)
             extra: list[str] = []
@@ -1747,6 +1829,16 @@ def _collect_related_tokens(
     return [(target, tokens) for target, tokens in zip(unique, results) if tokens]
 
 
+def _asset_token_by_target(per_target: list[tuple[str, list[RelatedToken]]]) -> dict[str, RelatedToken]:
+    """`{target_lower: token}` for targets whose ``asset()`` resolved to an ERC20.
+
+    Kept apart from ``_sole_token_by_target``: a Yearn V3 vault resolves its own
+    shares and its ``asset()``, and ERC-4626 ``assets`` arguments still have one
+    clear denomination.
+    """
+    return {target.lower(): token for target, tokens in per_target for token in tokens if token.getter == ASSET_GETTER}
+
+
 def _sole_token_by_target(per_target: list[tuple[str, list[RelatedToken]]]) -> dict[str, RelatedToken]:
     """`{target_lower: token}` for targets with exactly one token.
 
@@ -1840,6 +1932,7 @@ def _build_prompt(
     proxy_upgrade_info: str = "",
     source_contexts: list[SourceContext] | None = None,
     context_note: str = "",
+    sibling_operations: str = "",
     state_section: str = "",
     address_labels: dict[str, str] | None = None,
     param_names_per_call: list[list[str] | None] | None = None,
@@ -1850,6 +1943,7 @@ def _build_prompt(
     decoded_section: str = "",
     simulation_section: str = "",
     total_calls: int = 0,
+    chain_id: int | None = None,
 ) -> str:
     """Build the user prompt for the LLM (per-transaction context only).
 
@@ -1873,10 +1967,15 @@ def _build_prompt(
     if context_note:
         parts.append(f"\n--- Execution Context ---\n{context_note}")
 
+    if sibling_operations:
+        parts.append(f"\n--- {SIBLING_OPERATIONS_HEADING} ---\n{sibling_operations}")
+
     if description:
         parts.append(f"\n--- Stated Intent (proposal description) ---\n{description}")
 
-    calldata = decoded_section or _format_decoded_calls(decoded_calls, address_labels, param_names_per_call)
+    calldata = decoded_section or _format_decoded_calls(
+        decoded_calls, address_labels, param_names_per_call, chain_id=chain_id
+    )
     parts.append(f"\n--- Decoded Calldata ---\n{calldata}")
 
     if address_links:
@@ -2274,6 +2373,9 @@ def explain_transaction(
     label_address: str = "",
     *,
     safe_tx_hash: str = "",
+    nonce: int | None = None,
+    safe_url: str = "",
+    sibling_operations: str = "",
 ) -> Explanation | None:
     """Generate an AI explanation for a governance transaction.
 
@@ -2307,6 +2409,13 @@ def explain_transaction(
             when the label describes something else (e.g. a Safe multisend
             utility rather than the Safe itself).
         safe_tx_hash: Public Safe transaction hash for simulation warnings.
+        nonce: Queued Safe nonce for the gist header. ``None`` omits it. Kept
+            out of the prompt; ``0`` is a real nonce and is shown.
+        safe_url: Safe queue URL, linked from the gist header. Kept out of the
+            prompt. Empty omits the line.
+        sibling_operations: Other operations the same transaction scheduled
+            (timelock alerts). Shown to the LLM under its own heading and
+            listed in the report after this operation's own sections.
 
     Returns:
         Explanation with summary and detail, or None on failure.
@@ -2343,6 +2452,9 @@ def explain_transaction(
             context_note=context_note,
             description=description,
             safety_notes=safety_notes,
+            nonce=nonce,
+            safe_url=safe_url,
+            sibling_operations=sibling_operations,
         )
 
     decoded_calls = [decoded]
@@ -2400,6 +2512,7 @@ def explain_transaction(
         proxy_upgrade_info=proxy_upgrade_info,
         source_contexts=source_contexts,
         context_note=context_note,
+        sibling_operations=sibling_operations,
         state_section=state_reads.prompt_text(),
         address_labels=address_labels,
         param_names_per_call=param_names,
@@ -2410,6 +2523,7 @@ def explain_transaction(
         related_tokens=format_related_tokens_block(related_tokens, address_labels),
         protocol_context=protocol_ctx.prompt,
         simulation_section=simulation_section,
+        chain_id=chain_id,
     )
     logger.info("Full AI context for %s:\n%s", target, prompt)
 
@@ -2422,6 +2536,7 @@ def explain_transaction(
                 param_names=param_names[0],
                 role_names=roles_by_target.get(target.lower(), {}),
                 amount_token=_sole_token_by_target(related_tokens).get(target.lower()),
+                asset_token=_asset_token_by_target(related_tokens).get(target.lower()),
                 raw_calldata=calldata,
                 original_index=1,
                 decode_status="decoded",
@@ -2441,9 +2556,12 @@ def explain_transaction(
         related_addresses=protocol_ctx.addresses,
         state_read_notes=state_reads.report_text(chain_id, address_labels),
         context_note=context_note,
+        sibling_operations=sibling_operations,
         description=description,
         safety_notes=safety_notes,
         role_names_by_target=roles_by_target,
+        nonce=nonce,
+        safe_url=safe_url,
     )
 
     try:
@@ -2543,6 +2661,7 @@ def _call_entry_from_item(
     param_names: list[str] | None,
     role_names: dict[str, str],
     amount_token: RelatedToken | None,
+    asset_token: RelatedToken | None = None,
 ) -> CallEntry:
     """Build a report entry that keeps unknown payloads visible."""
     return CallEntry(
@@ -2552,6 +2671,7 @@ def _call_entry_from_item(
         param_names=param_names,
         role_names=role_names,
         amount_token=amount_token,
+        asset_token=asset_token,
         raw_calldata=item.data,
         original_index=item.index,
         decode_status=_decode_status(item.data, item.decoded),
@@ -2640,6 +2760,9 @@ def _deterministic_undecoded_explanation(
     context_note: str = "",
     description: str = "",
     safety_notes: list[str] | None = None,
+    nonce: int | None = None,
+    safe_url: str = "",
+    sibling_operations: str = "",
 ) -> Explanation:
     """Build summary + report for an all-unknown batch without any LLM calls."""
     report_ctx = ReportContext(
@@ -2659,15 +2782,18 @@ def _deterministic_undecoded_explanation(
         from_address=from_address,
         label_address=label_address or from_address,
         context_note=context_note,
+        sibling_operations=sibling_operations,
         description=description,
         safety_notes=safety_notes or [],
+        nonce=nonce,
+        safe_url=safe_url,
     )
     summary = _undecoded_batch_summary(items)
     # A small batch states every target and value in the summary itself, so a gist
     # would only restate the alert. Anything the summary cannot carry — execution
     # context, proposer intent, an unverified-target warning — still earns one.
     inlined = len(items) <= MAX_INLINE_UNDECODED_CALLS
-    if inlined and not context_note and not description and not safety_notes:
+    if inlined and not context_note and not sibling_operations and not description and not safety_notes:
         return Explanation(summary=summary, detail="", report="", title="")
     report = build_report(summary, "", report_ctx, risk_tag="")
     title = build_title(report_ctx, risk_tag="", fallback=DETAIL_REPORT_TITLE)
@@ -2687,6 +2813,9 @@ def explain_batch_transaction(
     label_address: str = "",
     *,
     safe_tx_hash: str = "",
+    nonce: int | None = None,
+    safe_url: str = "",
+    sibling_operations: str = "",
 ) -> Explanation | None:
     """Generate an AI explanation for a batch/multicall governance transaction.
 
@@ -2712,6 +2841,13 @@ def explain_batch_transaction(
             when the label describes something else (e.g. a Safe multisend
             utility rather than the Safe itself).
         safe_tx_hash: Public Safe transaction hash for simulation warnings.
+        nonce: Queued Safe nonce for the gist header. ``None`` omits it. Kept
+            out of the prompt; ``0`` is a real nonce and is shown.
+        safe_url: Safe queue URL, linked from the gist header. Kept out of the
+            prompt. Empty omits the line.
+        sibling_operations: Other operations the same transaction scheduled
+            (timelock alerts). Shown to the LLM under its own heading and
+            listed in the report after this operation's own sections.
 
     Returns:
         Explanation with summary and detail, or None on failure.
@@ -2761,6 +2897,9 @@ def explain_batch_transaction(
             context_note=context_note,
             description=description,
             safety_notes=safety_notes,
+            nonce=nonce,
+            safe_url=safe_url,
+            sibling_operations=sibling_operations,
         )
 
     source_contexts = _collect_source_contexts(decoded_with_target, chain_id)
@@ -2786,7 +2925,7 @@ def explain_batch_transaction(
     )
     address_links = format_address_links_block(addresses, chain_id, address_labels)
     simulation_section = _format_batch_simulation_section(items, address_labels)
-    decoded_section = _format_prepared_calldata(items, address_labels, param_names_per_item)
+    decoded_section = _format_prepared_calldata(items, address_labels, param_names_per_item, chain_id)
 
     prompt = _build_prompt(
         target=targets,
@@ -2799,6 +2938,7 @@ def explain_batch_transaction(
         proxy_upgrade_info=proxy_upgrade_info,
         source_contexts=source_contexts,
         context_note=context_note,
+        sibling_operations=sibling_operations,
         state_section=state_reads.prompt_text(),
         address_labels=address_labels,
         param_names_per_call=None,
@@ -2811,10 +2951,12 @@ def explain_batch_transaction(
         decoded_section=decoded_section,
         simulation_section=simulation_section,
         total_calls=len(items),
+        chain_id=chain_id,
     )
     logger.info("Full AI context for batch (%s calls):\n%s", len(calls), prompt)
 
     sole_tokens = _sole_token_by_target(related_tokens)
+    asset_tokens = _asset_token_by_target(related_tokens)
     report_ctx = ReportContext(
         entries=[
             _call_entry_from_item(
@@ -2822,6 +2964,7 @@ def explain_batch_transaction(
                 param_names=names_by_index.get(item.index),
                 role_names=roles_by_target.get(item.target.lower(), {}) if item.target else {},
                 amount_token=sole_tokens.get(item.target.lower()) if item.target else None,
+                asset_token=asset_tokens.get(item.target.lower()) if item.target else None,
             )
             for item in items
         ],
@@ -2834,9 +2977,12 @@ def explain_batch_transaction(
         related_addresses=protocol_ctx.addresses,
         state_read_notes=state_reads.report_text(chain_id, address_labels),
         context_note=context_note,
+        sibling_operations=sibling_operations,
         description=description,
         safety_notes=safety_notes,
         role_names_by_target=roles_by_target,
+        nonce=nonce,
+        safe_url=safe_url,
     )
 
     try:

@@ -79,6 +79,7 @@ _BY_CHAIN: dict[tuple[int, str], str] = {
     (1, "0x3d3c41419ab401cd25055e8f9421d7d96d887885"): "3Jane 7d TimelockController",
     (1, "0xb2a3cf69c97afd4de7882e5fee120e4efc77b706"): "Strata 48h Timelock",
     (1, "0x4f2682b78f37910704fb1aff29358a1da07e022d"): "Strata 24h Timelock",
+    (1, "0x68863fb8855b04509a835082478d6e3d0be4e61a"): "f(x) Protocol 3d Timelock",
     (1, "0x9aee0b04504cef83a65ac3f0e838d0593bcb2bc7"): "Aave Timelock",
     (1, "0x6d903f6003cca6255d85cca4d3b5e5146dc33925"): "Compound Timelock",
     (1, "0x2386dc45added673317ef068992f19421b481f4c"): "Fluid Timelock",

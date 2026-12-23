@@ -140,6 +140,10 @@ NEW_LAYOUT = _layout(
 )
 
 
+OLD_LIB = "0x" + "aa" * 20
+NEW_LIB = "0x" + "bb" * 20
+
+
 class ImplDiffTestCase(unittest.TestCase):
     """Wires the fetchers to in-memory fixtures instead of Etherscan/Sourcify.
 
@@ -162,6 +166,10 @@ class ImplDiffTestCase(unittest.TestCase):
         layouts = [self.old_layout, self.new_layout]
         with (
             patch("utils.impl_diff.fetch_verified_contract", side_effect=contracts),
+            patch(
+                "utils.linked_libraries._runtime_codes",
+                return_value=(b"\x73" + bytes.fromhex(OLD_LIB[2:]), b"\x73" + bytes.fromhex(NEW_LIB[2:])),
+            ),
             patch("utils.impl_diff.fetch_storage_layout", side_effect=layouts),
         ):
             return diff_implementations("0xOld", "0xNew", 1)
@@ -384,6 +392,7 @@ class TestStorageVerdicts(ImplDiffTestCase):
             with (
                 self.subTest(creation_only_layout=layout.creation_only),
                 patch("utils.impl_diff.fetch_verified_contract", side_effect=[old, contract]),
+                patch("utils.source_pair.fetch_contract_from_provider", return_value=None),
                 patch("utils.impl_diff.fetch_storage_layout", side_effect=[OLD_LAYOUT, layout]),
             ):
                 diff = diff_implementations("0xOld", "0xNew", 1)
@@ -628,8 +637,8 @@ class TestWholeBundle(ImplDiffTestCase):
         self.assertIn("~ evmVersion: prague → cancun", format_impl_diff(self.run_diff()))
 
     def test_relinked_library_with_identical_source(self) -> None:
-        self.old_entry = _bundle(TARGET_OLD, OLD_ABI, settings=_linked("0xaaaa"))
-        self.new_entry = _bundle(TARGET_OLD, OLD_ABI, settings=_linked("0xbbbb"))
+        self.old_entry = _bundle(TARGET_OLD, OLD_ABI, settings=_linked(OLD_LIB))
+        self.new_entry = _bundle(TARGET_OLD, OLD_ABI, settings=_linked(NEW_LIB))
         self.library_entries = [_library(), _library()]
         diff = self.run_diff()
         assert diff is not None
@@ -638,12 +647,12 @@ class TestWholeBundle(ImplDiffTestCase):
         assert lib.files is not None
         self.assertTrue(lib.files.is_empty)
         rendered = format_impl_diff(diff)
-        self.assertIn("~ linked library VaultLogic: 0xaaaa → 0xbbbb", rendered)
-        self.assertIn("Linked library VaultLogic: 0xaaaa → 0xbbbb — source changes: none", rendered)
+        self.assertIn(f"~ linked library VaultLogic: {OLD_LIB} → {NEW_LIB}", rendered)
+        self.assertIn(f"Linked library VaultLogic: {OLD_LIB} → {NEW_LIB} — source changes: none", rendered)
 
     def test_relinked_library_with_changed_source_is_diffed(self) -> None:
-        self.old_entry = _bundle(TARGET_OLD, OLD_ABI, settings=_linked("0xaaaa"))
-        self.new_entry = _bundle(TARGET_OLD, OLD_ABI, settings=_linked("0xbbbb"))
+        self.old_entry = _bundle(TARGET_OLD, OLD_ABI, settings=_linked(OLD_LIB))
+        self.new_entry = _bundle(TARGET_OLD, OLD_ABI, settings=_linked(NEW_LIB))
         changed = "library VaultLogic { function repay() external { revert(); } }"
         self.library_entries = [_library(), _library(changed)]
         rendered = format_impl_diff(self.run_diff())
@@ -651,15 +660,15 @@ class TestWholeBundle(ImplDiffTestCase):
         self.assertIn("+" + changed, rendered)
 
     def test_unverified_relinked_library_is_unvalidated(self) -> None:
-        self.old_entry = _bundle(TARGET_OLD, OLD_ABI, settings=_linked("0xaaaa"))
-        self.new_entry = _bundle(TARGET_OLD, OLD_ABI, settings=_linked("0xbbbb"))
+        self.old_entry = _bundle(TARGET_OLD, OLD_ABI, settings=_linked(OLD_LIB))
+        self.new_entry = _bundle(TARGET_OLD, OLD_ABI, settings=_linked(NEW_LIB))
         self.library_entries = [_library(), None]
         diff = self.run_diff()
         assert diff is not None
         self.assertIsNone(diff.libraries[0].files)
         rendered = format_impl_diff(diff)
         self.assertIn("source NOT COMPARED", rendered)
-        self.assertIn("linked library VaultLogic: source of 0xaaaa or 0xbbbb is not verified", rendered)
+        self.assertIn(f"linked library VaultLogic: source of {OLD_LIB} or {NEW_LIB} is not verified", rendered)
 
     def test_missing_settings_are_unvalidated(self) -> None:
         self.old_entry = _bundle(TARGET_OLD, OLD_ABI)

@@ -10,7 +10,11 @@ Monitors:
 - TVL (Total Value Locked) via totalAssets() — alerts on >15% change
 - USD3 protection — alerts when senior-tranche OC / equivalent junior buffer drops below thresholds
 - Insurance fund — alerts on waUSDC outflows of at least $50k
-- Withdraw liquidity — alerts when USD3 availableWithdrawLimit falls below $4M
+- Idle liquidity — alerts when USD3's unlent cash (Morpho market idle + local waUSDC/USDC)
+  falls below 5% of USD3 TVL
+- Withdrawable liquidity — alerts when USD3 availableWithdrawLimit falls below $1M.
+  The vault deducts ring-fenced liquidity during normal operation and bypasses the fence
+  during shutdown
 - Vault shutdown status — alerts once if either vault enters emergency shutdown
 - Debt cap changes — alerts when ProtocolConfig debt cap is modified
 - Nominal sUSD3 backing floor — alerts on change and when floor > sUSD3 backing
@@ -18,13 +22,14 @@ Monitors:
 - Borrower default watch — Envio-backed delinquency/default milestones
 - DefiLlama Verified — report availability and originator/cash source freshness
 
-Threshold alerts (USD3 protection, withdraw liquidity) are deduped via cache:
+Threshold alerts (USD3 protection, idle and withdrawable liquidity) are deduped via cache:
 the alerted value is stored and no new alert is sent until the value worsens by
-at least a minimum step (or USD3 OC escalates to CRITICAL); recovering above the
+at least a minimum step or crosses an escalation level. Recovering to the
 threshold re-arms the alert.
 """
 
 import json
+import math
 import os
 import urllib.error
 import urllib.request
@@ -33,9 +38,12 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from web3 import Web3
+from web3.contract import Contract
+from web3.exceptions import Web3Exception
 
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity, send_alert
+from utils.alert_reminder import mark_alert_sent, remind_if_due
 from utils.cache import (
     HOURLY_CACHE_STALE_AFTER_SECONDS,
     cache_path,
@@ -50,13 +58,15 @@ from utils.defillama_verified import (
     VerifiedFeedConfig,
     VerifiedLoanReport,
     fetch_report,
+    is_stale_issue,
     report_issues,
 )
 from utils.drawdown import peak_drawdown_dispatch_eligible
 from utils.formatting import format_duration, format_usd, format_with_suffix
+from utils.http_client import envio_auth_headers
 from utils.logger import get_logger
-from utils.telegram import escape_markdown
-from utils.web3_wrapper import ChainManager
+from utils.telegram import TelegramError, escape_markdown
+from utils.web3_wrapper import ChainManager, Web3Client
 
 PROTOCOL = "3jane"
 logger = get_logger(PROTOCOL)
@@ -66,6 +76,7 @@ CACHE_FILENAME = cache_path("cache-id.txt")
 # --- ABIs ---
 ABI_VAULT = load_abi("protocols/3jane/abi/ERC4626Vault.json")
 ABI_PROTOCOL_CONFIG = load_abi("protocols/3jane/abi/ProtocolConfig.json")
+ABI_ERC20 = load_abi("common-abi/ERC20.json")
 
 # --- Contract Addresses ---
 USD3_ADDRESS = "0x056B269Eb1f75477a8666ae8C7fE01b64dD55eCc"
@@ -73,6 +84,7 @@ SUSD3_ADDRESS = "0xf689555121e529Ff0463e191F9Bd9d1E496164a7"
 PROTOCOL_CONFIG_ADDRESS = "0x6b276A2A7dd8b629adBA8A06AD6573d01C84f34E"
 WAUSDC_ADDRESS = "0xD4fa2D31b7968E448877f69A96DE69f5de8cD23E"
 INSURANCE_FUND_ADDRESS = "0x4507B5B23340D248457d955a211C8B0634D29935"
+USDC_ADDRESS = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 
 # --- External data sources ---
@@ -126,12 +138,17 @@ CACHE_KEY_FLOOR_BREACH = "3JANE_FLOOR_BREACH"
 CACHE_KEY_IS_PAUSED = "3JANE_IS_PAUSED"
 CACHE_KEY_INSURANCE_FUND_SHARES = "3JANE_INSURANCE_FUND_SHARES"
 CACHE_KEY_BORROWER_DEFAULT_WATCH_PREFIX = "3JANE_BORROWER_DEFAULT_WATCH"
-CACHE_KEY_USD3_OC_ALERTED = "3JANE_USD3_OC_ALERTED"
+# Holds the alerted junior buffer. Renamed from 3JANE_USD3_OC_ALERTED, which held an OC ratio.
+CACHE_KEY_USD3_BUFFER_ALERTED = "3JANE_USD3_BUFFER_ALERTED"
 CACHE_KEY_WITHDRAW_LIMIT_ALERTED = "3JANE_WITHDRAW_LIMIT_ALERTED"
+CACHE_KEY_IDLE_LIQUIDITY_ALERTED = "3JANE_IDLE_LIQUIDITY_ALERTED"
 CACHE_KEY_VERIFIED_FAILURE_STREAK = "3JANE_DEFILLAMA_VERIFIED_FAILURE_STREAK"
 # Highest VERIFIED_AVAILABILITY_ALERTS level delivered during the current outage.
 CACHE_KEY_VERIFIED_ALERTED_STREAK = "3JANE_DEFILLAMA_VERIFIED_ALERTED_STREAK"
+# Provider-state and missing-source issues (MEDIUM), deduplicated apart from
+# stale-data issues (LOW) so a change in one group does not re-send the other.
 CACHE_KEY_VERIFIED_ISSUES = "3JANE_DEFILLAMA_VERIFIED_ISSUES"
+CACHE_KEY_VERIFIED_STALE_ISSUES = "3JANE_DEFILLAMA_VERIFIED_STALE_ISSUES"
 CACHE_KEY_VERIFIED_REPORT_DATES = "3JANE_DEFILLAMA_VERIFIED_REPORT_DATES"
 
 # --- ProtocolConfig keys (keccak256 of the string label) ---
@@ -142,14 +159,20 @@ CFG_KEY_DELINQUENCY_PERIOD = Web3.keccak(text="DELINQUENCY_PERIOD")
 
 # --- Thresholds ---
 TVL_CHANGE_THRESHOLD = 0.15  # 15% TVL change alert
-USD3_OC_HIGH_THRESHOLD = 1.11  # Alert when USD3 OC drops below the 111% target
-USD3_OC_CRITICAL_THRESHOLD = 1.06  # Alert when USD3 OC drops below 106%
+# USD3 protection bands on the junior buffer (sUSD3 backing / deployed credit).
+# Equivalent OC = 1 / (1 - buffer): 6% ≈ 106.38%, 5% ≈ 105.26%, 2.5% ≈ 102.56%.
+USD3_BUFFER_MEDIUM_THRESHOLD = 0.06
+USD3_BUFFER_HIGH_THRESHOLD = 0.05
+USD3_BUFFER_CRITICAL_THRESHOLD = 0.025
 INSURANCE_FUND_OUTFLOW_THRESHOLD = 50_000  # USDC
-WITHDRAW_LIMIT_THRESHOLD = 4_000_000  # USDC, alert when USD3 availableWithdrawLimit falls below
+WITHDRAW_LIMIT_THRESHOLD = 1_000_000  # USDC, alert when USD3 availableWithdrawLimit falls below
+# Alert when USD3's unlent cash falls below this share of USD3 totalAssets.
+IDLE_LIQUIDITY_RATIO_THRESHOLD = 0.05
 # Minimum worsening before a still-breached threshold alert re-fires. Without a
 # step, interest accrual and dust movements re-alert on every sub-basis-point dip.
-USD3_OC_REALERT_STEP = 0.005  # 0.5 percentage points of OC
-WITHDRAW_LIMIT_REALERT_STEP = 1_000_000  # USDC
+USD3_BUFFER_REALERT_STEP = 0.005  # 0.5 percentage points of junior buffer
+WITHDRAW_LIMIT_REALERT_STEP = 250_000  # USDC
+IDLE_LIQUIDITY_REALERT_STEP = 0.01  # 1 percentage point of USD3 TVL
 # Below this the vault is effectively drained. Reaching it always alerts, so a
 # limit alerted under $1M cannot drain to $0 silently just because the
 # remaining drop is smaller than the step.
@@ -177,6 +200,28 @@ query GetThreeJaneBorrowerDefaultWatch($limit: Int!, $offset: Int!) {
   }
 }
 """
+
+
+@dataclass(frozen=True)
+class Usd3Liquidity:
+    """USD3 cash position, all values in USDC.
+
+    Attributes:
+        tvl: USD3 totalAssets.
+        idle: Unlent cash: Morpho market idle liquidity plus waUSDC and USDC held by USD3.
+        ring_fenced: ringFencedLiquidity reserved from LCC conduit deposits.
+        withdrawable: availableWithdrawLimit, what USD3 holders can withdraw now.
+    """
+
+    tvl: float
+    idle: float
+    ring_fenced: float
+    withdrawable: float
+
+    @property
+    def idle_ratio(self) -> float:
+        """Idle cash as a share of USD3 TVL (0 when TVL is 0)."""
+        return self.idle / self.tvl if self.tvl > 0 else 0.0
 
 
 @dataclass(frozen=True)
@@ -246,25 +291,30 @@ def _get_alerted_value(cache_key: str) -> float:
         return -1.0
 
 
+def _meets_alert_step(change: float, min_step: float) -> bool:
+    """Include exact step boundaries despite rounding in the calculated change."""
+    return change >= min_step or math.isclose(change, min_step, rel_tol=1e-12)
+
+
 def should_alert_value_drop(
     cache_key: str,
     value: float,
     threshold: float,
     min_step: float = 0.0,
-    escalate_below: float | None = None,
+    escalate_below: float | tuple[float, ...] | None = None,
 ) -> bool:
     """Decide whether a lower-is-worse threshold alert should be sent.
 
     Repeat runs stay silent until the metric drops at least ``min_step`` below
     the last alerted value, so slow drift and dust movements cannot re-alert
-    every run. Crossing ``escalate_below`` always alerts, so a severity
-    escalation is never swallowed by the step. Once alerted below
-    ``escalate_below``, the escalation re-arms only after the metric recovers to
-    at least ``escalate_below + min_step`` (hysteresis, so a value flapping
-    around the boundary cannot re-fire every run); re-arming resets the baseline
-    to ``escalate_below`` rather than the current value, so a later dip that
-    stays above the escalation level cannot re-alert at the lower severity while
-    the metric is still better than when it was last alerted. Recovering to or
+    every run. Crossing an ``escalate_below`` level always alerts, so a severity
+    escalation is never swallowed by the step. Once alerted below a level, that
+    escalation re-arms only after the metric recovers to at least
+    ``level + min_step`` (hysteresis, so a value flapping around the boundary
+    cannot re-fire every run); re-arming resets the baseline to the highest
+    re-armed level rather than the current value, so a later dip that stays
+    above that level cannot re-alert at a lower severity while the metric is
+    still better than when it was last alerted. Recovering to or
     above the threshold clears the cache so the next breach alerts again. The
     caller must record the value with mark_alerted_value() only after
     send_alert() returns, so a failed Telegram send retries on the next run.
@@ -275,8 +325,8 @@ def should_alert_value_drop(
         threshold: Alert when the value drops below this.
         min_step: Minimum further drop below the last alerted value that re-alerts;
             also the recovery margin above ``escalate_below`` needed to re-arm it.
-        escalate_below: Optional stricter level whose crossing always alerts, even
-            when the drop is smaller than ``min_step``.
+        escalate_below: Optional stricter level, or levels, whose crossing always
+            alerts, even when the drop is smaller than ``min_step``.
 
     Returns:
         True when a new alert should be sent.
@@ -286,21 +336,25 @@ def should_alert_value_drop(
         return False
 
     cached = _get_alerted_value(cache_key)
-    if cached < 0:
+    # A cached alert from an older threshold only counts if it would still be a breach.
+    if cached < 0 or cached >= threshold:
         return True
-    escalated = escalate_below is not None and value < escalate_below <= cached
-    if min_step > 0:
-        # Inclusive so a drop of exactly ``min_step`` (e.g. $1M -> $0) still alerts.
-        worsened = value <= cached - min_step
+    if escalate_below is None:
+        levels: tuple[float, ...] = ()
+    elif isinstance(escalate_below, tuple):
+        levels = escalate_below
     else:
-        worsened = value < cached
+        levels = (escalate_below,)
+    escalated = any(value < level <= cached for level in levels)
+    worsened = _meets_alert_step(cached - value, min_step) if min_step > 0 else value < cached
     should_alert = escalated or worsened
     if not should_alert:
-        # Recovered clear of the escalation band (by at least one step): re-arm it
-        # by resetting the baseline to the escalation level. Smaller rebounds keep
-        # the old baseline.
-        if escalate_below is not None and cached < escalate_below and value >= escalate_below + min_step:
-            cached = escalate_below
+        # Recovered clear of an escalation band (by at least one step): re-arm it
+        # by resetting the baseline to the highest such level. Smaller rebounds
+        # keep the old baseline.
+        rearmed = [level for level in levels if cached < level and _meets_alert_step(value - level, min_step)]
+        if rearmed:
+            cached = max(rearmed)
         set_fresh_cache_value(cache_key, cached)
     return should_alert
 
@@ -308,6 +362,7 @@ def should_alert_value_drop(
 def mark_alerted_value(cache_key: str, value: float) -> None:
     """Record the value a threshold alert fired for; call after send_alert() returns."""
     set_fresh_cache_value(cache_key, value)
+    mark_alert_sent(cache_key)
 
 
 def clear_alerted_value(cache_key: str) -> None:
@@ -406,7 +461,7 @@ def http_json(url: str, body: dict[str, Any]) -> dict[str, Any] | None:
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),
-        headers={"Accept": "application/json", "Content-Type": "application/json"},
+        headers={"Accept": "application/json", "Content-Type": "application/json", **envio_auth_headers()},
         method="POST",
     )
     try:
@@ -729,14 +784,15 @@ def check_tvl(usd3_tvl: float, susd3_tvl: float) -> None:
 
 
 def check_usd3_oc(susd3_backing: float, deployed_credit: float) -> None:
-    """Check USD3 protection using equivalent OC and junior-buffer metrics.
+    """Check USD3 protection using the junior buffer and its equivalent OC.
 
-    USD3 OC is deployed credit divided by senior at-risk credit after sUSD3
-    absorbs first losses: deployed / (deployed - sUSD3). Alert thresholds use
-    the direct OC ratio, so 111% means OC is below 1.11x. The junior-buffer
-    percentage is included in the same alert so the two equivalent views cannot
-    disagree. Deduped via cache: re-alerts only when OC drops at least
-    USD3_OC_REALERT_STEP further, or on the first crossing into CRITICAL.
+    The junior buffer is sUSD3 backing as a share of deployed credit, the first
+    loss sUSD3 absorbs before USD3. The equivalent OC is deployed credit divided
+    by senior at-risk credit: deployed / (deployed - sUSD3) = 1 / (1 - buffer).
+    Bands: MEDIUM below 6%, HIGH below 5%, CRITICAL below 2.5% buffer. Deduped
+    via cache: re-alerts only when the buffer drops at least
+    USD3_BUFFER_REALERT_STEP further, or on the first crossing into HIGH or
+    CRITICAL. While breached, HIGH also repeats every 24 hours and CRITICAL every 6.
 
     Args:
         susd3_backing: USD3 held by sUSD3, valued in USDC.
@@ -744,7 +800,7 @@ def check_usd3_oc(susd3_backing: float, deployed_credit: float) -> None:
     """
     if deployed_credit <= 0:
         # No deployed credit means nothing at risk: clear any outstanding alert.
-        clear_alerted_value(CACHE_KEY_USD3_OC_ALERTED)
+        clear_alerted_value(CACHE_KEY_USD3_BUFFER_ALERTED)
         return
 
     senior_at_risk = deployed_credit - susd3_backing
@@ -754,52 +810,61 @@ def check_usd3_oc(susd3_backing: float, deployed_credit: float) -> None:
             format_usd(susd3_backing),
             format_usd(deployed_credit),
         )
-        # Fully covered counts as recovered: clear any outstanding OC alert.
-        clear_alerted_value(CACHE_KEY_USD3_OC_ALERTED)
+        # Fully covered counts as recovered: clear any outstanding alert.
+        clear_alerted_value(CACHE_KEY_USD3_BUFFER_ALERTED)
         return
 
     buffer_ratio = susd3_backing / deployed_credit
     oc_ratio = deployed_credit / senior_at_risk
     oc_excess = oc_ratio - 1
     logger.info(
-        "USD3 protection: %.2f%% OC / %.2f%% junior buffer (deployed: %s / senior at-risk: %s)",
-        oc_ratio * 100,
+        "USD3 protection: %.2f%% junior buffer / %.2f%% OC (deployed: %s / senior at-risk: %s)",
         buffer_ratio * 100,
+        oc_ratio * 100,
         format_usd(deployed_credit),
         format_usd(senior_at_risk),
     )
 
-    if not should_alert_value_drop(
-        CACHE_KEY_USD3_OC_ALERTED,
-        oc_ratio,
-        USD3_OC_HIGH_THRESHOLD,
-        min_step=USD3_OC_REALERT_STEP,
-        escalate_below=USD3_OC_CRITICAL_THRESHOLD,
-    ):
+    newly_breached = should_alert_value_drop(
+        CACHE_KEY_USD3_BUFFER_ALERTED,
+        buffer_ratio,
+        USD3_BUFFER_MEDIUM_THRESHOLD,
+        min_step=USD3_BUFFER_REALERT_STEP,
+        escalate_below=(USD3_BUFFER_HIGH_THRESHOLD, USD3_BUFFER_CRITICAL_THRESHOLD),
+    )
+    if buffer_ratio >= USD3_BUFFER_MEDIUM_THRESHOLD:
         return
 
-    if oc_ratio < USD3_OC_CRITICAL_THRESHOLD:
+    if buffer_ratio < USD3_BUFFER_CRITICAL_THRESHOLD:
         severity = AlertSeverity.CRITICAL
         title = "3Jane USD3 Protection Critical"
-        threshold = USD3_OC_CRITICAL_THRESHOLD
-    else:
+        threshold = USD3_BUFFER_CRITICAL_THRESHOLD
+    elif buffer_ratio < USD3_BUFFER_HIGH_THRESHOLD:
         severity = AlertSeverity.HIGH
         title = "3Jane USD3 Protection Low"
-        threshold = USD3_OC_HIGH_THRESHOLD
+        threshold = USD3_BUFFER_HIGH_THRESHOLD
+    else:
+        severity = AlertSeverity.MEDIUM
+        title = "3Jane USD3 Protection Warning"
+        threshold = USD3_BUFFER_MEDIUM_THRESHOLD
 
-    threshold_buffer = 1 - 1 / threshold
+    threshold_oc = 1 / (1 - threshold)
 
     message = (
-        f"🚨 *{title}*\n"
-        f"📊 USD3 OC: {oc_ratio:.2%} ({oc_ratio:.4f}x; {oc_excess:.2%} excess)\n"
+        f"*{title}*\n"
         f"🛡️ Junior buffer: {buffer_ratio:.2%} of deployed credit\n"
+        f"📊 USD3 OC: {oc_ratio:.2%} ({oc_ratio:.4f}x; {oc_excess:.2%} excess)\n"
         f"💰 Deployed: {format_usd(deployed_credit)} | Senior at-risk: {format_usd(senior_at_risk)}\n"
         f"🛡️ sUSD3 subordination: {format_usd(susd3_backing)}\n"
-        f"⚠️ Threshold: {threshold:.0%} OC / {threshold_buffer:.2%} junior buffer\n"
+        f"⚠️ Threshold: {threshold:.2%} junior buffer / {threshold_oc:.2%} OC\n"
         f"🔗 [USD3](https://etherscan.io/address/{USD3_ADDRESS})"
     )
-    send_alert(Alert(severity, message, PROTOCOL))
-    mark_alerted_value(CACHE_KEY_USD3_OC_ALERTED, oc_ratio)
+    alert = Alert(severity, message, PROTOCOL)
+    if newly_breached:
+        send_alert(alert)
+        mark_alerted_value(CACHE_KEY_USD3_BUFFER_ALERTED, buffer_ratio)
+    else:
+        remind_if_due(CACHE_KEY_USD3_BUFFER_ALERTED, alert)
 
 
 def check_insurance_fund(
@@ -834,37 +899,137 @@ def check_insurance_fund(
         set_cache_value(CACHE_KEY_INSURANCE_FUND_SHARES, current_shares)
 
 
-def check_withdraw_limit(withdraw_limit: float) -> None:
-    """Alert when USD3 withdraw liquidity drops below the safety threshold.
+def format_liquidity_breakdown(liquidity: Usd3Liquidity, show_withdrawable: bool = True) -> str:
+    """Format USD3 idle, ring-fenced and withdrawable cash for an alert message.
+
+    Args:
+        liquidity: USD3 cash position.
+        show_withdrawable: Include the withdrawable line; off when the alert headline already shows it.
+
+    Returns:
+        Multi-line Markdown breakdown.
+    """
+    withdrawable_line = (
+        f"🏧 Withdrawable by USD3 holders: {format_usd(liquidity.withdrawable)}\n" if show_withdrawable else ""
+    )
+    return (
+        f"💧 Idle cash: {format_usd(liquidity.idle)} ({liquidity.idle_ratio:.2%} of "
+        f"{format_usd(liquidity.tvl)} TVL)\n"
+        f"🔒 Ring-fenced (LCC): {format_usd(liquidity.ring_fenced)}\n"
+        f"{withdrawable_line}"
+        "ℹ️ The fence limits holder withdrawals during normal operation. Management can release it via the "
+        "24h timelock. Shutdown bypasses the fence. Borrowers can still draw fenced cash when lending is open.\n"
+        f"🔗 [USD3](https://etherscan.io/address/{USD3_ADDRESS})"
+    )
+
+
+def check_withdraw_limit(withdraw_limit: float, liquidity: Usd3Liquidity | None = None) -> None:
+    """Alert when USD3 withdrawable liquidity drops below the safety threshold.
 
     availableWithdrawLimit is the USDC the USD3 vault can immediately honor for
     withdrawals. When it falls below the threshold, withdrawals may queue or
     stall, signalling a liquidity squeeze on the senior tranche.
     Deduped via cache: re-alerts only when the limit drops at least
     WITHDRAW_LIMIT_REALERT_STEP further, or when it first falls below
-    WITHDRAW_LIMIT_DRAINED_THRESHOLD (effectively drained).
+    WITHDRAW_LIMIT_DRAINED_THRESHOLD (effectively drained). While the limit stays
+    low the alert also repeats every 24 hours.
+
+    The alert is HIGH but does not emergency-dispatch: blocked exits are not a
+    loss, and a vault with no withdrawable cash cannot be exited anyway.
 
     Args:
         withdraw_limit: USD3 availableWithdrawLimit in USDC.
+        liquidity: Optional cash breakdown from the same block.
     """
-    logger.info("USD3 available withdraw limit: %s", format_usd(withdraw_limit))
+    if liquidity is None:
+        logger.info("USD3 available withdraw limit: %s", format_usd(withdraw_limit))
+    else:
+        logger.info(
+            "USD3 liquidity — idle: %s (%.2f%% of TVL), ring-fenced: %s, withdrawable: %s",
+            format_usd(liquidity.idle),
+            liquidity.idle_ratio * 100,
+            format_usd(liquidity.ring_fenced),
+            format_usd(withdraw_limit),
+        )
 
-    if should_alert_value_drop(
+    newly_breached = should_alert_value_drop(
         CACHE_KEY_WITHDRAW_LIMIT_ALERTED,
         withdraw_limit,
         WITHDRAW_LIMIT_THRESHOLD,
         min_step=WITHDRAW_LIMIT_REALERT_STEP,
         escalate_below=WITHDRAW_LIMIT_DRAINED_THRESHOLD,
+    )
+    if withdraw_limit >= WITHDRAW_LIMIT_THRESHOLD:
+        return
+
+    breakdown = (
+        format_liquidity_breakdown(liquidity, show_withdrawable=False)
+        if liquidity is not None
+        else f"ℹ️ Idle and ring-fenced liquidity unavailable\n🔗 [USD3](https://etherscan.io/address/{USD3_ADDRESS})"
+    )
+    message = (
+        f"*3Jane USD3 Withdrawable Liquidity Low*\n"
+        f"📉 Available withdraw limit: {format_usd(withdraw_limit)} "
+        f"(threshold {format_usd(WITHDRAW_LIMIT_THRESHOLD)})\n"
+        f"⚠️ Senior-tranche withdrawals may queue or stall\n"
+        f"{breakdown}"
+    )
+    alert = Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False)
+    if newly_breached:
+        send_alert(alert)
+        mark_alerted_value(CACHE_KEY_WITHDRAW_LIMIT_ALERTED, withdraw_limit)
+    else:
+        remind_if_due(CACHE_KEY_WITHDRAW_LIMIT_ALERTED, alert)
+
+
+def check_idle_liquidity(liquidity: Usd3Liquidity) -> None:
+    """Alert when USD3's unlent cash drops below a share of its TVL.
+
+    Idle cash counts ring-fenced liquidity: borrowers are not bound by the
+    fence, so a falling idle ratio means the market is being lent out whether
+    or not that cash was reserved. Deduped via cache: re-alerts only when the
+    ratio drops at least IDLE_LIQUIDITY_REALERT_STEP further; recovering to the
+    threshold re-arms.
+
+    Args:
+        liquidity: USD3 cash position.
+    """
+    if liquidity.tvl <= 0:
+        return
+
+    if should_alert_value_drop(
+        CACHE_KEY_IDLE_LIQUIDITY_ALERTED,
+        liquidity.idle_ratio,
+        IDLE_LIQUIDITY_RATIO_THRESHOLD,
+        min_step=IDLE_LIQUIDITY_REALERT_STEP,
     ):
         message = (
-            f"🚨 *3Jane USD3 Withdraw Liquidity Low*\n"
-            f"📉 Available withdraw limit: {format_usd(withdraw_limit)} "
-            f"(threshold {format_usd(WITHDRAW_LIMIT_THRESHOLD)})\n"
-            f"⚠️ Senior-tranche withdrawals may queue or stall\n"
-            f"🔗 [USD3](https://etherscan.io/address/{USD3_ADDRESS})"
+            f"*3Jane USD3 Idle Liquidity Low*\n"
+            f"📉 Idle cash is {liquidity.idle_ratio:.2%} of TVL "
+            f"(threshold {IDLE_LIQUIDITY_RATIO_THRESHOLD:.0%})\n"
+            f"⚠️ Borrowers have drawn most of the market's cash\n"
+            f"{format_liquidity_breakdown(liquidity)}"
         )
-        send_alert(Alert(AlertSeverity.MEDIUM, message, PROTOCOL))
-        mark_alerted_value(CACHE_KEY_WITHDRAW_LIMIT_ALERTED, withdraw_limit)
+        try:
+            send_alert(Alert(AlertSeverity.LOW, message, PROTOCOL))
+        except TelegramError as exc:
+            logger.warning("USD3 idle liquidity alert delivery failed: %s", exc)
+            return
+        mark_alerted_value(CACHE_KEY_IDLE_LIQUIDITY_ALERTED, liquidity.idle_ratio)
+
+
+def read_usd3_local_liquidity(client: Web3Client, usd3_vault: Contract, block_number: int) -> tuple[int, int, int]:
+    """Read the ring fence, local waUSDC and local USDC in raw units at the pinned block."""
+    usdc = client.eth.contract(address=USDC_ADDRESS, abi=ABI_ERC20)
+    with client.batch_requests() as batch:
+        batch.add(usd3_vault.functions.ringFencedLiquidity().call(block_identifier=block_number))
+        batch.add(usd3_vault.functions.balanceOfWaUSDC().call(block_identifier=block_number))
+        batch.add(usdc.functions.balanceOf(USD3_ADDRESS).call(block_identifier=block_number))
+        responses = client.execute_batch(batch)
+        if len(responses) != 3:
+            raise ValueError(f"Expected 3 local liquidity responses, got {len(responses)}")
+    ring_fenced, local_wausdc, local_usdc = responses
+    return int(ring_fenced), int(local_wausdc), int(local_usdc)
 
 
 def read_vault_shutdown(client: Any, usd3_vault: Any, susd3_vault: Any, block_number: int) -> tuple[bool, bool]:
@@ -891,11 +1056,21 @@ def read_vault_shutdown(client: Any, usd3_vault: Any, susd3_vault: Any, block_nu
     return bool(responses[0]), bool(responses[1])
 
 
+def _alert_flag(cache_key: str, newly_set: bool, message: str) -> None:
+    """Send a CRITICAL alert for a flag that is set: at once when new, then every 6 hours."""
+    alert = Alert(AlertSeverity.CRITICAL, message, PROTOCOL)
+    if newly_set:
+        send_alert(alert)
+        mark_alert_sent(cache_key)
+    else:
+        remind_if_due(cache_key, alert)
+
+
 def check_vault_shutdown(usd3_shutdown: bool, susd3_shutdown: bool) -> None:
     """Check if either vault has been emergency shut down.
 
-    Uses alert-once pattern: only sends alert when shutdown state transitions
-    from False to True.
+    Alerts when shutdown state transitions from False to True, then every 6
+    hours while the vault stays shut down.
 
     Args:
         usd3_shutdown: USD3 isShutdown() read at the run's pinned block.
@@ -903,26 +1078,24 @@ def check_vault_shutdown(usd3_shutdown: bool, susd3_shutdown: bool) -> None:
     """
     logger.info("Vault shutdown — USD3: %s, sUSD3: %s", usd3_shutdown, susd3_shutdown)
 
-    # Alert once on USD3 shutdown
     previous_usd3_shutdown = get_fresh_cache_value(CACHE_KEY_SHUTDOWN_USD3)
-    if usd3_shutdown and previous_usd3_shutdown == 0:
+    if usd3_shutdown:
         message = (
             f"🚨 *3Jane USD3 Vault SHUTDOWN*\n"
             f"⚠️ USD3 vault has entered emergency shutdown\n"
             f"🔗 [USD3](https://etherscan.io/address/{USD3_ADDRESS})"
         )
-        send_alert(Alert(AlertSeverity.CRITICAL, message, PROTOCOL))
+        _alert_flag(CACHE_KEY_SHUTDOWN_USD3, previous_usd3_shutdown == 0, message)
     set_fresh_cache_value(CACHE_KEY_SHUTDOWN_USD3, float(usd3_shutdown))
 
-    # Alert once on sUSD3 shutdown
     previous_susd3_shutdown = get_fresh_cache_value(CACHE_KEY_SHUTDOWN_SUSD3)
-    if susd3_shutdown and previous_susd3_shutdown == 0:
+    if susd3_shutdown:
         message = (
             f"🚨 *3Jane sUSD3 Vault SHUTDOWN*\n"
             f"⚠️ sUSD3 vault has entered emergency shutdown\n"
             f"🔗 [sUSD3](https://etherscan.io/address/{SUSD3_ADDRESS})"
         )
-        send_alert(Alert(AlertSeverity.CRITICAL, message, PROTOCOL))
+        _alert_flag(CACHE_KEY_SHUTDOWN_SUSD3, previous_susd3_shutdown == 0, message)
     set_fresh_cache_value(CACHE_KEY_SHUTDOWN_SUSD3, float(susd3_shutdown))
 
 
@@ -1034,13 +1207,13 @@ def check_protocol_paused(is_paused: bool) -> None:
     logger.info("Protocol IS_PAUSED: %s", is_paused)
 
     previous_paused = get_fresh_cache_value(CACHE_KEY_IS_PAUSED)
-    if is_paused and previous_paused == 0:
+    if is_paused:
         message = (
             f"🚨 *3Jane Protocol PAUSED*\n"
             f"⚠️ ProtocolConfig IS_PAUSED flipped to true\n"
             f"🔗 [ProtocolConfig](https://etherscan.io/address/{PROTOCOL_CONFIG_ADDRESS})"
         )
-        send_alert(Alert(AlertSeverity.CRITICAL, message, PROTOCOL))
+        _alert_flag(CACHE_KEY_IS_PAUSED, previous_paused == 0, message)
     set_fresh_cache_value(CACHE_KEY_IS_PAUSED, float(is_paused))
 
 
@@ -1172,32 +1345,67 @@ def _evaluate_verified_report() -> dict[str, str] | None:
     return None
 
 
+def _alert_verified_issues(issues: dict[str, str], cache_key: str, severity: AlertSeverity, title: str) -> None:
+    """Send one alert when a group of Verified issues changes, then remember the group.
+
+    Clearing a group sends nothing. The group is stored only after the alert is
+    accepted, so a failed send retries on the next run.
+
+    Args:
+        issues: Issue key to description for this group.
+        cache_key: Monitor state key holding the last alerted group.
+        severity: Alert severity for this group.
+        title: Alert heading.
+    """
+    current = json.dumps(sorted(issues)) if issues else ""
+    previous = get_last_value_for_key_from_file(CACHE_FILENAME, cache_key) or ""
+    if current == previous:
+        return
+    if issues:
+        details = "\n".join(f"- {escape_markdown(detail)}" for detail in issues.values())
+        send_alert(
+            Alert(severity, f"*{title}*\n{details}\n[DefiLlama Verified]({VERIFIED_FEED.dashboard_url})", PROTOCOL)
+        )
+    set_cache_value(cache_key, current)
+
+
 def check_defillama_verified() -> None:
-    """Check the offchain loan record in isolation from the core 3Jane checks."""
+    """Check the offchain loan record in isolation from the core 3Jane checks.
+
+    DefiLlama reporting a record as not up to date, or a required source missing,
+    is a MEDIUM alert. Old documents and timestamps are LOW: DefiLlama keeps
+    counting them, so they are disclosure lag, not a failed verification.
+    """
     try:
         issues = _evaluate_verified_report()
-        if issues is None:
-            return
-        current = json.dumps(sorted(issues)) if issues else ""
-        previous = get_last_value_for_key_from_file(CACHE_FILENAME, CACHE_KEY_VERIFIED_ISSUES) or ""
-        if current == previous:
-            return
-        if issues:
-            details = "\n".join(f"- {escape_markdown(detail)}" for detail in issues.values())
-            send_alert(
-                Alert(
-                    AlertSeverity.MEDIUM,
-                    f"*3Jane DefiLlama Verified source issues*\n{details}\n"
-                    f"[DefiLlama Verified]({VERIFIED_FEED.dashboard_url})",
-                    PROTOCOL,
-                )
-            )
-        set_cache_value(CACHE_KEY_VERIFIED_ISSUES, current)
     except Exception:
-        # Failure boundary: the onchain checks in main() must still run. Feed and
-        # evaluation failures were already counted; this only catches alert
-        # delivery and cache errors, which retry on the next run.
-        logger.exception("DefiLlama Verified alerting failed")
+        logger.exception("DefiLlama Verified check failed")
+        return
+    if issues is None:
+        return
+    groups = (
+        (
+            {key: detail for key, detail in issues.items() if not is_stale_issue(key)},
+            CACHE_KEY_VERIFIED_ISSUES,
+            AlertSeverity.MEDIUM,
+            "3Jane DefiLlama Verified source issues",
+        ),
+        (
+            {key: detail for key, detail in issues.items() if is_stale_issue(key)},
+            CACHE_KEY_VERIFIED_STALE_ISSUES,
+            AlertSeverity.LOW,
+            "3Jane DefiLlama Verified stale data",
+        ),
+    )
+    for group, cache_key, severity, title in groups:
+        try:
+            _alert_verified_issues(group, cache_key, severity, title)
+        except Exception:
+            # Failure boundary: the other group and the onchain checks in main()
+            # must still run. Feed and evaluation failures were already counted;
+            # this only catches alert delivery and cache errors, which retry on
+            # the next run.
+            logger.exception("DefiLlama Verified %s alerting failed", severity.value)
 
 
 def main() -> None:
@@ -1260,6 +1468,7 @@ def main() -> None:
         if len(market_liquidity) != 4:
             raise ValueError(f"Expected 4 market liquidity values, got {len(market_liquidity)}")
         total_borrow_wausdc = market_liquidity[2]
+        market_idle_wausdc = market_liquidity[3]
         previous_insurance_shares = get_cache_int(CACHE_KEY_INSURANCE_FUND_SHARES)
         insurance_outflow_shares = max(previous_insurance_shares - insurance_fund_shares, 0)
 
@@ -1325,7 +1534,20 @@ def main() -> None:
             insurance_fund_assets,
             insurance_outflow_assets,
         )
-        check_withdraw_limit(withdraw_limit)
+        liquidity = None
+        try:
+            ring_fenced_raw, local_wausdc, local_usdc_raw = read_usd3_local_liquidity(client, usd3_vault, block_number)
+        except (Web3Exception, TypeError, ValueError) as exc:
+            logger.warning("USD3 liquidity breakdown unavailable: %s", exc)
+        else:
+            idle_raw = local_usdc_raw + (market_idle_wausdc + local_wausdc) * wausdc_assets_per_scale // RATE_SCALE
+            liquidity = Usd3Liquidity(
+                tvl=usd3_tvl,
+                idle=idle_raw / ONE_SHARE,
+                ring_fenced=ring_fenced_raw / ONE_SHARE,
+                withdrawable=withdraw_limit,
+            )
+        check_withdraw_limit(withdraw_limit, liquidity)
         # Separate batch (same pinned block) so a failing shutdown read cannot
         # take down the core reads above and skip PPS/OC/liquidity checks.
         check_vault_shutdown(*read_vault_shutdown(client, usd3_vault, susd3_vault, block_number))
@@ -1333,6 +1555,8 @@ def main() -> None:
         check_nominal_backing_floor(nominal_floor, susd3_backing)
         check_protocol_paused(is_paused)
         check_borrower_default_watch(grace_period_seconds, delinquency_period_seconds)
+        if liquidity is not None:
+            check_idle_liquidity(liquidity)
 
         logger.info(
             "Monitoring complete — USD3 PPS: %.8f, TVL: %s | sUSD3 PPS: %.8f, TVL: %s USD3",

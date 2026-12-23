@@ -166,7 +166,8 @@ class Worker:
         helpers: list[asyncio.Task[None]] = []
         if self.notices is not None:
             # Not in self._tasks: a dead notifier must not trip the watchdog.
-            helpers.append(asyncio.create_task(self.notices.notifier.run(), name="notifier"))
+            for name, notifier in self.notices.notifiers():
+                helpers.append(asyncio.create_task(notifier.run(), name=name))
             if self.config.transport in ("both", "ws"):
                 self.notices.ws_disconnected(self.started_at, "not connected yet")
         if self.supervised:
@@ -305,8 +306,13 @@ class Worker:
                 _logger.warning(
                     "%s chain %s: HTTP found %s events before WS: %s", name, chain.chain_id, chain.new, chain.new_ids
                 )
-            elif chain.new:
+            elif chain.new and chain.initialized:
+                # First run or backfill: the ids can run to thousands, so log the count only.
                 _logger.info("%s chain %s: %s new events via %s", name, chain.chain_id, chain.new, SOURCE_HTTP)
+            elif chain.new:
+                _logger.info(
+                    "%s chain %s: %s new events via %s: %s", name, chain.chain_id, chain.new, SOURCE_HTTP, chain.new_ids
+                )
         _logger.info("%s reconcile done in %.0fms (ok=%s)", name, report.duration_ms, report.ok)
 
     def health(self) -> dict[str, Any]:

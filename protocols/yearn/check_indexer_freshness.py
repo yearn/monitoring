@@ -39,7 +39,7 @@ from dotenv import load_dotenv
 from utils.cache import cache_filename, get_last_value_for_key_from_file, write_last_value_to_file
 from utils.chains import Chain
 from utils.formatting import format_duration, redact_urls
-from utils.http_client import request_with_retry
+from utils.http_client import envio_auth_headers, request_with_retry
 from utils.logger import get_logger
 from utils.telegram import send_envio_error_message
 from utils.web3_wrapper import ChainManager
@@ -95,7 +95,6 @@ CACHE_KEY_UNKNOWN_ALERT_PREFIX = "YEARN_INDEXER_UNKNOWN_ALERT_"
 # feeding a monitor.
 EXPECTED_CHAINS: tuple[Chain, ...] = (
     Chain.MAINNET,
-    Chain.POLYGON,
     Chain.BASE,
     Chain.ARBITRUM,
     Chain.KATANA,
@@ -168,7 +167,9 @@ def fetch_chain_metadata() -> list[dict]:
         )
 
     try:
-        response = request_with_retry("post", ENVIO_GRAPHQL_URL, json={"query": CHAIN_METADATA_QUERY})
+        response = request_with_retry(
+            "post", ENVIO_GRAPHQL_URL, json={"query": CHAIN_METADATA_QUERY}, headers=envio_auth_headers()
+        )
         payload = response.json()
     except (requests.RequestException, ValueError) as exc:
         raise IndexerUnavailableError(f"GraphQL request to {ENVIO_GRAPHQL_URL} failed: {exc}") from exc

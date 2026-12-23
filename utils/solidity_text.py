@@ -138,11 +138,6 @@ def declares_contract(source: str, name: str) -> bool:
     return _find_declaration(strip_noise(source), name) is not None
 
 
-def declared_names(source: str) -> list[str]:
-    """Every contract, library and interface this file declares, in order."""
-    return [name for name, _ in declarations(source)]
-
-
 def declarations(source: str) -> list[tuple[str, str]]:
     """(name, kind) for every declaration in the file; kind is contract/library/interface."""
     return [(m.group(2), m.group(1)) for m in _ANY_DECLARATION_RE.finditer(strip_noise(source))]

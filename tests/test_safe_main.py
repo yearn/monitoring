@@ -513,6 +513,23 @@ class TestCheckForPendingTransactions(unittest.TestCase):
             )
         mock_send.assert_called_once()
 
+    def test_gist_context_includes_nonce_and_safe_queue_url(self):
+        safe_main = self._import_safe_main()
+        safe_address = "0xFEB4acf3df3cDEA7399794D0869ef76A6EfAff52"
+        with (
+            patch.object(safe_main, "YEARN_EXPECTED_PROPOSERS", {}),
+            patch.object(safe_main, "_explain_safe_tx", return_value=None) as mock_explain,
+            patch.object(safe_main, "send_telegram_message", return_value=True),
+            patch.object(safe_main, "mark_tx_handled"),
+        ):
+            safe_main.check_for_pending_transactions(safe_address, "mainnet", "CAP", [self._tx(3438)])
+
+        self.assertEqual(mock_explain.call_args.kwargs["nonce"], 3438)
+        self.assertEqual(
+            mock_explain.call_args.kwargs["safe_url"],
+            f"https://app.safe.global/transactions/queue?safe=eth:{safe_address}",
+        )
+
     def test_explain_safe_tx_forwards_empty_calldata(self):
         safe_main = self._import_safe_main()
         safe_tx_hash = "0x" + "12" * 32
@@ -528,12 +545,18 @@ class TestCheckForPendingTransactions(unittest.TestCase):
                 protocol="YEARN_MS",
                 safe_address="0xFEB4acf3df3cDEA7399794D0869ef76A6EfAff52",
                 additional_info=None,
+                nonce=2281,
+                safe_url=safe_main.get_safe_url("0xFEB4acf3df3cDEA7399794D0869ef76A6EfAff52", "mainnet"),
             )
 
         mock_explain.assert_called_once()
         self.assertEqual(mock_explain.call_args.kwargs["calldata"], "0x")
         self.assertEqual(mock_explain.call_args.kwargs["value"], 1)
         self.assertEqual(mock_explain.call_args.kwargs["safe_tx_hash"], safe_tx_hash)
+        self.assertEqual(mock_explain.call_args.kwargs["nonce"], 2281)
+        queue_url = safe_main.get_safe_url("0xFEB4acf3df3cDEA7399794D0869ef76A6EfAff52", "mainnet")
+        self.assertEqual(mock_explain.call_args.kwargs["safe_url"], queue_url)
+        self.assertNotIn(queue_url, mock_explain.call_args.kwargs["context_note"])
 
     def _multisend_tx(self, inner_operations: list[int]) -> dict:
         from tests.test_safe_multisend import MULTISEND_CALL_ONLY, pack_multisend
@@ -549,17 +572,24 @@ class TestCheckForPendingTransactions(unittest.TestCase):
     def _explain_multisend(self, tx: dict):
         safe_main = self._import_safe_main()
         with patch.object(safe_main, "explain_batch_transaction", return_value=None) as mock_batch:
+            safe_address = "0xFEB4acf3df3cDEA7399794D0869ef76A6EfAff52"
             safe_main._explain_safe_tx(
                 tx=tx,
                 target=tx["to"],
                 hex_data=tx["data"],
                 chain_id=1,
                 protocol="YEARN_MS",
-                safe_address="0xFEB4acf3df3cDEA7399794D0869ef76A6EfAff52",
+                safe_address=safe_address,
                 additional_info=None,
+                nonce=int(tx["nonce"]),
+                safe_url=safe_main.get_safe_url(safe_address, "mainnet"),
             )
         mock_batch.assert_called_once()
-        return mock_batch.call_args.kwargs
+        kwargs = mock_batch.call_args.kwargs
+        self.assertEqual(kwargs["nonce"], int(tx["nonce"]))
+        self.assertEqual(kwargs["safe_url"], safe_main.get_safe_url(safe_address, "mainnet"))
+        self.assertNotIn(kwargs["safe_url"], kwargs["context_note"])
+        return kwargs
 
     def test_all_call_multisend_is_simulated_as_a_bundle(self):
         """MultiSend inner CALLs run from the Safe, so a bundle from the Safe is the real execution."""

@@ -1,11 +1,13 @@
 """Tests for telegram."""
 
 import os
+import socket
 import unittest
 from unittest import mock
 from unittest.mock import patch
 
 import requests
+from urllib3.exceptions import MaxRetryError, NameResolutionError, NewConnectionError, ProtocolError
 
 from utils.telegram import TelegramError, send_envio_error_message, send_error_message, send_telegram_message
 
@@ -415,6 +417,26 @@ class TestTelegramHardening(unittest.TestCase):
         self.assertEqual(mock_post.call_count, 2)
         mock_sleep.assert_called_once_with(3)
 
+    @patch("utils.telegram.store.record_alert", return_value=1)
+    @patch("utils.telegram.requests.post")
+    def test_history_message_replaces_the_stored_text_on_every_path(self, mock_post, mock_record):
+        mock_post.return_value = mock.Mock(status_code=200, raise_for_status=mock.Mock(return_value=None))
+        test_chat = {"TELEGRAM_TEST_CHAT_ID": "t"}
+        environments = [
+            self._ENV,
+            {**self._ENV, "LOG_LEVEL": "DEBUG"},
+            {**self._ENV, "TELEGRAM_CHAT_ID_TEST": ""},
+            {**self._ENV, **test_chat, "TELEGRAM_BOT_TOKEN_DEFAULT": "123:tok"},
+            {**self._ENV, **test_chat, "TELEGRAM_BOT_TOKEN_DEFAULT": ""},
+        ]
+        for env in environments:
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                mock_record.reset_mock()
+                send_telegram_message("private figures", "test", plain_text=True, history_message="public")
+                mock_record.assert_called_once()
+                self.assertEqual(mock_record.call_args.kwargs["message"], "public")
+        self.assertIn("private figures", mock_post.call_args_list[0].kwargs["json"]["text"])
+
     @patch("utils.telegram.time.sleep")
     @patch("utils.telegram.requests.post")
     def test_long_retry_after_is_not_waited(self, mock_post, mock_sleep):
@@ -425,6 +447,106 @@ class TestTelegramHardening(unittest.TestCase):
 
         self.assertEqual(mock_post.call_count, 1)
         mock_sleep.assert_not_called()
+
+    @staticmethod
+    def _http_error(status_code: int, text: str) -> mock.Mock:
+        response = mock.Mock(status_code=status_code, text=text)
+        response.json.return_value = {"ok": False}
+        response.raise_for_status.side_effect = requests.HTTPError(str(status_code), response=response)
+        return response
+
+    @patch("utils.telegram.time.sleep")
+    @patch("utils.telegram.requests.post")
+    def test_server_error_is_retried(self, mock_post, mock_sleep):
+        ok = mock.Mock(status_code=200, raise_for_status=mock.Mock(return_value=None))
+        mock_post.side_effect = [self._http_error(502, "Bad Gateway"), ok]
+
+        with patch.dict(os.environ, self._ENV):
+            self.assertTrue(send_telegram_message("msg", "test"))
+
+        self.assertEqual(mock_post.call_count, 2)
+        mock_sleep.assert_called_once_with(1)
+
+    @patch("utils.telegram.time.sleep")
+    @patch("utils.telegram.requests.post")
+    def test_client_error_is_not_retried(self, mock_post, mock_sleep):
+        mock_post.return_value = self._http_error(400, "Bad Request: chat not found")
+
+        with patch.dict(os.environ, self._ENV), self.assertRaises(TelegramError):
+            send_telegram_message("msg", "test")
+
+        self.assertEqual(mock_post.call_count, 1)
+        mock_sleep.assert_not_called()
+
+    @patch("utils.telegram.time.sleep")
+    @patch("utils.telegram.requests.post")
+    def test_connect_timeout_retry_is_not_flagged_as_duplicate(self, mock_post, mock_sleep):
+        ok = mock.Mock(status_code=200, raise_for_status=mock.Mock(return_value=None))
+        mock_post.side_effect = [requests.ConnectTimeout("connect timed out"), ok]
+
+        with patch.dict(os.environ, self._ENV), patch("utils.telegram.store.update_alert_delivery") as update:
+            send_telegram_message("msg", "test")
+
+        self.assertEqual(mock_post.call_count, 2)
+        self.assertIsNone(update.call_args.kwargs["error"])
+
+    @patch("utils.telegram.time.sleep")
+    @patch("utils.telegram.requests.post")
+    def test_refused_connection_and_dns_failure_retries_are_not_flagged_as_duplicate(self, mock_post, mock_sleep):
+        # requests wraps both as ConnectionError(MaxRetryError(reason=NewConnectionError)):
+        # the TCP connection never opened, so Telegram cannot have the first attempt.
+        url = "https://api.telegram.org/bot123:tok/sendMessage"
+        reasons = {
+            "refused": NewConnectionError(
+                mock.Mock(), "Failed to establish a new connection: [Errno 61] Connection refused"
+            ),
+            "dns": NameResolutionError(
+                "api.telegram.org", mock.Mock(), socket.gaierror(8, "nodename nor servname provided")
+            ),
+        }
+        ok = mock.Mock(status_code=200, raise_for_status=mock.Mock(return_value=None))
+        for label, reason in reasons.items():
+            with self.subTest(label):
+                mock_post.reset_mock()
+                error = requests.ConnectionError(MaxRetryError(mock.Mock(), url, reason))
+                mock_post.side_effect = [error, ok]
+
+                with patch.dict(os.environ, self._ENV), patch("utils.telegram.store.update_alert_delivery") as update:
+                    send_telegram_message("msg", "test")
+
+                self.assertEqual(mock_post.call_count, 2)
+                self.assertIsNone(update.call_args.kwargs["error"])
+
+    @patch("utils.telegram.time.sleep")
+    @patch("utils.telegram.requests.post")
+    def test_body_cut_off_after_headers_is_retried_as_possible_duplicate(self, mock_post, mock_sleep):
+        # A reset while reading the response body raises ChunkedEncodingError, which is
+        # not a ConnectionError. Telegram may already have accepted the message.
+        ok = mock.Mock(status_code=200, raise_for_status=mock.Mock(return_value=None))
+        cut_off = requests.exceptions.ChunkedEncodingError(
+            ProtocolError("Response ended prematurely"),
+        )
+        mock_post.side_effect = [cut_off, ok]
+
+        with patch.dict(os.environ, self._ENV), patch("utils.telegram.store.update_alert_delivery") as update:
+            self.assertTrue(send_telegram_message("msg", "test"))
+
+        self.assertEqual(mock_post.call_count, 2)
+        mock_sleep.assert_called_once_with(1)
+        self.assertIn("possible duplicate", update.call_args.kwargs["error"])
+        self.assertIn("ChunkedEncodingError", update.call_args.kwargs["error"])
+
+    @patch("utils.telegram.time.sleep")
+    @patch("utils.telegram.requests.post")
+    def test_retry_failure_text_redacts_bot_token(self, mock_post, mock_sleep):
+        url = "https://api.telegram.org/bot123:tok/sendMessage"
+        mock_post.side_effect = requests.ConnectionError(f"Max retries exceeded with url: {url}")
+
+        with patch.dict(os.environ, self._ENV), self.assertRaises(TelegramError) as raised:
+            send_telegram_message("msg", "test")
+
+        self.assertEqual(mock_post.call_count, 3)
+        self.assertNotIn("123:tok", str(raised.exception))
 
     @patch("utils.telegram.requests.post")
     def test_secrets_are_redacted_before_send(self, mock_post):

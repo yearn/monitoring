@@ -5,15 +5,18 @@ import io
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor, wait
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from time import monotonic
 
 from utils.chains import EXPLORER_URLS
 from utils.disk_cache import DiskCache
 from utils.file_lock import LockTimeout, file_lock
+from utils.linked_libraries import LIBRARIES_NOT_COMPARED, NOT_LINKED, Relink, relinked_libraries
 from utils.logger import get_logger
-from utils.source_context import fetch_contract_from_provider, fetch_verified_contract
+from utils.source_context import fetch_verified_contract
 from utils.source_diff import diff_compiler_settings, pair_moved_sources
+from utils.source_pair import MIXED_PROVIDERS_NOTE, align_source_providers
+from utils.sourcify_contract import SOURCIFY_REPO_URL
 from utils.verified_contract import VerifiedContract
 from utils.wavey_gist import upload_to_gist
 
@@ -32,7 +35,8 @@ MIN_REQUEST_SECONDS = 1
 # Extra wait after the deadline for a job finishing its last bounded request.
 DEADLINE_GRACE_SECONDS = 2
 MAX_DIFF_WORKERS = 4
-_diff_cache = DiskCache("wavey-upgrade-diffs-v1", max_entries=2048)
+# Bump the version when a comparison fix makes already published gists wrong.
+_diff_cache = DiskCache("wavey-upgrade-diffs-v2", max_entries=2048)
 
 
 @dataclass(frozen=True)
@@ -179,11 +183,18 @@ def format_upgrade_report_links(upgrades: list[UpgradeDiffLink], urls: dict[str,
     )
 
 
-def _address_link(address: str, chain_id: int, *, code: bool = False) -> str:
+def _address_link(address: str, chain_id: int) -> str:
     """Render a full address with an explorer link where available."""
     explorer = EXPLORER_URLS.get(chain_id)
-    anchor = "#code" if code else ""
-    return f"[`{address}`]({explorer}/address/{address}{anchor})" if explorer else f"`{address}`"
+    return f"[`{address}`]({explorer}/address/{address})" if explorer else f"`{address}`"
+
+
+def _source_link(address: str, chain_id: int, contract: VerifiedContract) -> str:
+    """Link an address to its source at the provider the record came from."""
+    if contract.provider == "Sourcify":
+        return f"[`{address}`]({SOURCIFY_REPO_URL}/{chain_id}/{address})"
+    explorer = EXPLORER_URLS.get(chain_id)
+    return f"[`{address}`]({explorer}/address/{address}#code)" if explorer else f"`{address}`"
 
 
 def _fetch_for_diff(chain_id: int, address: str, deadline: float) -> VerifiedContract | None:
@@ -204,24 +215,26 @@ def _create_upgrade_diff(old_impl: str, new_impl: str, chain_id: int, deadline: 
     new = _fetch_for_diff(chain_id, new_impl, deadline)
     if not new or not new.sources:
         return ""
-    old, new = _same_provider_pair(chain_id, (old_impl, old), (new_impl, new), deadline)
+    old, new = align_source_providers(
+        chain_id, (old_impl, old), (new_impl, new), timeout=REQUEST_TIMEOUT_SECONDS, deadline=deadline
+    )
 
     contract_name = new.contract_name if new.contract_name.isidentifier() else new_impl
     title = f"{contract_name} upgrade source diff"
-    old_link = _address_link(old_impl, chain_id, code=True)
-    new_link = _address_link(new_impl, chain_id, code=True)
+    old_link = _source_link(old_impl, chain_id, old)
+    new_link = _source_link(new_impl, chain_id, new)
     body = (
         f"Chain ID {chain_id}\n\n"
         f"- Old implementation {old_link} ({_source_label(old)})\n"
         f"- New implementation {new_link} ({_source_label(new)})\n\n"
     )
     if old.provider != new.provider:
-        body += (
-            "> The implementations come from different source providers. File paths, flattening and "
-            "compiler version strings can differ even where the deployed code does not.\n\n"
-        )
+        body += f"> {MIXED_PROVIDERS_NOTE}\n\n"
+    relinks = relinked_libraries(chain_id, (old_impl, old), (new_impl, new), deadline=deadline)
+    if relinks:
+        body += _format_relinks(relinks, chain_id, deadline) + "\n\n"
     body += _format_source_diff(old.sources, new.sources)
-    if deployment := _format_deployment_changes(old, new):
+    if deployment := _format_deployment_changes(old, new, relinks):
         body += "\n\n" + deployment
     if len(f"# {title}\n\n{body}".encode("utf-8")) > MAX_GIST_BYTES:
         logger.info("Source diff for chain=%s old=%s new=%s exceeds Wavey Gist limit", chain_id, old_impl, new_impl)
@@ -235,45 +248,6 @@ def _create_upgrade_diff(old_impl: str, new_impl: str, chain_id: int, deadline: 
     return upload_to_gist(body, title=title, timeout=timeout, retries=0)
 
 
-def _same_provider_pair(
-    chain_id: int,
-    old: tuple[str, VerifiedContract],
-    new: tuple[str, VerifiedContract],
-    deadline: float,
-) -> tuple[VerifiedContract, VerifiedContract]:
-    """Read both implementations from one source provider when they came from different ones.
-
-    Cached records are usually from Etherscan and new lookups from Sourcify. The
-    providers name files and compiler versions differently, so a mixed pair would
-    report changes that are only formatting. The new implementation is refetched
-    from the old one's provider first, then the old from the new one's provider.
-
-    Args:
-        chain_id: Chain on which both implementations are deployed.
-        old: Current implementation address and its verified record.
-        new: Proposed implementation address and its verified record.
-        deadline: Monotonic deadline for the alert's gists.
-
-    Returns:
-        The old and new records, from one provider when either refetch succeeded.
-    """
-    (old_impl, old_record), (new_impl, new_record) = old, new
-    if old_record.provider == new_record.provider:
-        return old_record, new_record
-    for address, provider, keep_old in ((new_impl, old_record.provider, True), (old_impl, new_record.provider, False)):
-        timeout = _request_timeout(deadline)
-        if timeout is None:
-            break
-        aligned = fetch_contract_from_provider(chain_id, address, provider, timeout=timeout, deadline=deadline)
-        if aligned and aligned.sources:
-            original = new_record if keep_old else old_record
-            if original.constructor_arguments is not None:
-                aligned = replace(aligned, constructor_arguments=original.constructor_arguments)
-            return (old_record, aligned) if keep_old else (aligned, new_record)
-    logger.info("Source diff for chain=%s old=%s new=%s mixes source providers", chain_id, old_impl, new_impl)
-    return old_record, new_record
-
-
 def _source_label(contract: VerifiedContract) -> str:
     """Show the provenance and any missing constructor data for one side."""
     labels = [contract.provider]
@@ -281,23 +255,71 @@ def _source_label(contract: VerifiedContract) -> str:
         labels.append(contract.match_quality.replace("_", " "))
     if contract.constructor_arguments is None:
         labels.append("constructor arguments unavailable")
+    if not contract.settings:
+        labels.append("compiler settings unavailable")
     return ", ".join(labels)
 
 
-def _format_deployment_changes(old: VerifiedContract, new: VerifiedContract) -> str:
-    """List compiler, linked-library and constructor-argument changes, or "" when none differ.
+def _format_relinks(relinks: list[Relink], chain_id: int, deadline: float) -> str:
+    """List the changed libraries, linking each address to its source where it is published.
 
-    Identical source can still deploy different behavior: constructor arguments
-    set immutables, and linked libraries decide which external code runs.
+    Args:
+        relinks: Linked libraries whose address changed.
+        chain_id: Chain on which the libraries are deployed.
+        deadline: Monotonic deadline for the alert's gists.
+
+    Returns:
+        A Markdown section shown before the implementation's own source diff.
+    """
+    # Leave time for the upload: the gist is still useful without these lookups.
+    lookup_deadline = deadline - REQUEST_TIMEOUT_SECONDS
+
+    def lookup(address: str) -> VerifiedContract | None:
+        timeout = None if address == NOT_LINKED else _request_timeout(lookup_deadline)
+        if timeout is None:
+            return None
+        return fetch_verified_contract(chain_id, address, timeout=timeout, retries=0, deadline=lookup_deadline)
+
+    addresses = list(dict.fromkeys(address for lib in relinks for address in (lib.old_address, lib.new_address)))
+    with ThreadPoolExecutor(max_workers=MAX_DIFF_WORKERS) as pool:
+        records = dict(zip(addresses, pool.map(lookup, addresses), strict=True))
+
+    def link(address: str) -> str:
+        if address == NOT_LINKED:
+            return address
+        record = records[address]
+        return _source_link(address, chain_id, record) if record else _address_link(address, chain_id)
+
+    lines: list[str] = []
+    for lib in relinks:
+        line = f"- {lib.name}: {link(lib.old_address)} → {link(lib.new_address)}"
+        if lib.new_address != NOT_LINKED and not records[lib.new_address]:
+            line += " (**no published source code found, so this change can't be reviewed here**)"
+        lines.append(line)
+    note = (
+        "The new implementation calls different library contracts. Their code is part of this upgrade, but the diff "
+        "below only covers the implementation itself."
+    )
+    return "## Changed linked libraries\n\n" + note + "\n\n" + "\n".join(lines)
+
+
+def _format_deployment_changes(old: VerifiedContract, new: VerifiedContract, relinks: list[Relink] | None) -> str:
+    """List compiler and constructor-argument changes, or "" when none differ.
+
+    Identical source can still deploy different behavior, because constructor
+    arguments set immutables. Changed libraries have their own section.
 
     Args:
         old: Verified record of the current implementation.
         new: Verified record of the proposed implementation.
+        relinks: Linked libraries whose address changed, or None when not compared.
 
     Returns:
         A Markdown section listing each change, or an empty string.
     """
     changes = [str(change) for change in diff_compiler_settings(old, new).changes]
+    if relinks is None:
+        changes.append(LIBRARIES_NOT_COMPARED)
     args = (old.constructor_arguments, new.constructor_arguments)
     if None not in args and args[0] != args[1]:
         changes.append("constructor arguments: differ (see the linked deployments for the encoded values)")

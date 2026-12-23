@@ -108,9 +108,8 @@ _BALANCE_ABI = [
     }
 ]
 
-# RWAEscrowRateManager bounds (BASE_RATE ± 20%); rates are annual, WAD-scaled around 1e18.
+# RWAEscrowRateManager BASE_RATE; rates are annual, WAD-scaled around 1e18 (the contract bounds them to ± 20%).
 _RATE_BASE = 10**18
-_RATE_BOUND = 2 * 10**17
 
 _TOKEN_NAME_ABI = [
     {
@@ -445,11 +444,6 @@ def _read_token(chain_id: int, candidate: _TokenCandidate) -> TokenContext | Non
         symbol=metadata.symbol,
         decimals=metadata.decimals,
     )
-
-
-def _resolve_configured_tokens(chain_id: int, escrow: _EscrowState) -> tuple[TokenContext, ...]:
-    """Whitelisted non-accounting addresses that verify as ERC20 tokens."""
-    return _resolve_whitelist(chain_id, escrow)[0]
 
 
 def _resolve_whitelist(

@@ -57,11 +57,10 @@ Supervision: a heartbeat every 30s stores worker status, flags any chain whose i
 
 ### Pilot notices
 
-With `TIMELOCK_SUBSCRIBER_NOTIFY=errors` (or `run --notify errors`), the worker posts plain-text diagnostics to the internal errors chat (`TELEGRAM_TOPIC_ID_ERRORS` or `TELEGRAM_CHAT_ID_ERRORS`), labelled `[timelock-subscriber]` and stored in alert history under `yearn-internal`. Each stream posts under its own label (`[timelock-subscriber]`, `[morpho-subscriber]`), and its texts name the stream ("New Morpho governance event"). They are for comparing the pilot with the scheduled alerts, not alerts themselves. Notices stay off unless an errors chat is configured: `send_error_message` would otherwise fall back to a protocol group.
+With `TIMELOCK_SUBSCRIBER_NOTIFY=errors` (or `run --notify errors`), the worker posts plain-text diagnostics to the internal errors chat (`TELEGRAM_TOPIC_ID_ERRORS` or `TELEGRAM_CHAT_ID_ERRORS`), labelled `[timelock-subscriber]` and stored in alert history under `yearn-internal`. Each stream posts under its own label (`[timelock-subscriber]`, `[morpho-subscriber]`, `[infinifi-subscriber]`). They are diagnostics, not alerts themselves. Received events are not posted to Telegram: every stream records first sightings in its inbox (`<prefix>_events`) and logs each new event id, so Telegram carries only alerts and diagnostics. An errors chat must be configured to enable notices. Set `TELEGRAM_CHAT_ID_SUBSCRIBER_EVENTS` (or `TELEGRAM_TOPIC_ID_SUBSCRIBER_EVENTS` for a topic in the shared topics group) to route "events changed" notices from every stream to a separate Telegram group. Operational notices still go to the errors chat. Add the default monitoring bot to the event group when setting it up: a notice the group does not take is posted to the errors chat with the reason. With `TELEGRAM_CHAT_ID_ENVIO` set, the WebSocket, Envio head, and reconciliation notices go to the Envio chat, where the scheduled jobs already report indexer failures; WS misses and the daily summary stay in the errors chat.
 
 | Notice | When |
 |---|---|
-| 🛰️ New timelock event | First sighting of each event: timelock, chain, event id, full timelock address and tx links, which transport saw it first, and the delay since its block. Batches with more than 10 new events are recorded without posting event notices or event-id summaries. Only events from blocks after the notice baseline are announced (see below). |
 | ⚠️ WS miss | HTTP reconciliation found events first although the WebSocket was connected. |
 | 🔀 Events changed | Indexed rows changed, were removed, or came back (a reorg or indexer rewrite). |
 | 🔌 / ✅ WebSocket | Down for more than 5 minutes, then reconnected. |
@@ -69,7 +68,7 @@ With `TIMELOCK_SUBSCRIBER_NOTIFY=errors` (or `run --notify errors`), the worker 
 | ❌ / ✅ Reconciliation | HTTP reconciliation failed 3 cycles in a row, then recovered. |
 | 📊 Daily summary | Every 24h: the report's coverage, delays, outages, changes, and recommendation. The schedule survives restarts. |
 
-The **notice baseline** is the time notices were first enabled on this inbox, stored in `timelock_sub_status`. Events from earlier blocks are history and never announced: the first WebSocket snapshot of a fresh pilot (the newest 50 historical events), a backfill, or enabling notices on an existing pilot. Events from later blocks are announced even when first seen after a restart, so events indexed while the worker was down still get a notice.
+The **notice baseline** is the time notices were first enabled on this inbox, stored in `timelock_sub_status`. Events from earlier blocks are history and never reported as WS misses: the first WebSocket snapshot of a fresh pilot (the newest 50 historical events), a backfill, or enabling notices on an existing pilot. A stream defined with `announce_new_events=True` (none is) also posts a first-seen notice for each event after the baseline, even when first seen after a restart.
 
 Notices go through a bounded background queue, never through the ingestion path, so a slow or failing Telegram call cannot delay event intake. Notices queued while a send is in flight are combined into one message; a failed send is logged and dropped.
 
@@ -89,15 +88,16 @@ Each alert also includes the AI summary and a "Full details" report link, genera
 
 ## GraphQL Schema
 
-The script queries the unified `TimelockEvent` type from the Envio indexer. The query fetches all timelock types (TimelockController, Aave, Compound, Lido, Maple) for monitored addresses.
+The script queries the unified `TimelockEvent` type from the Envio indexer. The query fetches all timelock types (TimelockController, Aave, Compound, Lido, Maple) for monitored addresses and chains.
 
 ### Query Structure
 
 ```graphql
-query GetTimelockEvents($limit: Int!, $sinceTs: Int!, $addresses: [String!]!) {
+query GetTimelockEvents($limit: Int!, $sinceTs: Int!, $addresses: [String!]!, $chainIds: [Int!]!) {
   TimelockEvent(
     where: {
       timelockAddress: { _in: $addresses }
+      chainId: { _in: $chainIds }
       blockTimestamp: { _gt: $sinceTs }
     }
     order_by: { blockTimestamp: asc, blockNumber: asc, logIndex: asc }
@@ -151,7 +151,7 @@ The `TimelockEvent` type includes fields that vary by timelock type:
 
 ## Monitored Timelocks
 
-The list of monitored timelocks (address, chain, protocol, label) is `TIMELOCK_LIST` in [`timelock_alerts.py`](./timelock_alerts.py).
+The list of monitored timelocks (address, chain, protocol, label) is `TIMELOCK_LIST` in [`timelock_alerts.py`](./timelock_alerts.py). The event alerts, stale-operation check, and subscriber use this list. Yearn timelock coverage includes Ethereum mainnet, Base, Arbitrum, and Katana.
 
 ## How to Add a New Timelock
 

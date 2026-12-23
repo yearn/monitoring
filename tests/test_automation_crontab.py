@@ -28,7 +28,7 @@ class TestRefreshLiveCrontab(unittest.TestCase):
     def test_noop_without_env(self):
         with TemporaryDirectory() as d, patch.dict(os.environ, {}, clear=False):
             os.environ.pop(CRONTAB_PATH_ENV, None)
-            self.assertFalse(refresh_live_crontab(_write_yaml(Path(d), _JOBS)))
+            self.assertIsNone(refresh_live_crontab(_write_yaml(Path(d), _JOBS)))
 
     def test_rewrites_stale_crontab(self):
         with TemporaryDirectory() as d:
@@ -54,7 +54,7 @@ class TestRefreshLiveCrontab(unittest.TestCase):
             live = Path(d) / "crontab"
             live.write_text("keep me\n")
             with patch.dict(os.environ, {CRONTAB_PATH_ENV: str(live)}):
-                self.assertFalse(refresh_live_crontab(jobs))
+                self.assertIsNone(refresh_live_crontab(jobs))
             self.assertEqual(live.read_text(), "keep me\n")
 
 

@@ -17,6 +17,7 @@ from utils.cache import cache_filename, get_last_value_for_key_from_file, write_
 from utils.calldata.decoder import decode_calldata, format_call_lines
 from utils.chains import EXPLORER_URLS, Chain
 from utils.formatting import parse_wei
+from utils.http_client import envio_auth_headers
 from utils.llm.ai_explainer import Explanation, explain_batch_transaction, explain_transaction, format_explanation_line
 from utils.llm.credits import check_llm_credits
 from utils.llm.sibling_operations import SiblingOperation, format_sibling_operations
@@ -82,18 +83,18 @@ TIMELOCK_LIST: list[TimelockConfig] = [
     TimelockConfig("0x6d903f6003cca6255d85cca4d3b5e5146dc33925", 1, "COMP", "Compound Timelock"),
     TimelockConfig("0x2386dc45added673317ef068992f19421b481f4c", 1, "FLUID", "Fluid Timelock"),
     TimelockConfig("0x2e59a20f205bb85a89c53f1936454680651e618e", 1, "LIDO", "Lido Aragon Voting"),
-    TimelockConfig("0x2efff88747eb5a3ff00d4d8d0f0800e306c0426b", 1, "MAPLE", "Maple GovernorTimelock"),
+    # Maple GovernorTimelock (0x2efff88747eb5a3ff00d4d8d0f0800e306c0426b) — Syrup monitoring stopped 2026-12-11.
     TimelockConfig("0xb2a3cf69c97afd4de7882e5fee120e4efc77b706", 1, "STRATA", "Strata 48h Timelock"),
     TimelockConfig("0x4f2682b78f37910704fb1aff29358a1da07e022d", 1, "STRATA", "Strata 24h Timelock"),
     TimelockConfig("0x1dccd4628d48a50c1a7adea3848bcc869f08f8c2", 1, "3JANE", "3Jane 24h TimelockController"),
     TimelockConfig("0x3d3c41419ab401cd25055e8f9421d7d96d887885", 1, "3JANE", "3Jane 7d TimelockController"),
+    TimelockConfig("0x68863fb8855b04509a835082478d6e3d0be4e61a", 1, "FX", "f(x) Protocol 3d Timelock"),
     # Chain 8453 - Base
     TimelockConfig("0xf817cb3092179083c48c014688d98b72fb61464f", 8453, "LRT", "superOETH Timelock"),
-    # Yearn Timelock (0x88Ba032be87d5EF1fbE87336B7090767F367BF73) - all chains
+    # Yearn Timelock on the four monitored chains
     TimelockConfig("0x88ba032be87d5ef1fbe87336b7090767f367bf73", 1, "YEARN_TIMELOCK", "Yearn TimelockController"),
     TimelockConfig("0x88ba032be87d5ef1fbe87336b7090767f367bf73", 8453, "YEARN_TIMELOCK", "Yearn TimelockController"),
     TimelockConfig("0x88ba032be87d5ef1fbe87336b7090767f367bf73", 42161, "YEARN_TIMELOCK", "Yearn TimelockController"),
-    TimelockConfig("0x88ba032be87d5ef1fbe87336b7090767f367bf73", 137, "YEARN_TIMELOCK", "Yearn TimelockController"),
     TimelockConfig("0x88ba032be87d5ef1fbe87336b7090767f367bf73", 747474, "YEARN_TIMELOCK", "Yearn TimelockController"),
 ]
 
@@ -146,7 +147,7 @@ def gql_request(query: str, variables: dict) -> dict | None:
         )
     _logger.info("gql_request")
     payload = {"query": query, "variables": variables}
-    return http_json(ENVIO_GRAPHQL_URL, method="POST", body=payload)
+    return http_json(ENVIO_GRAPHQL_URL, method="POST", body=payload, headers=envio_auth_headers())
 
 
 def format_delay(seconds: int) -> str:
@@ -181,12 +182,14 @@ def load_events(limit: int, since_ts: int, timelocks: list[TimelockConfig] | Non
             )
         }
     )
+    chain_ids = sorted({t.chain_id for t in source})
     _logger.info("load_events limit=%s since_ts=%s addresses=%s", limit, since_ts, len(addresses))
     query = """
-    query GetTimelockEvents($limit: Int!, $sinceTs: Int!, $addresses: [String!]!) {
+    query GetTimelockEvents($limit: Int!, $sinceTs: Int!, $addresses: [String!]!, $chainIds: [Int!]!) {
       TimelockEvent(
         where: {
           timelockAddress: { _in: $addresses }
+          chainId: { _in: $chainIds }
           blockTimestamp: { _gt: $sinceTs }
         }
         order_by: { blockTimestamp: asc, blockNumber: asc, logIndex: asc }
@@ -215,7 +218,7 @@ def load_events(limit: int, since_ts: int, timelocks: list[TimelockConfig] | Non
       }
     }
     """
-    variables: dict = {"limit": limit, "sinceTs": since_ts, "addresses": addresses}
+    variables: dict = {"limit": limit, "sinceTs": since_ts, "addresses": addresses, "chainIds": chain_ids}
     return gql_request(query, variables)
 
 
@@ -359,12 +362,12 @@ def _explainer_calls_from_events(events: list[dict]) -> list[dict[str, str]]:
 
 
 def get_ai_explanation(
-    events: list[dict], timelock_info: TimelockConfig, chain_id: int, context_note: str = ""
+    events: list[dict], timelock_info: TimelockConfig, chain_id: int, sibling_operations: str = ""
 ) -> Explanation | None:
     """Generate AI explanation for timelock events. Returns None on any failure.
 
-    ``context_note`` reaches the prompt's Execution Context (e.g. the other
-    operations the same transaction scheduled).
+    ``sibling_operations`` lists the other operations the same transaction
+    scheduled; the prompt and the report give it its own section.
     """
     try:
         # Maple's ProposalScheduled event only carries an opaque proposalId — the
@@ -380,7 +383,7 @@ def get_ai_explanation(
                 label=timelock_info.label,
                 from_address=timelock_info.address,
                 refine=True,
-                context_note=context_note,
+                sibling_operations=sibling_operations,
             )
 
         calls = _explainer_calls_from_events(events)
@@ -398,7 +401,7 @@ def get_ai_explanation(
                 label=timelock_info.label,
                 from_address=timelock_info.address,
                 refine=True,
-                context_note=context_note,
+                sibling_operations=sibling_operations,
             )
 
         return explain_batch_transaction(
@@ -408,7 +411,7 @@ def get_ai_explanation(
             label=timelock_info.label,
             from_address=timelock_info.address,
             refine=True,
-            context_note=context_note,
+            sibling_operations=sibling_operations,
         )
     except Exception:
         _logger.warning("AI explanation failed", exc_info=True)
@@ -568,8 +571,8 @@ def build_alert_message(
     explanation = None
     if timelock_info.protocol.upper() not in SKIP_AI_SUMMARY_PROTOCOLS:
         siblings = _sibling_operations(events, tx_operations or [])
-        context_note = format_sibling_operations(chain_id, siblings) if siblings else ""
-        explanation = get_ai_explanation(events, timelock_info, chain_id, context_note=context_note)
+        sibling_note = format_sibling_operations(chain_id, siblings) if siblings else ""
+        explanation = get_ai_explanation(events, timelock_info, chain_id, sibling_operations=sibling_note)
 
     urls = resolve_upgrade_diff_links(diffs, chain_id)
     call_lines = apply_upgrade_diff_links(call_lines, urls)

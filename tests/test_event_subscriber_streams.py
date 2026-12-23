@@ -6,6 +6,7 @@ import json
 import sqlite3
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -162,7 +163,8 @@ def test_http_poster_keeps_one_session_per_thread() -> None:
 
 
 def test_morpho_notice_names_the_vault_and_its_arguments(tmp_path: Path) -> None:
-    _, inbox = _inboxes(tmp_path)
+    # Registered streams post no first-seen notices; opt in to test the message format.
+    inbox = EventInbox(replace(MORPHO_GOVERNANCE_STREAM, announce_new_events=True), str(tmp_path / "morpho.db"))
     notifier = RecordingNotifier()
     labels = {(MORPHO_VAULT, 1): StreamLabel("Test Vault V1", "morpho")}
     notices = PilotNotices(notifier, inbox, labels, NoticeConfig(), now=lambda: 0.0)

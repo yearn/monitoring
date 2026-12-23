@@ -414,7 +414,7 @@ def load_snapshot(client: Any, directory: ReserveDirectory) -> ReserveSnapshot:
     block_number = directory.block_number
     ctoken = client.eth.contract(address=CUSD, abi=load_abi("protocols/cap/abi/CToken.json"))
     lender = client.eth.contract(address=LENDER, abi=load_abi("protocols/cap/abi/Lender.json"))
-    vault_abi = load_abi("protocols/cap/abi/YearnV3Vault.json")
+    vault_abi = load_abi("common-abi/YearnV3Vault.json")
     erc20_abi = load_abi("common-abi/ERC20.json")
 
     calls = [block_timestamp_call(client), Call(ctoken, "paused()"), Call(ctoken, "totalSupply")]

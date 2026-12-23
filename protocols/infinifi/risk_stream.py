@@ -1,0 +1,45 @@
+"""Envio scope for the InfiniFi loss, junior, and access event stream."""
+
+from protocols.infinifi.common import (
+    ACCOUNTING,
+    CORE,
+    EMERGENCY_WITHDRAWAL,
+    GATEWAY,
+    LOCKING_CONTROLLER,
+    PORTAL_HUB,
+    SIUSD,
+    UNWINDING_MODULE,
+)
+from utils.subscriber.stream import EventStream, StreamLabel, StreamScope
+
+INFINIFI_RISK_STREAM = EventStream(
+    name="infinifi",
+    noun="InfiniFi risk",
+    entity="InfinifiRiskEvent",
+    address_field="scopeAddress",
+    address_label="Contract or registry",
+    fields="""
+        id chainId blockNumber blockTimestamp blockHash logIndex transactionHash
+        eventName scopeAddress contractAddress amount epoch oldAssets newAssets price
+    """,
+    db_filename="infinifi_subscriber.db",
+    table_prefix="infinifi_sub",
+)
+
+
+def infinifi_risk_scope() -> StreamScope:
+    """Filter by loss contracts and the registries tracking replaceable emitters."""
+    contracts = {
+        LOCKING_CONTROLLER: "InfiniFi LockingController",
+        UNWINDING_MODULE: "InfiniFi UnwindingModule",
+        SIUSD: "InfiniFi siUSD",
+        GATEWAY: "InfiniFi siUSD Unstake Gateway",
+        ACCOUNTING: "InfiniFi iUSD oracle",
+        PORTAL_HUB: "InfiniFi OutlandVaults",
+        CORE: "InfiniFi Core",
+        EMERGENCY_WITHDRAWAL: "InfiniFi EmergencyWithdrawal",
+    }
+    return StreamScope(
+        addresses={1: {address.lower() for address in contracts}},
+        labels={(address.lower(), 1): StreamLabel(label, "infinifi") for address, label in contracts.items()},
+    )

@@ -174,3 +174,35 @@ class TestScriptRendering(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestScriptWrapperPayloadsInPrompt(unittest.TestCase):
+    """A timelock wrapper inside an Executor script decodes its payload against the payload's target."""
+
+    def test_schedule_in_script_decodes_payload_with_chain(self) -> None:
+        timelock, target = TARGETS[0], TARGETS[1]
+        payload = b"\x01" * 36
+        schedule = DecodedCall(
+            function_name="schedule",
+            signature="schedule(address,uint256,bytes,bytes32,bytes32,uint256)",
+            params=[
+                ("address", target),
+                ("uint256", 0),
+                ("bytes", payload),
+                ("bytes32", b"\0" * 32),
+                ("bytes32", b"\0" * 32),
+                ("uint256", 86400),
+            ],
+        )
+        execute = DecodedCall(
+            function_name="execute",
+            signature="execute(bytes)",
+            params=[("bytes", b"")],
+            script_calls=(ScriptCall(timelock, "0x01", schedule),),
+        )
+        inner = DecodedCall(function_name="pause", signature="pause()")
+        with patch("utils.llm.ai_explainer.decode_calldata", return_value=inner) as decode:
+            result = _format_decoded_calls([execute], chain_id=1)
+        decode.assert_called_once_with("0x" + payload.hex(), chain_id=1, target=target)
+        self.assertIn("pause()", result)
+        self.assertIn("[duration: 86,400 seconds = 1d]", result)

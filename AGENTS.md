@@ -56,6 +56,7 @@
 - Add proper type annotations to improve IDE support and catch errors
 - Keep files small and focused on a single task. If a file is too large, split it into smaller files.
 - Ask questions if you are not sure about the code. Ask for clarification if needed before writing the code.
+- An alert that is sent once per breach must not go silent while the breach lasts. Use `utils/alert_reminder.py`: `mark_alert_sent(key)` after the first send, `remind_if_due(key, alert)` on later runs. CRITICAL repeats every 6 hours and HIGH every 24; reminders never emergency-dispatch. Do not clear cached alert state on a schedule: a cleared latch counts as a new breach and dispatches again.
 - Always print full addresses with links instead of truncated ones.
 - Every script's `if __name__ == "__main__":` block must wrap its entrypoint with `run_with_alert` from `utils/runner.py` so an unhandled crash sends a Telegram alert and lets the CI loop continue:
 

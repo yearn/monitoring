@@ -58,7 +58,6 @@ query YearnStrategies {
 
 STRATEGY_SOURCE_ALL = "strategies"
 STRATEGY_SOURCE_DEFAULT_QUEUE = "default_queue"
-STRATEGY_SOURCES = {STRATEGY_SOURCE_ALL, STRATEGY_SOURCE_DEFAULT_QUEUE}
 
 
 class KongRequestError(requests.RequestException):

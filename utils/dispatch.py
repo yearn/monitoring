@@ -164,5 +164,7 @@ def dispatch_emergency_withdrawal(alert: Alert) -> None:
         logger.warning("No emergency webhook secrets configured; dispatch disabled")
         return
     queue = DispatchQueue()
-    queue.enqueue(alert.protocol, alert.severity.value, redact_secrets(alert.message), configured)
+    queue.enqueue(
+        alert.protocol, alert.severity.value, redact_secrets(alert.message), configured, event_id=alert.dispatch_id
+    )
     drain_emergency_deliveries(queue=queue)

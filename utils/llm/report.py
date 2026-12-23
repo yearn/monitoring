@@ -30,6 +30,7 @@ from utils.calldata.decoder import (
 from utils.calldata.role_names import normalize_role_hash
 from utils.calldata.wrappers import InnerCall, unwrap_call_values
 from utils.chains import EXPLORER_URLS, Chain
+from utils.llm.durations import duration_length, is_duration_param
 from utils.logger import get_logger
 from utils.related_tokens import RelatedToken
 
@@ -37,12 +38,21 @@ logger = get_logger("utils.llm.report")
 
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 
+# Heading for the other operations a transaction scheduled, in both the prompt
+# and the report. Not "Execution Context": that names how this operation runs
+# (e.g. Safe DELEGATECALL), and read above the analysis it passed the siblings'
+# calls off as this operation's own.
+SIBLING_OPERATIONS_HEADING = "Other Operations in This Transaction"
+
 # The report already opens the section with "## Analysis", so a detail that
 # starts with its own "Detailed Analysis" heading would double up.
 _REDUNDANT_ANALYSIS_HEADING_RE = re.compile(
     r"^\s*(?:#{1,6}\s*)?\**\s*(?:detailed|full|in-depth)?\s*analysis\s*\**\s*:?\s*\n+",
     re.IGNORECASE,
 )
+# A space or parenthesis ends a markdown link destination early. Drop those
+# URLs rather than publish a broken header line.
+_MARKDOWN_URL_RE = re.compile(r"https://[^\s()<>]+")
 
 
 # Standard ERC20 movement functions: signature -> (label, recipient_param_index,
@@ -124,6 +134,18 @@ def is_token_amount_param(
     return normalized in _AMOUNT_PARAM_NAMES
 
 
+def is_vault_assets_param(param_name: str | None, asset_token: RelatedToken | None) -> bool:
+    """True for an ERC-4626 ``assets`` argument on a target whose ``asset()`` is known.
+
+    ERC-4626 names underlying-token quantities ``assets`` and share quantities
+    ``shares``, so the name ties the value to ``asset()``. Only that exact name
+    qualifies: ``amount`` or ``value`` on a vault may mean either unit.
+    """
+    if asset_token is None or asset_token.getter != "asset" or not param_name:
+        return False
+    return param_name.lstrip("_").lower() == "assets"
+
+
 @dataclass(frozen=True)
 class CallEntry:
     """One call in the transaction, with the context needed to render it.
@@ -144,6 +166,9 @@ class CallEntry:
     # The single ERC20 this call's target is denominated in, when exactly one
     # resolved. Applied only to parameters that ``is_token_amount_param`` accepts.
     amount_token: RelatedToken | None = None
+    # The token the target's ``asset()`` returns, for ERC-4626 ``assets``
+    # arguments (see ``is_vault_assets_param``). Set even when other tokens resolve.
+    asset_token: RelatedToken | None = None
     raw_calldata: str = ""
     original_index: int | None = None
     # ``decoded``, ``unknown_selector``, or ``empty_calldata``.
@@ -174,12 +199,19 @@ class ReportContext:
     state_read_notes: str = ""
     # Execution context the LLM can't infer from calldata (e.g. Safe DELEGATECALL).
     context_note: str = ""
+    # Other operations the same transaction scheduled (timelock alerts). Listed
+    # after this operation's own sections so the report reads as this operation first.
+    sibling_operations: str = ""
     # Proposer-supplied description of intent.
     description: str = ""
     # Seatbelt-style checks (unverified target, ETH to nonpayable).
     safety_notes: list[str] = field(default_factory=list)
     # Nested calls must use the names resolved for their own target.
     role_names_by_target: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Safe queue facts. Printed in the gist header and kept out of the prompt.
+    # ``None`` omits the nonce — ``0`` is a real Safe nonce and must be shown.
+    nonce: int | None = None
+    safe_url: str = ""
 
 
 @dataclass
@@ -462,6 +494,7 @@ def _format_params(
     token: "RelatedToken | None" = None,
     role_names: dict[str, str] | None = None,
     role_names_by_target: dict[str, dict[str, str]] | None = None,
+    asset_token: "RelatedToken | None" = None,
 ) -> list[str]:
     """Render a call's parameters as an indented markdown bullet list.
 
@@ -475,7 +508,12 @@ def _format_params(
     nested_calls = iter(unwrap_call_values(call.signature, tuple(value for _, value in call.params)))
     for i, (type_str, value) in enumerate(call.params):
         name = param_names[i] if param_names is not None and i < len(param_names) else None
-        hint_token = token if is_token_amount_param(call.signature, i, name, token) else None
+        if is_token_amount_param(call.signature, i, name, token):
+            hint_token = token
+        elif is_vault_assets_param(name, asset_token):
+            hint_token = asset_token
+        else:
+            hint_token = None
         if call.script_calls and type_str == "bytes":
             lines.extend(
                 _render_script_calls(
@@ -483,21 +521,23 @@ def _format_params(
                 )
             )
             continue
-        lines.extend(
-            _render_param(
-                _param_label(type_str, name),
-                type_str,
-                value,
-                chain_id,
-                labels,
-                indent,
-                depth,
-                hint_token,
-                role_names,
-                nested_calls,
-                role_names_by_target,
-            )
+        rendered = _render_param(
+            _param_label(type_str, name),
+            type_str,
+            value,
+            chain_id,
+            labels,
+            indent,
+            depth,
+            hint_token,
+            role_names,
+            nested_calls,
+            role_names_by_target,
         )
+        if is_duration_param(call.signature, i, name, type_str) and (length := duration_length(value)):
+            # A scalar uint renders as one line; say it counts seconds and how long that is.
+            rendered[-1] += f" seconds ({length})"
+        lines.extend(rendered)
         lines.extend(_selector_name_lines(call, type_str, value, chain_id, labels, indent))
     return lines
 
@@ -606,6 +646,7 @@ def format_call_flow(ctx: ReportContext) -> str:
                 token=entry.amount_token,
                 role_names=ctx.role_names_by_target.get(entry.target.lower(), entry.role_names),
                 role_names_by_target=ctx.role_names_by_target,
+                asset_token=entry.asset_token,
             )
             lines.extend(param_lines or ["   - _no inputs_"])
         if entry.simulation_note:
@@ -725,8 +766,15 @@ def _model_label(model: str) -> str:
     return re.sub(r"([\\`*_\[\]])", r"\\\1", model)
 
 
+def _markdown_link(url: str) -> str:
+    """Return ``url`` as a markdown link, or "" when it would break link syntax."""
+    if _MARKDOWN_URL_RE.fullmatch(url):
+        return f"[{url}]({url})"
+    return ""
+
+
 def _format_metadata(ctx: ReportContext, risk_tag: str, model_names: tuple[str, ...], elapsed_s: float | None) -> str:
-    """Header bullet list: protocol, contract label, chain, risk, models and time."""
+    """Header bullet list: protocol, contract, chain, Safe nonce and queue, risk, models and time."""
     lines: list[str] = []
     if ctx.protocol:
         lines.append(f"- **Protocol:** {ctx.protocol}")
@@ -739,6 +787,11 @@ def _format_metadata(ctx: ReportContext, risk_tag: str, model_names: tuple[str, 
         )
     if ctx.chain_id:
         lines.append(f"- **Chain:** {_chain_name(ctx.chain_id)} (chain id {ctx.chain_id})")
+    if ctx.nonce is not None:
+        lines.append(f"- **Nonce:** {ctx.nonce}")
+    safe_link = _markdown_link(ctx.safe_url)
+    if safe_link:
+        lines.append(f"- **Safe URL:** {safe_link}")
     if risk_tag:
         lines.append(f"- **Risk:** {risk_tag}")
     if model_names:
@@ -784,7 +837,8 @@ def build_report(
 
     Sections: metadata header, the Telegram-visible summary (so the gist is
     self-contained), the LLM's analysis, the deterministic call flow, optional
-    protocol context, and a deterministic address reference.
+    protocol context, the other operations of the same transaction, and a
+    deterministic address reference.
 
     Args:
         summary: The authoritative TLDR, risk tag already stripped by the caller.
@@ -820,6 +874,8 @@ def build_report(
     if ctx.safety_notes:
         notes = "\n".join(f"- {note}" for note in ctx.safety_notes)
         sections.append(f"## Safety Checks\n\n{notes}")
+    if ctx.sibling_operations:
+        sections.append(f"## {SIBLING_OPERATIONS_HEADING}\n\n{ctx.sibling_operations}")
     reference = format_reference_table(ctx, shown="\n\n".join(sections))
     if reference:
         sections.append(f"## Reference\n\n{reference}")

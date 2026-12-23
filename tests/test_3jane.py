@@ -7,6 +7,7 @@ from types import ModuleType
 from unittest.mock import MagicMock, Mock
 
 import pytest
+from web3.exceptions import ContractLogicError
 
 from utils import paths, store
 from utils.alert import Alert
@@ -39,46 +40,120 @@ def stub_cache(monkeypatch: pytest.MonkeyPatch, module: ModuleType) -> dict[str,
     return cache
 
 
-def test_usd3_protection_does_not_alert_when_oc_and_buffer_are_healthy(monkeypatch: pytest.MonkeyPatch) -> None:
+def make_liquidity(
+    module: ModuleType,
+    withdrawable: float,
+    idle: float = 10_000_000,
+    ring_fenced: float = 0,
+    tvl: float = 100_000_000,
+):
+    """Build a USD3 liquidity snapshot; defaults keep idle cash healthy (10% of TVL)."""
+    return module.Usd3Liquidity(tvl=tvl, idle=idle, ring_fenced=ring_fenced, withdrawable=withdrawable)
+
+
+DEPLOYED = 100_000_000
+
+
+def run_buffers(module: ModuleType, buffers: tuple[float, ...]) -> None:
+    """Feed junior-buffer readings (sUSD3 backing / deployed credit) to the protection check."""
+    for buffer in buffers:
+        module.check_usd3_oc(DEPLOYED * buffer, DEPLOYED)
+
+
+@pytest.fixture
+def protection(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, list, dict[str, str]]:
+    """3Jane module with in-memory cache and captured alerts."""
     module = load_3jane_module()
     alerts: list = []
-    stub_cache(monkeypatch, module)
+    cache = stub_cache(monkeypatch, module)
     monkeypatch.setattr(module, "send_alert", alerts.append)
+    return module, alerts, cache
 
-    module.check_usd3_oc(11_000_000, 100_000_000)
+
+def test_usd3_protection_quiet_at_or_above_six_percent(protection) -> None:
+    module, alerts, _ = protection
+
+    run_buffers(module, (0.11, 0.074, module.USD3_BUFFER_MEDIUM_THRESHOLD))
 
     assert alerts == []
 
 
-def test_usd3_oc_alerts_high_below_target(monkeypatch: pytest.MonkeyPatch) -> None:
-    module = load_3jane_module()
-    alerts: list = []
-    stub_cache(monkeypatch, module)
-    monkeypatch.setattr(module, "send_alert", alerts.append)
+@pytest.mark.parametrize(
+    ("buffer", "severity", "expected"),
+    [
+        (0.055, "MEDIUM", ("Warning", "Junior buffer: 5.50%", "Threshold: 6.00% junior buffer / 106.38% OC")),
+        (0.045, "HIGH", ("Low", "USD3 OC: 104.71% (1.0471x; 4.71% excess)", "Senior at-risk: $95.50M")),
+        (0.02, "CRITICAL", ("Critical", "Junior buffer: 2.00%", "Threshold: 2.50% junior buffer / 102.56% OC")),
+    ],
+)
+def test_usd3_protection_bands(protection, buffer: float, severity: str, expected: tuple[str, ...]) -> None:
+    module, alerts, _ = protection
 
-    module.check_usd3_oc(9_000_000, 100_000_000)
+    run_buffers(module, (buffer,))
 
-    assert len(alerts) == 1
-    assert alerts[0].severity == module.AlertSeverity.HIGH
-    assert "USD3 OC: 109.89% (1.0989x; 9.89% excess)" in alerts[0].message
-    assert "Junior buffer: 9.00% of deployed credit" in alerts[0].message
-    assert "Senior at-risk: $91.00M" in alerts[0].message
-    assert "Threshold: 111% OC / 9.91% junior buffer" in alerts[0].message
+    assert [alert.severity.value for alert in alerts] == [severity]
+    for text in expected:
+        assert text in alerts[0].message
 
 
-def test_usd3_oc_alerts_critical_below_critical_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
-    module = load_3jane_module()
-    alerts: list = []
-    stub_cache(monkeypatch, module)
-    monkeypatch.setattr(module, "send_alert", alerts.append)
+def test_usd3_protection_dedupes_and_escalates(protection) -> None:
+    """Same value is silent; each band crossing alerts even below one step."""
+    module, alerts, _ = protection
 
-    module.check_usd3_oc(5_000_000, 100_000_000)
+    # 5.2% MEDIUM; repeat silent; 4.9% crosses HIGH on a sub-step drop; 2.6% is a full
+    # step lower (HIGH again); 2.4% crosses CRITICAL on a sub-step drop.
+    run_buffers(module, (0.052, 0.052, 0.049, 0.026, 0.024))
 
-    assert len(alerts) == 1
-    assert alerts[0].severity == module.AlertSeverity.CRITICAL
-    assert "USD3 OC: 105.26% (1.0526x; 5.26% excess)" in alerts[0].message
-    assert "Junior buffer: 5.00% of deployed credit" in alerts[0].message
-    assert "Threshold: 106% OC / 5.66% junior buffer" in alerts[0].message
+    assert [alert.severity.value for alert in alerts] == ["MEDIUM", "HIGH", "HIGH", "CRITICAL"]
+
+
+def test_usd3_protection_slow_drift_does_not_realert(protection) -> None:
+    """Sub-step erosion stays quiet; a full 0.5pp step re-alerts at the same band."""
+    module, alerts, _ = protection
+
+    run_buffers(module, (0.059, 0.0589, 0.054))
+
+    assert [alert.severity.value for alert in alerts] == ["MEDIUM", "MEDIUM"]
+
+
+@pytest.mark.parametrize("unwind", [(1.0, DEPLOYED), (0, 0)])
+def test_usd3_protection_rearms_after_full_coverage_or_unwind(protection, unwind: tuple[float, float]) -> None:
+    module, alerts, _ = protection
+
+    run_buffers(module, (0.055,))
+    module.check_usd3_oc(unwind[0] * unwind[1], unwind[1])
+    run_buffers(module, (0.058,))  # better than the old alerted value, but a fresh breach
+
+    assert [alert.severity.value for alert in alerts] == ["MEDIUM", "MEDIUM"]
+
+
+def test_usd3_protection_recovery_out_of_critical_rearms(protection) -> None:
+    """Recovery to exactly 3.0% re-arms a CRITICAL alert sent at 2.4%."""
+    module, alerts, cache = protection
+
+    run_buffers(module, (0.024, 0.030, 0.027, 0.023))
+
+    assert [alert.severity.value for alert in alerts] == ["CRITICAL", "CRITICAL"]
+    assert float(cache[module.CACHE_KEY_USD3_BUFFER_ALERTED]) == pytest.approx(0.023)
+
+
+def test_usd3_protection_recovery_rearms_each_band_without_extra_medium(protection) -> None:
+    """After CRITICAL, a recovery to 5.9% re-arms HIGH and CRITICAL but sends no MEDIUM."""
+    module, alerts, _ = protection
+
+    run_buffers(module, (0.024, 0.059, 0.053, 0.049, 0.024))
+
+    assert [alert.severity.value for alert in alerts] == ["CRITICAL", "HIGH", "CRITICAL"]
+
+
+def test_usd3_protection_flapping_around_critical_does_not_realert(protection) -> None:
+    """A buffer oscillating within one step of 2.5% alerts CRITICAL once."""
+    module, alerts, cache = protection
+
+    run_buffers(module, (0.0245, 0.0255, 0.024, 0.029, 0.0235))
+
+    assert [alert.severity.value for alert in alerts] == ["CRITICAL"]
+    assert float(cache[module.CACHE_KEY_USD3_BUFFER_ALERTED]) == pytest.approx(0.0245)
 
 
 def test_insurance_fund_alerts_on_large_share_outflow(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -114,12 +189,17 @@ def test_withdraw_limit_alerts_below_threshold(monkeypatch: pytest.MonkeyPatch) 
     stub_cache(monkeypatch, module)
     monkeypatch.setattr(module, "send_alert", alerts.append)
 
-    module.check_withdraw_limit(3_500_000)
+    module.check_withdraw_limit(800_000, make_liquidity(module, 800_000, idle=9_800_000, ring_fenced=9_000_000))
 
     assert len(alerts) == 1
-    assert alerts[0].severity == module.AlertSeverity.MEDIUM
-    assert "Available withdraw limit: $3.50M" in alerts[0].message
-    assert "threshold $4.00M" in alerts[0].message
+    assert alerts[0].severity == module.AlertSeverity.HIGH
+    assert alerts[0].dispatch is False
+    assert "Available withdraw limit: $800.00K" in alerts[0].message
+    assert "threshold $1.00M" in alerts[0].message
+    assert "Idle cash: $9.80M (9.80% of $100.00M TVL)" in alerts[0].message
+    assert "Ring-fenced (LCC): $9.00M" in alerts[0].message
+    assert "Shutdown bypasses the fence." in alerts[0].message
+    assert "Withdrawable by USD3 holders" not in alerts[0].message
 
 
 def test_withdraw_limit_no_alert_at_or_above_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -129,7 +209,7 @@ def test_withdraw_limit_no_alert_at_or_above_threshold(monkeypatch: pytest.Monke
     monkeypatch.setattr(module, "send_alert", alerts.append)
 
     module.check_withdraw_limit(module.WITHDRAW_LIMIT_THRESHOLD)
-    module.check_withdraw_limit(4_548_324)
+    module.check_withdraw_limit(1_548_324)
 
     assert alerts == []
 
@@ -140,15 +220,18 @@ def test_withdraw_limit_dedupes_until_value_drops_further(monkeypatch: pytest.Mo
     stub_cache(monkeypatch, module)
     monkeypatch.setattr(module, "send_alert", alerts.append)
 
-    module.check_withdraw_limit(3_500_000)  # breach → alert
-    module.check_withdraw_limit(3_500_000)  # same value → silent
-    module.check_withdraw_limit(3_800_000)  # partial recovery, still breached → silent
-    module.check_withdraw_limit(3_200_000)  # dropped, but less than the re-alert step → silent
-    module.check_withdraw_limit(2_400_000)  # dropped more than the step below cached → alert
+    for limit in (
+        900_000,  # breach → alert
+        900_000,  # same value → silent
+        950_000,  # partial recovery, still breached → silent
+        700_000,  # dropped, but less than the re-alert step → silent
+        600_000,  # dropped more than the step below cached → alert
+    ):
+        module.check_withdraw_limit(limit)
 
     assert len(alerts) == 2
-    assert "Available withdraw limit: $3.50M" in alerts[0].message
-    assert "Available withdraw limit: $2.40M" in alerts[1].message
+    assert "Available withdraw limit: $900.00K" in alerts[0].message
+    assert "Available withdraw limit: $600.00K" in alerts[1].message
 
 
 def test_withdraw_limit_does_not_realert_while_draining_dust(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -171,69 +254,73 @@ def test_withdraw_limit_rearms_after_recovery_above_threshold(monkeypatch: pytes
     stub_cache(monkeypatch, module)
     monkeypatch.setattr(module, "send_alert", alerts.append)
 
-    module.check_withdraw_limit(3_500_000)  # breach → alert
-    module.check_withdraw_limit(4_500_000)  # recovered → clears cache
-    module.check_withdraw_limit(3_900_000)  # new breach above old cached value → alert
+    module.check_withdraw_limit(800_000)  # breach → alert
+    module.check_withdraw_limit(1_200_000)  # recovered → clears cache
+    module.check_withdraw_limit(950_000)  # new breach above old cached value → alert
 
     assert len(alerts) == 2
-    assert "Available withdraw limit: $3.90M" in alerts[1].message
+    assert "Available withdraw limit: $950.00K" in alerts[1].message
 
 
-def test_usd3_oc_dedupes_but_realerts_on_drop_to_critical(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("cached", "current", "alerted"), [(1_100_000, 950_000, True), (26.57, 5, False)])
+def test_withdraw_limit_uses_legacy_cache_only_inside_new_threshold(
+    monkeypatch: pytest.MonkeyPatch, cached: float, current: float, alerted: bool
+) -> None:
+    """Ignore old baselines above the new threshold and preserve already-alerted drains."""
+    module = load_3jane_module()
+    cache = stub_cache(monkeypatch, module)
+    cache[module.CACHE_KEY_WITHDRAW_LIMIT_ALERTED] = str(cached)
+    alerts: list[Alert] = []
+    monkeypatch.setattr(module, "send_alert", alerts.append)
+
+    module.check_withdraw_limit(current)
+
+    assert bool(alerts) is alerted
+    assert float(cache[module.CACHE_KEY_WITHDRAW_LIMIT_ALERTED]) == (current if alerted else cached)
+
+
+def test_idle_liquidity_alerts_low_below_five_percent_of_tvl(monkeypatch: pytest.MonkeyPatch) -> None:
     module = load_3jane_module()
     alerts: list = []
     stub_cache(monkeypatch, module)
     monkeypatch.setattr(module, "send_alert", alerts.append)
 
-    module.check_usd3_oc(9_000_000, 100_000_000)  # OC 1.0989 → HIGH alert
-    module.check_usd3_oc(9_000_000, 100_000_000)  # same value → silent
-    module.check_usd3_oc(5_000_000, 100_000_000)  # OC 1.0526 → CRITICAL alert
+    module.check_idle_liquidity(make_liquidity(module, 0, idle=4_500_000, ring_fenced=9_800_000))
 
-    assert len(alerts) == 2
-    assert alerts[0].severity == module.AlertSeverity.HIGH
-    assert alerts[1].severity == module.AlertSeverity.CRITICAL
+    assert len(alerts) == 1
+    assert alerts[0].severity == module.AlertSeverity.LOW
+    assert "Idle cash is 4.50% of TVL (threshold 5%)" in alerts[0].message
+    assert "Ring-fenced (LCC): $9.80M" in alerts[0].message
+    assert "Withdrawable by USD3 holders: $0.00" in alerts[0].message
 
 
-def test_usd3_oc_slow_drift_does_not_realert(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Sub-step OC erosion (e.g. interest accrual) stays quiet; a full step re-alerts."""
+def test_idle_liquidity_no_alert_at_or_above_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
     module = load_3jane_module()
     alerts: list = []
     stub_cache(monkeypatch, module)
     monkeypatch.setattr(module, "send_alert", alerts.append)
 
-    module.check_usd3_oc(7_500_000, 116_120_000)  # OC ~1.0690 → HIGH alert
-    module.check_usd3_oc(7_500_000, 116_125_000)  # OC drifts down by <0.01pp → silent
-    module.check_usd3_oc(6_900_000, 116_125_000)  # OC ~1.0632, >0.5pp below alerted → alert
+    module.check_idle_liquidity(make_liquidity(module, 0, idle=5_000_000))
+    module.check_idle_liquidity(make_liquidity(module, 0, idle=9_800_000, ring_fenced=9_800_000))
+    module.check_idle_liquidity(make_liquidity(module, 0, idle=0, tvl=0))  # empty vault: no ratio
 
-    assert len(alerts) == 2
-    assert all(alert.severity == module.AlertSeverity.HIGH for alert in alerts)
+    assert alerts == []
 
 
-def test_usd3_oc_escalation_to_critical_bypasses_step(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Crossing into CRITICAL alerts even when the drop is smaller than the re-alert step."""
+def test_idle_liquidity_dedupes_and_rearms(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Re-alert only on a further 1pp drop; recovery to 5% re-arms."""
     module = load_3jane_module()
     alerts: list = []
-    stub_cache(monkeypatch, module)
+    cache = stub_cache(monkeypatch, module)
     monkeypatch.setattr(module, "send_alert", alerts.append)
 
-    module.check_usd3_oc(5_700_000, 100_000_000)  # OC ~1.0604 → HIGH alert
-    module.check_usd3_oc(5_600_000, 100_000_000)  # OC ~1.0593 (<0.5pp lower) crosses 106% → CRITICAL
+    for idle in (4_500_000, 4_500_000, 3_600_000, 3_500_000, 6_000_000, 4_900_000):
+        module.check_idle_liquidity(make_liquidity(module, 0, idle=idle))
 
-    assert [alert.severity for alert in alerts] == [module.AlertSeverity.HIGH, module.AlertSeverity.CRITICAL]
-
-
-def test_usd3_oc_full_coverage_rearms_alert(monkeypatch: pytest.MonkeyPatch) -> None:
-    module = load_3jane_module()
-    alerts: list = []
-    stub_cache(monkeypatch, module)
-    monkeypatch.setattr(module, "send_alert", alerts.append)
-
-    module.check_usd3_oc(9_000_000, 100_000_000)  # OC 1.0989 → HIGH alert
-    module.check_usd3_oc(100_000_000, 100_000_000)  # fully covered → clears cache
-    module.check_usd3_oc(9_500_000, 100_000_000)  # OC 1.1050, above old cached → alert
-
-    assert len(alerts) == 2
-    assert alerts[1].severity == module.AlertSeverity.HIGH
+    assert ["4.50%" in a.message for a in alerts] == [True, False, False]
+    assert "3.50%" in alerts[1].message
+    assert "4.90%" in alerts[2].message
+    assert float(cache[module.CACHE_KEY_IDLE_LIQUIDITY_ALERTED]) == pytest.approx(0.049)
 
 
 def test_withdraw_limit_retries_when_send_fails(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -246,28 +333,14 @@ def test_withdraw_limit_retries_when_send_fails(monkeypatch: pytest.MonkeyPatch)
 
     monkeypatch.setattr(module, "send_alert", failing_send)
     with pytest.raises(RuntimeError):
-        module.check_withdraw_limit(3_500_000)  # breach, but delivery fails → not cached
+        module.check_withdraw_limit(800_000)  # breach, but delivery fails → not cached
 
     monkeypatch.setattr(module, "send_alert", alerts.append)
-    module.check_withdraw_limit(3_500_000)  # same value retries → alert
-    module.check_withdraw_limit(3_500_000)  # now cached → silent
+    module.check_withdraw_limit(800_000)  # same value retries → alert
+    module.check_withdraw_limit(800_000)  # now cached → silent
 
     assert len(alerts) == 1
-    assert "Available withdraw limit: $3.50M" in alerts[0].message
-
-
-def test_usd3_oc_zero_deployed_credit_rearms(monkeypatch: pytest.MonkeyPatch) -> None:
-    module = load_3jane_module()
-    alerts: list = []
-    stub_cache(monkeypatch, module)
-    monkeypatch.setattr(module, "send_alert", alerts.append)
-
-    module.check_usd3_oc(9_000_000, 100_000_000)  # OC 1.0989 → alert
-    module.check_usd3_oc(0, 0)  # book unwound → clears cache
-    module.check_usd3_oc(9_500_000, 100_000_000)  # OC 1.1050, above old cached → alert
-
-    assert len(alerts) == 2
-    assert alerts[1].severity == module.AlertSeverity.HIGH
+    assert "Available withdraw limit: $800.00K" in alerts[0].message
 
 
 def test_insurance_shares_round_trip_exactly_through_sqlite(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -694,78 +767,32 @@ def test_vault_shutdown_alerts_once_per_transition(monkeypatch: pytest.MonkeyPat
     assert all(alert.severity == module.AlertSeverity.CRITICAL for alert in alerts)
 
 
-def test_usd3_oc_recovery_out_of_critical_rearms_escalation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """CRITICAL at 105.9%, back to 106.6%, then 105.8%: the fresh crossing alerts despite a sub-step drop."""
-    module = load_3jane_module()
-    alerts: list = []
-    cache = stub_cache(monkeypatch, module)
-    monkeypatch.setattr(module, "send_alert", alerts.append)
-
-    for oc in (1.059, 1.066, 1.058):
-        # deployed / (deployed - backing) == oc  =>  backing = deployed * (1 - 1 / oc)
-        module.check_usd3_oc(100_000_000 * (1 - 1 / oc), 100_000_000)
-
-    assert [alert.severity for alert in alerts] == [module.AlertSeverity.CRITICAL, module.AlertSeverity.CRITICAL]
-    assert float(cache[module.CACHE_KEY_USD3_OC_ALERTED]) == pytest.approx(1.058)
-
-
-def test_usd3_oc_recovery_does_not_send_extra_high(monkeypatch: pytest.MonkeyPatch) -> None:
-    """CRITICAL at 105.9%, back to 110.9%, then 110.3%: no HIGH while OC beats the alerted level."""
-    module = load_3jane_module()
-    alerts: list = []
-    cache = stub_cache(monkeypatch, module)
-    monkeypatch.setattr(module, "send_alert", alerts.append)
-
-    for oc in (1.059, 1.109, 1.103, 1.061):
-        module.check_usd3_oc(100_000_000 * (1 - 1 / oc), 100_000_000)
-    assert [alert.severity for alert in alerts] == [module.AlertSeverity.CRITICAL]
-
-    # The recovery still re-armed CRITICAL.
-    module.check_usd3_oc(100_000_000 * (1 - 1 / 1.0595), 100_000_000)
-    assert [alert.severity for alert in alerts] == [module.AlertSeverity.CRITICAL, module.AlertSeverity.CRITICAL]
-    assert float(cache[module.CACHE_KEY_USD3_OC_ALERTED]) == pytest.approx(1.0595)
-
-
-def test_usd3_oc_flapping_around_critical_does_not_realert(monkeypatch: pytest.MonkeyPatch) -> None:
-    """OC oscillating within one step of 106% alerts CRITICAL once, not on every crossing."""
-    module = load_3jane_module()
-    alerts: list = []
-    cache = stub_cache(monkeypatch, module)
-    monkeypatch.setattr(module, "send_alert", alerts.append)
-
-    for oc in (1.0599, 1.0605, 1.0597, 1.0640, 1.0595):
-        module.check_usd3_oc(100_000_000 * (1 - 1 / oc), 100_000_000)
-
-    assert [alert.severity for alert in alerts] == [module.AlertSeverity.CRITICAL]
-    assert float(cache[module.CACHE_KEY_USD3_OC_ALERTED]) == pytest.approx(1.0599)
-
-
 def test_withdraw_limit_drop_of_exactly_one_step_alerts(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Alerted at $1M then drained to $0 is exactly one step and must alert."""
+    """Alerted at $900k then dropped to $650k is exactly one step and must alert."""
     module = load_3jane_module()
     alerts: list = []
     stub_cache(monkeypatch, module)
     monkeypatch.setattr(module, "send_alert", alerts.append)
 
-    module.check_withdraw_limit(1_000_000)
-    module.check_withdraw_limit(0)
+    module.check_withdraw_limit(900_000)
+    module.check_withdraw_limit(650_000)
 
     assert len(alerts) == 2
-    assert "Available withdraw limit: $0.00" in alerts[1].message
+    assert "Available withdraw limit: $650.00K" in alerts[1].message
 
 
 def test_withdraw_limit_draining_below_one_step_alerts_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Alerted at $500k then drained to $0 alerts on the drain, and dust around $0 stays quiet."""
+    """Alerted at $200k then drained to $0 alerts on the drain, and dust around $0 stays quiet."""
     module = load_3jane_module()
     alerts: list = []
     stub_cache(monkeypatch, module)
     monkeypatch.setattr(module, "send_alert", alerts.append)
 
-    for limit in (500_000, 0, 15_000, 0):
+    for limit in (200_000, 0, 15_000, 0):
         module.check_withdraw_limit(limit)
 
     assert len(alerts) == 2
-    assert "Available withdraw limit: $500.00K" in alerts[0].message
+    assert "Available withdraw limit: $200.00K" in alerts[0].message
     assert "Available withdraw limit: $0.00" in alerts[1].message
 
 
@@ -822,6 +849,7 @@ def test_main_preserves_onchain_and_envio_checks_on_verified_failure(
     client.execute_batch.side_effect = [
         [1, 1, 1, 1, 1, 1, 1, [0, 0, 1, 0], 1, False, 1, 1, 3600, 86400, 1],
         [1, module.RATE_SCALE],
+        [0, 0, 0],
     ]
     monkeypatch.setattr(module.ChainManager, "get_client", Mock(return_value=client))
     monkeypatch.setattr(module, "read_vault_shutdown", Mock(return_value=(False, False)))
@@ -832,6 +860,7 @@ def test_main_preserves_onchain_and_envio_checks_on_verified_failure(
         "check_usd3_oc",
         "check_insurance_fund",
         "check_withdraw_limit",
+        "check_idle_liquidity",
         "check_vault_shutdown",
         "check_debt_cap",
         "check_nominal_backing_floor",
@@ -853,6 +882,68 @@ def test_main_preserves_onchain_and_envio_checks_on_verified_failure(
     for name in core_checks:
         getattr(module, name).assert_called_once()
     alerts.assert_not_called()
+
+
+@pytest.mark.parametrize("breakdown_reverts", [True, False], ids=["read-reverts", "low-delivery-fails"])
+def test_main_keeps_withdrawal_and_shutdown_alerts_when_liquidity_check_fails(
+    monkeypatch: pytest.MonkeyPatch, breakdown_reverts: bool
+) -> None:
+    """Optional liquidity failures leave the withdrawable and shutdown alerts intact."""
+    module = load_3jane_module()
+    cache = stub_cache(monkeypatch, module)
+    client = MagicMock()
+    client.eth.block_number = 100
+    unit = module.ONE_SHARE
+    client.execute_batch.side_effect = [
+        [100_000_000 * unit, 1, 1, 1, 1, 1, 1, [0, 0, 1, 2_000_000 * unit], 1, False, 1, 800_000 * unit, 1, 1, 1],
+        [1, module.RATE_SCALE * 5 // 4],
+        ContractLogicError("execution reverted")
+        if breakdown_reverts
+        else [3_700_000 * unit, 1_200_000 * unit, 500_000 * unit],
+        [True, False],
+    ]
+    monkeypatch.setattr(module.ChainManager, "get_client", Mock(return_value=client))
+    for check in (
+        "check_defillama_verified",
+        "check_pps",
+        "check_tvl",
+        "check_usd3_oc",
+        "check_insurance_fund",
+        "check_debt_cap",
+        "check_nominal_backing_floor",
+        "check_protocol_paused",
+        "check_borrower_default_watch",
+    ):
+        monkeypatch.setattr(module, check, Mock())
+    alerts: list[Alert] = []
+
+    def send(alert: Alert) -> None:
+        alerts.append(alert)
+        if alert.severity == module.AlertSeverity.LOW:
+            raise TelegramError("test idle liquidity delivery failure")
+
+    monkeypatch.setattr(module, "send_alert", send)
+
+    module.main()
+
+    module.check_pps.assert_called_once()
+    module.check_usd3_oc.assert_called_once()
+    module.check_borrower_default_watch.assert_called_once_with(1, 1)
+    client.eth.contract.return_value.functions.ringFencedLiquidity.return_value.call.assert_called_once_with(
+        block_identifier=100
+    )
+    assert [alert.severity.value for alert in alerts[:2]] == ["HIGH", "CRITICAL"]
+    assert "Available withdraw limit: $800.00K" in alerts[0].message
+    assert "USD3 Vault SHUTDOWN" in alerts[1].message
+    if breakdown_reverts:
+        assert len(alerts) == 2
+        assert "Idle and ring-fenced liquidity unavailable" in alerts[0].message
+    else:
+        assert len(alerts) == 3
+        assert alerts[2].severity == module.AlertSeverity.LOW
+        assert "Idle cash is 4.50% of TVL" in alerts[2].message
+        assert "Ring-fenced (LCC): $3.70M" in alerts[2].message
+    assert module.CACHE_KEY_IDLE_LIQUIDITY_ALERTED not in cache
 
 
 def test_verified_availability_escalates_and_rearms(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -913,8 +1004,39 @@ def test_verified_issues_dedupe_and_rearm(monkeypatch: pytest.MonkeyPatch) -> No
         ("MEDIUM", "3jane"),
     ]
     assert "Erebor Bank" in alerts[0].message
-    assert "out of date" in alerts[0].message
+    assert "not up to date" in alerts[0].message
     assert cache[module.CACHE_KEY_VERIFIED_FAILURE_STREAK] == "0"
+
+
+def test_verified_stale_data_is_low_and_deduped_apart_from_provider_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stale documents alert at LOW; a later provider-state failure alerts at MEDIUM without re-sending them."""
+    module = load_3jane_module()
+    cache = stub_cache(monkeypatch, module)
+    alerts: list[Alert] = []
+    monkeypatch.setattr(module, "send_alert", alerts.append)
+    path = Path(__file__).with_name("fixtures") / "defillama_verified_3jane.json"
+    now = datetime(2026, 11, 23, 14, 30, tzinfo=timezone.utc)
+    report = parse_report(json.loads(path.read_text()), module.VERIFIED_FEED, now)
+    gigfi = ("Warehouse Loans", "GigFi")
+    loans = dict(report.loans)
+    loans[gigfi] = replace(loans[gigfi], report_date=now.date() - timedelta(days=30))
+    stale = replace(report, loans=loans)
+    failing = replace(stale, up_to_date=False, state_error="Can't fetch the bank balance")
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = now
+    monkeypatch.setattr(module, "datetime", clock)
+    monkeypatch.setattr(module, "fetch_report", Mock(side_effect=[stale, stale, failing, failing, stale]))
+
+    for _ in range(5):
+        module.check_defillama_verified()
+
+    assert [alert.severity.value for alert in alerts] == ["LOW", "MEDIUM"]
+    assert "stale data" in alerts[0].message
+    assert "GigFi (Warehouse Loans)" in alerts[0].message
+    assert "Can't fetch the bank balance" in alerts[1].message
+    assert "GigFi" not in alerts[1].message
+    assert cache[module.CACHE_KEY_VERIFIED_ISSUES] == ""
+    assert "GigFi" in cache[module.CACHE_KEY_VERIFIED_STALE_ISSUES]
 
 
 def test_main_checks_verified_even_when_onchain_reads_fail(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1003,7 +1125,7 @@ def test_verified_issue_alert_send_failure_is_not_an_outage(monkeypatch: pytest.
 
     module.check_defillama_verified()
     assert send.call_count == 2
-    assert "out of date" in send.call_args.args[0].message
+    assert "not up to date" in send.call_args.args[0].message
     assert cache[module.CACHE_KEY_VERIFIED_ISSUES]
 
 

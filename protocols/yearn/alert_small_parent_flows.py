@@ -20,7 +20,7 @@ from protocols.yearn.small_parent_flows_config import IGNORED_TRANSACTION_SENDER
 from utils import store
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.chains import EXPLORER_URLS, Chain
-from utils.http_client import request_with_retry
+from utils.http_client import envio_auth_headers, request_with_retry
 from utils.logger import get_logger
 from utils.telegram import MAX_MESSAGE_LENGTH, YEARN_MAINTENANCE_CHANNEL, resolve_channel, send_envio_error_message
 
@@ -47,8 +47,7 @@ STATE_NAMESPACE = "yearn.small_parent_flows"
 FLOW_TYPES = ("deposit", "withdrawal")
 FLOW_ENTITY = {"deposit": "Deposit", "withdrawal": "Withdraw"}
 # Chains indexed by yearn-envio (https://github.com/yearn/yearn-envio/blob/main/config.yaml).
-# Optimism is a `Chain` member but is not indexed, so its flows would silently never arrive.
-# Polygon is indexed but has no active parent vaults, so it only produced a warning every run.
+# Limit flow queries to indexed chains with active parent vaults.
 ENVIO_CHAINS: tuple[Chain, ...] = (Chain.MAINNET, Chain.BASE, Chain.ARBITRUM, Chain.KATANA)
 
 logger = get_logger("yearn.alert_small_parent_flows")
@@ -264,7 +263,7 @@ def http_json(url: str, body: dict) -> dict:
         url,
         timeout=ENVIO_REQUEST_TIMEOUT_SECONDS,
         json=body,
-        headers={"Accept": "application/json"},
+        headers={"Accept": "application/json", **envio_auth_headers()},
     )
     payload: object = response.json()
     if not isinstance(payload, dict):

@@ -44,7 +44,7 @@ ExecStartPre=+/bin/bash -c '\
     exit 1; \
   fi'
 
-# ENVIO_GRAPHQL_URL comes from here; EVENT_SUBSCRIBER_STREAMS and TIMELOCK_SUBSCRIBER_* override the defaults.
+# ENVIO_GRAPHQL_URL and ENVIO_PASSWORD come from here; EVENT_SUBSCRIBER_STREAMS and TIMELOCK_SUBSCRIBER_* override the defaults.
 EnvironmentFile=__ETC_DIR__/.env
 ExecStart=__REPO_DIR__/.venv/bin/python protocols/timelock/event_subscriber.py run
 

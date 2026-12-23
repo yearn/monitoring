@@ -1,9 +1,11 @@
 """Tests for web3_wrapper."""
 
+import json
 import os
 import unittest
 from unittest.mock import patch
 
+import requests
 from web3 import Web3
 
 from utils.chains import Chain
@@ -260,3 +262,124 @@ class TestProviderCredentialsStayOutOfDiagnostics(unittest.TestCase):
 
         self.assertEqual(valid, [])
         self._assert_no_keys("\n".join(logs.output))
+
+
+class TestNoChainIdOverhead(unittest.TestCase):
+    """web3's validation middleware sends eth_chainId around every eth_call; Web3Client drops it."""
+
+    URLS = ["https://rpc-a.example", "https://rpc-b.example"]
+    ABI = [
+        {
+            "name": "decimals",
+            "type": "function",
+            "stateMutability": "view",
+            "inputs": [],
+            "outputs": [{"type": "uint8", "name": ""}],
+        }
+    ]
+
+    def _client(self) -> tuple[Web3Client, list[str]]:
+        """Build a Web3Client whose HTTP posts are answered locally; return it and the methods sent."""
+        sent: list[str] = []
+
+        def post(_uri: object, data: bytes | dict, **_kwargs: object) -> bytes:
+            body = json.loads(data) if isinstance(data, bytes) else data
+            replies = []
+            for request in body if isinstance(body, list) else [body]:
+                sent.append(request["method"])
+                result = {"eth_chainId": "0x1", "eth_call": "0x" + "00" * 31 + "06"}[request["method"]]
+                replies.append({"jsonrpc": "2.0", "id": request["id"], "result": result})
+            return json.dumps(replies if isinstance(body, list) else replies[0]).encode()
+
+        with patch.object(Web3Client, "_get_provider_urls", return_value=self.URLS):
+            client = Web3Client(Chain.MAINNET)
+        provider = client.w3.provider
+        assert isinstance(provider, MultiHTTPProvider)
+        setattr(provider._request_session_manager, "make_post_request", post)
+        return client, sent
+
+    def test_calls_send_no_chain_id(self):
+        client, sent = self._client()
+        token = client.get_contract(Web3.to_checksum_address("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"), self.ABI)
+
+        results = [token.functions.decimals().call() for _ in range(3)]
+        with client.batch_requests() as batch:
+            batch.add(token.functions.decimals())
+            batch.add(token.functions.decimals())
+            results.extend(client.execute_batch(batch))
+
+        self.assertEqual(results, [6] * 5)
+        self.assertEqual(sent, ["eth_call"] * 5)
+
+
+class TestRetryLayers(unittest.TestCase):
+    """Each request has exactly one retry layer, so a dead provider is left quickly."""
+
+    def test_timeout_goes_straight_to_rotation(self):
+        """A stalled URL already waited the full timeout; retrying it in place only delays rotation."""
+        provider = MultiHTTPProvider(["https://rpc-a.example", "https://rpc-b.example"], max_retries=1)
+        posts: list[object] = []
+
+        def stall(uri: object, *_args: object, **_kwargs: object) -> bytes:
+            posts.append(uri)
+            if uri == "https://rpc-a.example":
+                raise requests.ReadTimeout("read timed out")
+            return b'{"jsonrpc": "2.0", "id": 0, "result": "0x1"}'
+
+        setattr(provider._request_session_manager, "make_post_request", stall)
+        with patch("utils.web3_wrapper.time.sleep"), patch("web3.providers.rpc.rpc.time.sleep"):
+            self.assertEqual(provider.make_request("eth_blockNumber", [])["result"], "0x1")
+        self.assertEqual(posts, ["https://rpc-a.example", "https://rpc-b.example"])
+
+    def test_rate_limit_is_retried_on_the_same_url(self):
+        """A single-URL chain must still ride out a brief 429 burst."""
+        provider = MultiHTTPProvider(["https://rpc-a.example"], max_retries=1)
+        responses = [requests.HTTPError("429 Too Many Requests")] * 2 + [
+            b'{"jsonrpc": "2.0", "id": 0, "result": "0x1"}'
+        ]
+
+        def rate_limited(*_args: object, **_kwargs: object) -> bytes:
+            result = responses.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        setattr(provider._request_session_manager, "make_post_request", rate_limited)
+        with patch("web3.providers.rpc.rpc.time.sleep"):
+            self.assertEqual(provider.make_request("eth_blockNumber", [])["result"], "0x1")
+        self.assertEqual(responses, [])
+
+    def test_batch_is_retried_only_by_the_client(self):
+        provider = MultiHTTPProvider(["https://rpc-a.example", "https://rpc-b.example"], max_retries=1)
+        with patch("web3.providers.rpc.HTTPProvider.make_batch_request", side_effect=ConnectionError("down")) as sent:
+            with self.assertRaises(ConnectionError):
+                provider.make_batch_request([])
+        self.assertEqual(sent.call_count, 1)
+
+    def test_no_sleep_after_the_last_attempt(self):
+        provider = _FakeProvider([ConnectionError("boom")] * 12)
+        with patch("utils.web3_wrapper.time.sleep") as mock_sleep, self.assertRaises(ProviderConnectionError):
+            provider.make_request()
+        self.assertEqual(provider.call_count, 12)
+        self.assertEqual(mock_sleep.call_count, 11)
+
+    def test_caller_request_kwargs_are_not_mutated(self):
+        kwargs = {"headers": {"x": "y"}}
+        MultiHTTPProvider(["https://rpc-a.example"], request_kwargs=kwargs)
+        self.assertEqual(kwargs, {"headers": {"x": "y"}})
+
+
+class TestDuplicateProviderUrls(unittest.TestCase):
+    def test_rotation_reaches_every_distinct_url(self):
+        provider = MultiHTTPProvider(["https://rpc-a.example", "https://rpc-a.example", "https://rpc-b.example"])
+        self.assertEqual(provider.provider_urls, ["https://rpc-a.example", "https://rpc-b.example"])
+        provider._rotate_provider()
+        self.assertEqual(provider.endpoint_uri, "https://rpc-b.example")
+
+    def test_env_duplicates_are_dropped(self):
+        client = Web3Client.__new__(Web3Client)
+        client.chain = Chain.MAINNET
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PROVIDER_URL_")}
+        env |= {"PROVIDER_URL_MAINNET": "https://a.example", "PROVIDER_URL_MAINNET_1": "https://a.example"}
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(client._get_provider_urls(), ["https://a.example"])

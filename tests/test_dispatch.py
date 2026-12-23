@@ -83,6 +83,18 @@ def test_high_then_critical_twenty_minutes_later_bypasses_cooldown(configured: l
     assert post.call_count == 6
 
 
+def test_same_dispatch_id_does_not_send_again_after_cooldown(configured: list[float], post: Mock) -> None:
+    first = Alert(AlertSeverity.CRITICAL, "Share price fell", "infinifi", dispatch_id="stable-loss")
+    dispatch.dispatch_emergency_withdrawal(first)
+    configured[0] += 3601
+    retry = Alert(AlertSeverity.CRITICAL, "Share price fell further", "infinifi", dispatch_id="stable-loss")
+    dispatch.dispatch_emergency_withdrawal(retry)
+
+    records = DispatchQueue().records()
+    assert post.call_count == 2
+    assert len(records) == 2 and {row["event_id"] for row in records} == {"stable-loss"}
+
+
 def test_unavailable_destination_does_not_suppress_other_and_retry_survives_restart(
     configured: list[float], post: Mock
 ) -> None:

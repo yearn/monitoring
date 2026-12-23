@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from utils.calldata.decoder import MAX_BYTES_RECURSION_DEPTH, DecodedCall
 from utils.llm.report import (
+    SIBLING_OPERATIONS_HEADING,
     CallEntry,
     ReportContext,
     address_link,
@@ -289,6 +290,35 @@ class TestAmountAnnotation(unittest.TestCase):
         entry = CallEntry(target=REGISTRY, call=call, amount_token=self.ASSET)
         self.assertNotIn("≈", format_call_flow(_add_farms_ctx(entries=[entry])))
 
+    def test_vault_assets_param_uses_asset_token(self) -> None:
+        """USD3.releaseRingFence(_assets) reads in USDC, the vault's asset()."""
+        call = DecodedCall(
+            function_name="releaseRingFence",
+            signature="releaseRingFence(uint256)",
+            params=[("uint256", 6_738_000_000_000)],
+        )
+        entry = CallEntry(target=REGISTRY, call=call, param_names=["_assets"], asset_token=self.ASSET)
+        self.assertIn("(≈ 6,738,000 USDC)", format_call_flow(_add_farms_ctx(entries=[entry])))
+
+    def test_vault_shares_and_amount_ignore_asset_token(self) -> None:
+        call = DecodedCall(
+            function_name="redeem",
+            signature="redeem(uint256,uint256,uint256)",
+            params=[("uint256", 5_000_000), ("uint256", 7_000_000), ("uint256", 9_000_000)],
+        )
+        entry = CallEntry(
+            target=REGISTRY, call=call, param_names=["shares", "amount", "assets"], asset_token=self.ASSET
+        )
+        flow = format_call_flow(_add_farms_ctx(entries=[entry]))
+        self.assertEqual(flow.count("≈"), 1)
+        self.assertIn("`9,000,000` (≈ 9 USDC)", flow)
+
+    def test_asset_token_needs_the_asset_getter(self) -> None:
+        """A token from another getter never scales an ``assets`` argument."""
+        call = DecodedCall(function_name="f", signature="f(uint256)", params=[("uint256", 10**18)])
+        entry = CallEntry(target=REGISTRY, call=call, param_names=["assets"], asset_token=self.JANE)
+        self.assertNotIn("≈", format_call_flow(_add_farms_ctx(entries=[entry])))
+
     def test_self_token_assets_param_annotated(self) -> None:
         call = DecodedCall(
             function_name="mint",
@@ -463,6 +493,25 @@ class TestBuildReport(unittest.TestCase):
         self.assertIn("- **Risk:** HIGH", report)
         self.assertNotIn("**Model:**", report)
         self.assertNotIn("**Time:**", report)
+        self.assertNotIn("**Nonce:**", report)
+        self.assertNotIn("**Safe URL:**", report)
+
+    def test_safe_queue_metadata(self) -> None:
+        url = "https://app.safe.global/transactions/queue?safe=eth:0xFEB4acf3df3cDEA7399794D0869ef76A6EfAff52"
+        report = build_report("Summary.", "Analysis.", _add_farms_ctx(nonce=0, safe_url=url), "LOW")
+        self.assertIn("- **Nonce:** 0\n", report)
+        self.assertIn(f"- **Safe URL:** [{url}]({url})", report)
+        self.assertLess(report.index("**Chain:**"), report.index("**Nonce:**"))
+        self.assertLess(report.index("**Safe URL:**"), report.index("**Risk:**"))
+
+    def test_safe_url_that_breaks_markdown_is_omitted(self) -> None:
+        report = build_report(
+            "Summary.",
+            "Analysis.",
+            _add_farms_ctx(nonce=1, safe_url="https://app.safe.global/queue?safe=eth:0xabc)"),
+        )
+        self.assertIn("- **Nonce:** 1\n", report)
+        self.assertNotIn("**Safe URL:**", report)
 
     def test_contract_unlinked_without_label_address(self) -> None:
         report = build_report("Summary.", "Analysis.", _add_farms_ctx())
@@ -493,6 +542,22 @@ class TestBuildReport(unittest.TestCase):
         report = build_report("Summary.", "## Detailed Analysis\n\nThe call registers a farm.", _add_farms_ctx())
         self.assertEqual(report.count("Analysis"), 1)
         self.assertIn("The call registers a farm.", report)
+
+    def test_sibling_operations_listed_after_own_sections(self) -> None:
+        ctx = _add_farms_ctx(
+            context_note="Executed via DELEGATECALL.",
+            sibling_operations="- Operation 0x02:\n  - releaseRingFence(1) on 0xUSD3",
+            state_read_notes="Unavailable: x",
+            related_addresses=["0x333333330522F64EE8d0b3039c460b41670e3404"],
+        )
+        report = build_report("Summary.", "Analysis.", ctx)
+        sibling = report.index(f"## {SIBLING_OPERATIONS_HEADING}")
+        self.assertLess(report.index("## Execution Context"), report.index("## Analysis"))
+        self.assertLess(report.index("## Call Flow"), sibling)
+        self.assertLess(report.index("## Current State"), sibling)
+        self.assertLess(sibling, report.index("## Reference"))
+        self.assertIn("releaseRingFence(1) on 0xUSD3", report[sibling:])
+        self.assertNotIn("releaseRingFence", report.split("## Execution Context", 1)[1].split("##", 1)[0])
 
     def test_own_subheadings_kept(self) -> None:
         report = build_report("Summary.", "### Call Breakdown\n\nDetails.", _add_farms_ctx())
@@ -686,3 +751,38 @@ class TestDigitGrouping(unittest.TestCase):
     def test_wide_uint_quantity_keeps_grouping(self) -> None:
         flow = self._flow("uint256", 5708604366258097914860884, "emissions")
         self.assertIn("`5,708,604,366,258,097,914,860,884`", flow)
+
+
+class TestDurationParams(unittest.TestCase):
+    """Delay/period arguments say they count seconds and how long that is."""
+
+    def _flow(self, call: DecodedCall, names: list[str] | None = None) -> str:
+        entry = CallEntry(target=TIMELOCK, call=call, param_names=names, original_index=1)
+        return format_call_flow(_add_farms_ctx(entries=[entry]))
+
+    def test_named_delay_converted(self) -> None:
+        call = DecodedCall(function_name="setCooldown", signature="setCooldown(uint256)", params=[("uint256", 172800)])
+        self.assertIn("- `uint256 cooldownDuration`: `172,800` seconds (2d)", self._flow(call, ["cooldownDuration"]))
+
+    def test_timelock_schedule_delay_converted_without_names(self) -> None:
+        call = DecodedCall(
+            function_name="scheduleBatch",
+            signature="scheduleBatch(address[],uint256[],bytes[],bytes32,bytes32,uint256)",
+            params=[
+                ("address[]", ()),
+                ("uint256[]", ()),
+                ("bytes[]", ()),
+                ("bytes32", b"\0" * 32),
+                ("bytes32", b"\0" * 32),
+                ("uint256", 86400),
+            ],
+        )
+        self.assertIn("- `uint256`: `86,400` seconds (1d)", self._flow(call))
+
+    def test_voting_delay_left_raw(self) -> None:
+        call = DecodedCall(
+            function_name="setVotingDelay", signature="setVotingDelay(uint48)", params=[("uint48", 7200)]
+        )
+        flow = self._flow(call, ["newVotingDelay"])
+        self.assertIn("- `uint48 newVotingDelay`: `7200`", flow)
+        self.assertNotIn("seconds", flow)

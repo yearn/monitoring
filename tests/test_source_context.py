@@ -8,8 +8,8 @@ from unittest.mock import MagicMock, patch
 from utils.source_context import (
     MAX_BODY_LINES,
     _build_context,
-    _extract_function_body,
     _extract_function_snippet,
+    _function_bodies,
     _function_signature_from_abi,
     extract_short_function_body,
     extract_state_var_snippet,
@@ -176,7 +176,7 @@ class TestFunctionBody(unittest.TestCase):
         self.assertNotIn("claimRewards", snippet)
 
     def test_body_skips_interface_declarations(self) -> None:
-        body = _extract_function_body(GROVE_SOURCE, "setMinimumAuctionPrice")
+        body = _function_bodies(GROVE_SOURCE, "setMinimumAuctionPrice")[0][1]
         self.assertIn("Auction(auction).setMinimumPrice(_minimumAuctionPrice);", body)
 
     def test_short_body_is_shown_after_the_natspec(self) -> None:
@@ -194,7 +194,7 @@ class TestFunctionBody(unittest.TestCase):
         lines = "\n".join(f"        x{i} = {i};" for i in range(MAX_BODY_LINES + 1))
         source = f"contract C {{\n    function big() external {{\n{lines}\n    }}\n}}"
         self.assertEqual(extract_short_function_body(source, "big"), "")
-        self.assertIn("x0 = 0;", _extract_function_body(source, "big"))
+        self.assertIn("x0 = 0;", _function_bodies(source, "big")[0][1])
 
     def test_vyper_body_drops_the_docstring(self) -> None:
         body = extract_short_function_body(VYPER_VAULT_SOURCE, "update_debt")
@@ -269,7 +269,7 @@ class TestOverloads(unittest.TestCase):
 
 class TestExtractFunctionBody(unittest.TestCase):
     def test_extracts_body(self) -> None:
-        body = _extract_function_body(INFINIFI_FARM_SOURCE, "setMaxSlippage")
+        body = _function_bodies(INFINIFI_FARM_SOURCE, "setMaxSlippage")[0][1]
         self.assertIn("maxSlippage = _maxSlippage", body)
         self.assertIn("emit MaxSlippageUpdated", body)
 
@@ -280,7 +280,7 @@ class TestExtractFunctionBody(unittest.TestCase):
             for (uint i; i < 10; i++) { z[i] = i; }
         }
         """
-        body = _extract_function_body(source, "complex")
+        body = _function_bodies(source, "complex")[0][1]
         self.assertIn("y = 1", body)
         self.assertIn("z[i] = i", body)
         # Make sure the closing brace of the outer function is excluded

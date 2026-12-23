@@ -1,10 +1,14 @@
 from decimal import Decimal
 from math import isfinite
+from uuid import uuid4
 
 from web3 import Web3
 
+from protocols.infinifi.liquidity import check_liquid_coverage, fetch_liquid_snapshot
+from protocols.infinifi.redemptions import check_redemption_queue, fetch_redemption_queue
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity, send_alert
+from utils.alert_reminder import mark_alert_sent, remind_if_due
 from utils.cache import (
     HOURLY_CACHE_STALE_AFTER_SECONDS,
     cache_filename,
@@ -39,31 +43,12 @@ ACCOUNTING_ABI = [
     }
 ]
 
-LIQUID_RESERVES_THRESHOLD_PERCENT = 0.10
-LIQUID_RESERVES_FLOOR_USD = 4_000_000
-LIQUID_RESERVES_CRITICAL_THRESHOLD_PERCENT = 0.03
 BACKING_PER_IUSD_MIN = 0.999
 MINT_THRESHOLD_PERCENT = Decimal(Config.get_env("IUSD_LARGE_MINT_THRESHOLD_PERCENT", "0.05"))
-REDEMPTION_TO_LIQUID_RATIO_MAX = 0.8
+REDEMPTION_TO_LIQUID_RATIO_MAX = Decimal("0.8")
 FARM_RATIO_CHANGE_ALERT_THRESHOLD = 0.30
 FARM_RATIO_ACTIVATION_ALERT_THRESHOLD = 0.03
 FARM_RATIO_MIN_TVL_ALERT = 0.01
-SAFE_FARM_IDENTIFIERS = [
-    "sentora pyusd",
-    "sentora prime main",
-    "sgho",
-    "maple",
-    "cap",
-    "aave horizon",
-    "aave usdc",
-    "aave usdg",
-    "syrupusdc",
-    "autousd",
-    "spark susdc",
-    "fluid usdc",
-    "euler sentora usdc",
-]
-JUNIOR_RISKY_COVERAGE_MIN = 0.5
 
 # API Configuration
 API_BASE_URL = "https://api.infinifi.xyz"
@@ -99,64 +84,57 @@ def parse_amount(value: object) -> float | None:
     return amount if isfinite(amount) and amount >= 0 else None
 
 
+def _reuse_dispatch_id(cache_key: str) -> str:
+    """Return the emergency id stored for this breach, creating it before the send."""
+    key = f"{cache_key}_dispatch_id"
+    stored = get_last_value_for_key_from_file(cache_filename, key)
+    if isinstance(stored, str) and stored not in {"", "0"}:
+        return stored
+    dispatch_id = uuid4().hex
+    write_last_value_with_timestamp_to_file(cache_filename, key, dispatch_id)
+    return dispatch_id
+
+
+def _clear_dispatch_id(cache_key: str) -> None:
+    """Drop a stored emergency id once the breach is delivered or has recovered."""
+    key = f"{cache_key}_dispatch_id"
+    stored = get_last_value_for_key_from_file(cache_filename, key)
+    if isinstance(stored, str) and stored not in {"", "0"}:
+        write_last_value_with_timestamp_to_file(cache_filename, key, 0)
+
+
 def send_breach_alert_once(cache_key, alert_message, severity=AlertSeverity.HIGH):
+    """Alert per breach, then remind while it lasts (see ``utils.alert_reminder``).
+
+    A skipped Telegram send of the first alert retries with the same emergency id.
+    """
     last_state = int(
         get_fresh_last_value_for_key_from_file(cache_filename, cache_key, HOURLY_CACHE_STALE_AFTER_SECONDS)
     )
     if last_state == 0:
-        send_alert(Alert(severity, alert_message, PROTOCOL))
+        dispatch_id = _reuse_dispatch_id(cache_key)
+        if not send_alert(Alert(severity, alert_message, PROTOCOL, dispatch_id=dispatch_id)):
+            return
+        _clear_dispatch_id(cache_key)
+        mark_alert_sent(cache_key)
+    else:
+        remind_if_due(cache_key, Alert(severity, alert_message, PROTOCOL))
     write_last_value_with_timestamp_to_file(cache_filename, cache_key, 1)
 
 
 def clear_breach_state(cache_key):
     write_last_value_with_timestamp_to_file(cache_filename, cache_key, 0)
+    _clear_dispatch_id(cache_key)
+
+
+def _refresh_breach(cache_key: str) -> None:
+    """Keep an open latch from expiring while the liquidity sum is only a lower bound."""
+    stored = get_last_value_for_key_from_file(cache_filename, cache_key)
+    write_last_value_with_timestamp_to_file(cache_filename, cache_key, 0 if stored == 0 else stored)
 
 
 def _format_iusd_units(raw_value: int) -> Decimal:
     return Decimal(raw_value) / (Decimal(10) ** IUSD_DECIMALS)
-
-
-def check_liquid_reserves(liquid_reserves: float, total_backing: float) -> None:
-    """Alert when liquid reserves fall below the TVL-based threshold, escalating to critical.
-
-    HIGH fires below the greater of 10% of TVL and the $4M floor; CRITICAL fires below 3% of TVL.
-    Without a positive TVL only the floor applies. Each severity alerts once, re-arming after
-    recovery to a lower level or a monitoring gap.
-
-    Args:
-        liquid_reserves: Valid, non-negative liquid reserves in USD.
-        total_backing: API TVL in USD, or 0 when unavailable.
-    """
-    high_threshold = max(total_backing * LIQUID_RESERVES_THRESHOLD_PERCENT, LIQUID_RESERVES_FLOOR_USD)
-    critical_threshold = total_backing * LIQUID_RESERVES_CRITICAL_THRESHOLD_PERCENT
-
-    if liquid_reserves < critical_threshold:
-        level, severity = 2, AlertSeverity.CRITICAL
-        title = "🚨 *Infinifi Liquid Reserves Critical*"
-        threshold_line = f"{LIQUID_RESERVES_CRITICAL_THRESHOLD_PERCENT:.0%} of TVL (${critical_threshold:,.2f})"
-    elif liquid_reserves < high_threshold:
-        level, severity = 1, AlertSeverity.HIGH
-        title = "📉 *Infinifi Liquid Reserves Alert*"
-        threshold_line = (
-            f"greater of {LIQUID_RESERVES_THRESHOLD_PERCENT:.0%} of TVL and ${LIQUID_RESERVES_FLOOR_USD:,.0f} floor "
-            f"(${high_threshold:,.2f})"
-        )
-    else:
-        level, severity, title, threshold_line = 0, None, "", ""
-
-    cache_key = f"{PROTOCOL}_liquid_reserves_breach"
-    last_level = int(
-        get_fresh_last_value_for_key_from_file(cache_filename, cache_key, HOURLY_CACHE_STALE_AFTER_SECONDS)
-    )
-    if severity is not None and level > last_level:
-        backing_lines = (
-            f"Total backing: ${total_backing:,.2f}\nLiquid ratio: {liquid_reserves / total_backing:.2%}"
-            if total_backing > 0
-            else "Total backing: unavailable"
-        )
-        message = f"{title}\n\nReserves below {threshold_line}.\nCurrent: ${liquid_reserves:,.2f}\n{backing_lines}"
-        send_alert(Alert(severity, message, PROTOCOL))
-    write_last_value_with_timestamp_to_file(cache_filename, cache_key, level)
 
 
 def main():
@@ -191,8 +169,6 @@ def main():
         # --- 2. Fetch API Data ---
         liquid_reserves: float | None = None
         total_backing = 0.0
-        pending_redemptions = 0
-        junior_tvl = 0
         farms = []
         # target_reserve_ratio = 0
         # target_illiquid_ratio = 0
@@ -210,13 +186,6 @@ def main():
             if asset_stats:
                 liquid_reserves = parse_amount(asset_stats.get("totalLiquidAssetNormalized"))
                 total_backing = parse_amount(asset_stats.get("totalTVLAssetNormalized")) or 0.0
-
-                if "pendingRedemptionsAssetNormalized" in asset_stats:
-                    pending_redemptions = to_float(asset_stats["pendingRedemptionsAssetNormalized"])
-
-            receipt_stats = stats.get("receipt")
-            if receipt_stats and "totalLockedNormalized" in receipt_stats:
-                junior_tvl = to_float(receipt_stats["totalLockedNormalized"])
 
             farms = api_data["data"].get("farms", [])
 
@@ -249,9 +218,6 @@ def main():
             logger.info(
                 "Liquid Ratio:    %.2f%%\nIlliquid Ratio:  %.2f%%", reserve_ratio * 100, (1 - reserve_ratio) * 100
             )
-
-        if pending_redemptions > 0:
-            logger.info("Pending Redeems: $%s", f"{pending_redemptions:,.2f}")
 
         if onchain_backing is not None and onchain_backing > 0 and iusd_supply > 0:
             backing_per_iusd = onchain_backing / iusd_supply
@@ -295,17 +261,45 @@ def main():
                 )
         write_last_value_with_timestamp_to_file(cache_filename, cache_key_large_mints, iusd_supply_raw)
 
-        # Alert 1: Low Liquid Reserves
-        if liquid_reserves is None:
-            send_error_message("Infinifi API liquid reserves missing or invalid; reserve check skipped", PROTOCOL)
-        else:
-            if total_backing <= 0:
+        # Alert 1: withdrawable liquidity, not the API's booked liquid figure.
+        # The API counts farms whose liquidity() is zero. Redemption pressure uses the
+        # same on-chain sum so the ratio is not diluted by that book value.
+        onchain_liquidity: Decimal | None = None
+        try:
+            snapshot = fetch_liquid_snapshot(client, supply_block_number)
+            if snapshot.unpriced:
                 send_error_message(
-                    "Infinifi API TVL missing or invalid; reserve check limited to "
-                    f"${LIQUID_RESERVES_FLOOR_USD:,.0f} floor",
+                    "Infinifi liquid snapshot excluded farms with an unknown asset: "
+                    + "; ".join(snapshot.unpriced)
+                    + ". Their liquidity is not priced as dollars. Coverage and redemption "
+                    "pressure will not emergency-dispatch while the sum is only a lower bound.",
                     PROTOCOL,
                 )
-            check_liquid_reserves(liquid_reserves, total_backing)
+                # Redemption pressure uses this sum as the denominator. An undercount
+                # can only raise the ratio, so leave an open breach unchanged.
+                onchain_liquidity = None
+                _refresh_breach(f"{PROTOCOL}_redemption_pressure_breach")
+            else:
+                onchain_liquidity = snapshot.liquidity_usd
+            if snapshot.unreadable:
+                send_error_message(
+                    "Infinifi liquid snapshot counted farms as zero because liquidity() reverted: "
+                    + "; ".join(snapshot.unreadable),
+                    PROTOCOL,
+                )
+            logger.info(
+                "Withdrawable liquidity: $%s (%.2f%% of free iUSD)",
+                f"{snapshot.liquidity_usd:,.2f}",
+                (snapshot.coverage or 0) * 100,
+            )
+            check_liquid_coverage(snapshot)
+        except Exception as error:
+            logger.error("Liquid snapshot failed: %s", error)
+            send_error_message(
+                f"Infinifi liquid snapshot failed at block {supply_block_number}; "
+                f"coverage and redemption checks skipped: {error}",
+                PROTOCOL,
+            )
 
         # Alert 2 and Alert 3 intentionally disabled:
         # reserveRatio and illiquidTargetRatio have been persistently violated since inception,
@@ -351,22 +345,37 @@ def main():
             else:
                 clear_breach_state(cache_key_backing)
 
-        # Alert 5: Pending redemptions too high relative to liquid reserves
-        if liquid_reserves is not None and pending_redemptions >= 0:
+        # Alert 5: Only unfunded queued redemptions compete for withdrawable liquidity.
+        pending_redemptions: Decimal | None = None
+        try:
+            queue = fetch_redemption_queue(client, supply_block_number)
+            pending_redemptions = queue.unfunded_usd
+            check_redemption_queue(queue.length, queue.pending_claims, queue.enqueued, queue.asset_decimals)
+        except Exception as error:
+            logger.error("Redemption queue read failed: %s", error)
+            send_error_message(
+                f"Infinifi redemption queue read failed at block {supply_block_number}: {error}",
+                PROTOCOL,
+            )
+
+        if onchain_liquidity is not None and pending_redemptions is None:
+            logger.warning("Pending redemptions unavailable; redemption pressure breach left unchanged")
+        elif onchain_liquidity is not None and pending_redemptions is not None:
             cache_key_redemption = f"{PROTOCOL}_redemption_pressure_breach"
-            if liquid_reserves > 0:
-                redemption_to_liquid = pending_redemptions / liquid_reserves
+            if onchain_liquidity > 0:
+                redemption_to_liquid = pending_redemptions / onchain_liquidity
                 ratio_display = f"{redemption_to_liquid:.2%}"
             else:
-                redemption_to_liquid = float("inf") if pending_redemptions > 0 else 0.0
-                ratio_display = "unbounded (no liquid reserves)"
+                redemption_to_liquid = Decimal("Infinity") if pending_redemptions > 0 else Decimal(0)
+                ratio_display = "unbounded (no withdrawable liquidity)"
             if redemption_to_liquid > REDEMPTION_TO_LIQUID_RATIO_MAX:
                 send_breach_alert_once(
                     cache_key=cache_key_redemption,
                     alert_message=(
                         "⚠️ *Infinifi Redemption Pressure Alert*\n\n"
                         f"Pending/Liquid ratio is {ratio_display}, above {REDEMPTION_TO_LIQUID_RATIO_MAX:.0%}.\n"
-                        f"Pending redemptions: ${pending_redemptions:,.2f}\nLiquid reserves: ${liquid_reserves:,.2f}"
+                        f"Unfunded redemptions: ${pending_redemptions:,.2f}\n"
+                        f"Withdrawable liquidity: ${onchain_liquidity:,.2f}"
                     ),
                 )
             else:
@@ -453,51 +462,6 @@ def main():
                         PROTOCOL,
                     )
                 )
-
-        # Alert 7: Junior TVL below risky farm exposure
-        # Junior tranche (locked iUSD) should cover at least 80% of risky farms TVL.
-        # Risky farms = all farms NOT in the safe farms whitelist.
-        if junior_tvl > 0 and farms:
-
-            def is_safe_farm(farm):
-                name = farm.get("name", "").lower()
-                label = farm.get("label", "").lower()
-                return any(identifier in name or identifier in label for identifier in SAFE_FARM_IDENTIFIERS)
-
-            risky_farms = [f for f in farms if not is_safe_farm(f)]
-            risky_exposure = sum(to_float(f.get("assetsNormalized")) for f in risky_farms)
-
-            if risky_exposure > 0:
-                min_required = risky_exposure * JUNIOR_RISKY_COVERAGE_MIN
-                logger.info(
-                    "Junior TVL:      $%s\nRisky Exposure:  $%s\nMin Required:    $%s (%.0f%%)",
-                    f"{junior_tvl:,.2f}",
-                    f"{risky_exposure:,.2f}",
-                    f"{min_required:,.2f}",
-                    JUNIOR_RISKY_COVERAGE_MIN * 100,
-                )
-
-                cache_key_junior_risky = f"{PROTOCOL}_junior_below_risky_breach"
-                if junior_tvl < min_required:
-                    risky_farms_detail = [
-                        f"- {f.get('label', f.get('name', 'unknown'))}: ${to_float(f.get('assetsNormalized')):,.2f}"
-                        for f in risky_farms
-                        if to_float(f.get("assetsNormalized")) > 0
-                    ]
-                    coverage_pct = (junior_tvl / risky_exposure) * 100 if risky_exposure > 0 else 0
-                    send_breach_alert_once(
-                        cache_key=cache_key_junior_risky,
-                        alert_message=(
-                            "🚨 *Infinifi Junior TVL Below Risky Farm Exposure*\n\n"
-                            f"Junior TVL (locked iUSD): ${junior_tvl:,.2f}\n"
-                            f"Total risky farm exposure: ${risky_exposure:,.2f}\n"
-                            f"Coverage: {coverage_pct:.1f}% (min required: {JUNIOR_RISKY_COVERAGE_MIN:.0%})\n"
-                            f"Shortfall: ${min_required - junior_tvl:,.2f}\n\n"
-                            f"Risky farms:\n" + "\n".join(risky_farms_detail)
-                        ),
-                    )
-                else:
-                    clear_breach_state(cache_key_junior_risky)
 
     except Exception as e:
         logger.error("Error: %s", e)

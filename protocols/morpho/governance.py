@@ -5,13 +5,12 @@ from typing import Any
 from web3 import Web3
 
 from protocols.morpho._alerts import LiveExpectation, VaultDiff, due_loss_notice, governance_lock, send_vault_alerts
+from protocols.morpho._market_data import fetch_market_metadata, take_metadata_failures
 from protocols.morpho._shared import (
     ABI_VAULT_V1,
     MORPHO_BLUE_ABI_PATH,
     PROTOCOL,
-    MorphoMonitoringError,
-    execute_graphql,
-    fetch_market_metadata,
+    FailureLog,
     format_amount_at_risk,
     format_countdown,
     format_timelock,
@@ -21,7 +20,8 @@ from protocols.morpho._shared import (
     read_v1_vault_queues,
     to_assets_down,
 )
-from protocols.morpho.config import VAULTS_V1_BY_CHAIN
+from protocols.morpho._vault_data import fetch_v1_allocations
+from protocols.morpho.config import VAULTS_V1_BY_CHAIN, VaultConfig
 from protocols.morpho.live_audit import record_daily_findings
 from utils.abi import load_abi
 from utils.alert import AlertSeverity
@@ -60,53 +60,17 @@ class MarketGovernanceState:
     vault_total_assets: int | None = None
 
 
-def fetch_pending_cap_market_ids(vault_address: str, chain: Chain) -> list[str]:
-    """Fetch market unique keys with pending cap submissions for a vault from Morpho GraphQL API.
+def fetch_pending_market_ids(vault_address: str, chain: Chain) -> list[str]:
+    """Fetch the IDs of markets with a pending cap or removal in a vault from the Morpho Read API.
 
     Catches brand-new markets where submitCap has been called but acceptCap has not run yet —
     those markets are not yet in supplyQueue or withdrawQueue, so the on-chain queue iteration
     misses them.
 
-    Returns a list of hex-encoded market IDs, or an empty list on failure.
+    Raises:
+        MorphoApiError: If the read fails. An empty list would hide a pending cap on a new market.
     """
-    query = """
-    query GetVaultPendingCaps($address: String!, $chainId: Int!) {
-        vaultByAddress(address: $address, chainId: $chainId) {
-            state {
-                pendingConfigs {
-                    items {
-                        decodedData {
-                            __typename
-                            ... on VaultSetCapPendingData {
-                                market { marketId }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    """
-    try:
-        data = execute_graphql(
-            query,
-            {"address": vault_address, "chainId": chain.chain_id},
-            f"pending caps for {vault_address} on {chain.name}",
-        )
-        items = (((data.get("vaultByAddress") or {}).get("state") or {}).get("pendingConfigs") or {}).get("items") or []
-        market_ids = []
-        for item in items:
-            decoded = item.get("decodedData") or {}
-            if decoded.get("__typename") != "VaultSetCapPendingData":
-                continue
-            market = decoded.get("market") or {}
-            market_id = market.get("marketId")
-            if market_id:
-                market_ids.append(market_id)
-        return market_ids
-    except MorphoMonitoringError as e:
-        logger.warning("Failed to fetch pending caps for vault %s: %s", vault_address, e)
-        return []
+    return [a.market_id for a in fetch_v1_allocations(chain, vault_address) if a.has_pending_change]
 
 
 def fetch_market_info(market_id: str, chain: Chain) -> tuple[str, int | None]:
@@ -133,14 +97,21 @@ def _load_vault_market_ids(
     chain: Chain,
     client: Any,
     block_number: int,
+    failures: FailureLog,
 ) -> list[bytes]:
-    """Load accepted and pending-cap market IDs for one V1 vault."""
+    """Load accepted and pending-cap market IDs for one V1 vault.
+
+    If the pending list cannot be read, the failure is recorded and the queued
+    markets are still returned, so their caps and removals are checked on-chain.
+    """
     (queued_markets,) = read_v1_vault_queues(client, [(morpho_contract, block_number)], include_supply=True)
 
-    pending_markets = {
-        bytes.fromhex(market_id.removeprefix("0x"))
-        for market_id in fetch_pending_cap_market_ids(morpho_contract.address, chain)
-    }
+    pending_markets: set[bytes] = set()
+    with failures.guard(f"pending caps of {morpho_contract.address} on {chain.name}"):
+        pending_markets = {
+            bytes.fromhex(market_id.removeprefix("0x"))
+            for market_id in fetch_pending_market_ids(morpho_contract.address, chain)
+        }
     return list(set(queued_markets) | pending_markets)
 
 
@@ -348,11 +319,12 @@ def check_markets_pending_cap(
     chain: Chain,
     client: Any,
     diff: VaultDiff,
+    failures: FailureLog,
     *,
     block_number: int,
 ) -> None:
     """Check V1 market cap and removal governance for one vault."""
-    market_ids = _load_vault_market_ids(morpho_contract, chain, client, block_number)
+    market_ids = _load_vault_market_ids(morpho_contract, chain, client, block_number, failures)
     for state in load_market_governance_states(morpho_contract, market_ids, client, block_number):
         check_market_governance_state(name, state, chain, diff)
 
@@ -407,7 +379,38 @@ def check_timelock_and_guardian(
     check_pending_role_change(morpho_contract, "guardian", guardian_valid_at, diff)
 
 
-def get_data_for_chain(chain: Chain) -> None:
+def check_vault(chain: Chain, vault: VaultConfig, client: Any, block_number: int, failures: FailureLog) -> None:
+    """Run every governance check of one V1 vault and send its findings as one message.
+
+    A check that fails is recorded on ``failures``; the findings of the others are
+    still sent and recorded as alerted.
+    """
+    morpho_contract = client.eth.contract(address=vault.address, abi=ABI_VAULT_V1)
+    label = f"{vault.name} on {chain.name}"
+    # Buffer every finding for this vault, then send them as one message and
+    # only then record them as alerted. The lock keeps the live consumer from
+    # alerting the same change in between.
+    with governance_lock(vault.address):
+        diff = VaultDiff()
+        with failures.guard(f"{label} market caps and removals"):
+            check_markets_pending_cap(
+                vault.name,
+                morpho_contract,
+                chain,
+                client,
+                diff,
+                failures,
+                block_number=block_number,
+            )
+        with failures.guard(f"{label} timelock and guardian"):
+            check_timelock_and_guardian(morpho_contract, client, diff, block_number)
+        send_vault_alerts(vault_header(vault.name, vault.address, chain), diff.alerts, PROTOCOL)
+        diff.commit()
+        record_daily_findings(chain, vault.address, diff.alerts, block_number)
+
+
+def get_data_for_chain(chain: Chain, failures: FailureLog) -> None:
+    """Check every configured V1 vault on one chain, continuing past per-vault failures."""
     client = ChainManager.get_client(chain)
     vaults = VAULTS_V1_BY_CHAIN[chain]
 
@@ -416,38 +419,19 @@ def get_data_for_chain(chain: Chain) -> None:
     block_number = int(client.eth.block_number)
 
     for vault in vaults:
-        morpho_contract = client.eth.contract(address=vault.address, abi=ABI_VAULT_V1)
-        # Buffer every finding for this vault, then send them as one message and
-        # only then record them as alerted. The lock keeps the live consumer from
-        # alerting the same change in between.
-        with governance_lock(vault.address):
-            diff = VaultDiff()
-            check_markets_pending_cap(
-                vault.name,
-                morpho_contract,
-                chain,
-                client,
-                diff,
-                block_number=block_number,
-            )
-            check_timelock_and_guardian(morpho_contract, client, diff, block_number)
-            send_vault_alerts(vault_header(vault.name, vault.address, chain), diff.alerts, PROTOCOL)
-            diff.commit()
-            record_daily_findings(chain, vault.address, diff.alerts, block_number)
+        with failures.guard(f"{vault.name} on {chain.name}"):
+            check_vault(chain, vault, client, block_number, failures)
 
 
 def main() -> None:
     """Check V1 governance on every configured chain, continuing past per-chain failures."""
-    failures: list[str] = []
+    failures = FailureLog()
     for chain in VAULTS_V1_BY_CHAIN:
-        try:
-            get_data_for_chain(chain)
-        except Exception as e:
-            logger.exception("Failed to check Morpho V1 governance on %s", chain.name)
-            failures.append(f"{chain.name}: {type(e).__name__}: {e}")
+        with failures.guard(chain.name):
+            get_data_for_chain(chain, failures)
 
-    if failures:
-        raise MorphoMonitoringError("Failed Morpho V1 governance checks: " + "; ".join(failures))
+    failures.failures.extend(take_metadata_failures())
+    failures.raise_if_any("Failed Morpho V1 governance checks")
 
 
 if __name__ == "__main__":

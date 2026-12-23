@@ -1,6 +1,15 @@
 """Tests for utils.formatting."""
 
-from utils.formatting import redact_urls
+from utils.chains import Chain
+from utils.formatting import address_link, redact_urls
+
+ADDRESS = "0x085780639CC2cACd35E474e71f4d000e2405d8f6"
+
+
+def test_address_link_shows_the_full_address_unless_labelled() -> None:
+    assert address_link(ADDRESS) == f"[{ADDRESS}](https://etherscan.io/address/{ADDRESS})"
+    assert address_link(ADDRESS, label="fxUSD") == f"[fxUSD](https://etherscan.io/address/{ADDRESS})"
+    assert address_link(ADDRESS, Chain.BASE) == f"[{ADDRESS}](https://basescan.org/address/{ADDRESS})"
 
 
 def test_redact_urls_keeps_only_scheme_and_host() -> None:

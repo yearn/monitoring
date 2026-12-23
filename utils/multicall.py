@@ -1,8 +1,9 @@
 """Read many contract views in one ``eth_call`` through Multicall3.
 
-A JSON-RPC batch is one HTTP request, but providers bill every call inside it.
-``aggregate3`` packs the calls into one ``eth_call``, so the cost no longer grows
-with the number of reads.
+A JSON-RPC batch is one HTTP request, but providers bill every call inside it,
+and it fails as a whole when one call reverts. ``aggregate3`` packs the calls into
+one ``eth_call`` and decodes each result; ``try_aggregate`` returns the raw return
+data and treats every revert as an answer.
 """
 
 from collections.abc import Sequence
@@ -10,10 +11,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from eth_abi import decode as decode_abi
+from eth_typing import HexStr
 from eth_utils.abi import get_abi_output_types
 from web3 import Web3
 
-# Same address on every EVM chain: https://www.multicall3.com/deployments
+from utils.web3_wrapper import Web3Client
+
+# Same address on every chain Multicall3 is deployed to: https://www.multicall3.com/deployments
 MULTICALL3_ADDRESS = "0xcA11bde05977b3631167028862bE2a173976CA11"
 ABI_MULTICALL3 = [
     {
@@ -153,3 +157,31 @@ def aggregate3(client: Any, calls: Sequence[Call], block_identifier: int | str) 
             raise MulticallError(f"Multicall subcall reverted: {label} at block {block_identifier}")
         decoded.append(value)
     return decoded
+
+
+def try_aggregate(client: Web3Client, calls: list[tuple[str, HexStr]], block_number: int) -> list[bytes | None]:
+    """Run view calls in one ``eth_call`` at one block, keeping reverts local.
+
+    A JSON-RPC batch fails as a whole when one call reverts. Use this when a
+    revert is an expected answer, such as probing for an optional function.
+
+    Args:
+        client: RPC client for a chain with Multicall3 deployed.
+        calls: ``(target, calldata)`` pairs, with calldata from ``contract.encode_abi``.
+        block_number: Block every call is read at.
+
+    Returns:
+        The raw return data per call, in order, or None where the call reverted.
+
+    Raises:
+        RuntimeError: Multicall3 returned a different number of results.
+    """
+    if not calls:
+        return []
+    multicall = client.get_contract(MULTICALL3_ADDRESS, ABI_MULTICALL3)
+    results = multicall.functions.aggregate3([(target, True, data) for target, data in calls]).call(
+        block_identifier=block_number
+    )
+    if len(results) != len(calls):
+        raise RuntimeError(f"Expected {len(calls)} multicall results at block {block_number}, got {len(results)}")
+    return [bytes(data) if success else None for success, data in results]

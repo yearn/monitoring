@@ -28,6 +28,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from automation.process import run_with_graceful_timeout
 
@@ -35,6 +36,8 @@ logger = logging.getLogger(__name__)
 
 # Mirrors deploy/install.sh: the production venv carries the `ai` extra (LLM clients).
 UV_SYNC_ARGV: list[str] = ["uv", "sync", "--frozen", "--extra", "ai"]
+# Watched by deploy/systemd/monitoring-code-restart.path.
+SYNCED_REVISION_FILENAME = "monitoring-code-revision"
 
 # Bounds on each step. A stalled `git fetch` (half-open TCP to GitHub) would
 # otherwise block the sync profile forever: its flock stays held, so every later
@@ -153,3 +156,39 @@ def sync_dependencies(repo_root: Path) -> SyncResult:
     if completed.returncode != 0:
         return SyncResult(ok=False, output=output or f"uv sync exited {completed.returncode}")
     return SyncResult(ok=True, output=output)
+
+
+def publish_synced_revision(repo_root: Path) -> None:
+    """Request a service restart by publishing a newly synced Git revision.
+
+    The marker records the last successfully prepared revision, so a failed
+    dependency sync can be retried even after the checkout has advanced.
+
+    Args:
+        repo_root: The checkout whose source and dependencies are ready.
+    """
+    cache_dir = os.environ.get("CACHE_DIR")
+    if not cache_dir:
+        return
+
+    marker = Path(cache_dir) / SYNCED_REVISION_FILENAME
+    try:
+        result = run_with_graceful_timeout(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD"], timeout=GIT_RESET_TIMEOUT_SECONDS
+        )
+        if result.returncode != 0:
+            logger.warning("Could not resolve the synced Git revision: %s", result.stderr.strip())
+            return
+        revision = result.stdout.encode("ascii")
+        if marker.exists() and marker.read_bytes() == revision:
+            return
+
+        with TemporaryDirectory(dir=marker.parent) as temp_dir:
+            pending = Path(temp_dir) / marker.name
+            pending.write_bytes(revision)
+            pending.replace(marker)
+    except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+        logger.warning("Could not publish the synced Git revision: %s", exc)
+        return
+
+    logger.info("Published synced Git revision %s for service restart", result.stdout.strip())

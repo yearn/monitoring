@@ -13,11 +13,9 @@ Curve pools that are checked are:
 - OETH/ETH
 - stETH/ETH (Lido) — canonical wstETH-vs-ETH depeg gauge; wstETH deterministically wraps stETH
 
-### Uniswap V3 pools - DISABLED ⚠️
+### Fluid pool
 
-Uniswap V3 pools that are checked are:
-
-- weETH-WETH
+The hourly weETH/ETH pool-balance check is paused until the Pegs Telegram destination is configured.
 
 ### Lombard Finance (LBTC)
 

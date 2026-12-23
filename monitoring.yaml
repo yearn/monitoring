@@ -28,23 +28,25 @@ protocols:
       - name: "TVL"
         description: "Absolute TVL change >=15% for USD3 or sUSD3 using a baseline no older than 3 hours"
       - name: "USD3 Protection"
-        description: "Combined OC and equivalent junior buffer: <111% OC / <9.91% buffer, or <106% OC / <5.66% buffer; re-alerts on a further 0.5pp OC drop or CRITICAL escalation; re-armed after a monitoring gap >3 hours"
+        description: "Junior buffer (sUSD3 / deployed credit) with equivalent OC: <6% MEDIUM, <5% HIGH, <2.5% CRITICAL; re-alerts on a further 0.5pp buffer drop or a HIGH/CRITICAL crossing, every 24h while HIGH and every 6h while CRITICAL; re-armed after a monitoring gap >3 hours"
       - name: "Insurance Fund Outflow"
         description: "waUSDC outflow >=$50k since prior run"
-      - name: "Withdraw Liquidity"
-        description: "USD3 availableWithdrawLimit < $4M; re-alerts on a further $1M drop or on falling below $10k; re-armed after a monitoring gap >3 hours"
+      - name: "Idle Liquidity"
+        description: "USD3 unlent cash (Morpho idle + local waUSDC/USDC, ring-fenced included) < 5% of USD3 TVL; re-alerts on a further 1pp drop; re-armed after a monitoring gap >3 hours"
+      - name: "Withdrawable Liquidity"
+        description: "USD3 availableWithdrawLimit < $1M (HIGH, no emergency dispatch; LCC ring-fence applies during normal operation); re-alerts on a further $250k drop, on falling below $10k, or every 24h; re-armed after a monitoring gap >3 hours"
       - name: "Vault Shutdown"
-        description: "Alert-once when isShutdown() is true; re-armed after a monitoring gap >3 hours"
+        description: "Alerts when isShutdown() is true, repeated every 6h; re-armed after a monitoring gap >3 hours"
       - name: "Debt Cap"
         description: "Any change to ProtocolConfig.getDebtCap(), shown in waUSDC shares and USDC equivalent"
       - name: "Nominal sUSD3 Backing Floor"
         description: "Any floor change; floor-breach dedupe re-armed after a monitoring gap >3 hours"
       - name: "Protocol Pause"
-        description: "Alert-once when IS_PAUSED is true; re-armed after a monitoring gap >3 hours"
+        description: "Alerts when IS_PAUSED is true, repeated every 6h; re-armed after a monitoring gap >3 hours"
       - name: "Borrower Default Watch"
         description: "Envio-backed MorphoCredit borrower watch using live ProtocolConfig timing; MEDIUM alerts when unpaid obligations become delinquent after grace or reach default"
       - name: "DefiLlama Verified"
-        description: "Offchain loan verification report and bank cash source freshness, missing originators or sources, and consecutive JSON feed failures"
+        description: "Offchain loan verification report: MEDIUM when DefiLlama marks it not up to date or a required originator or source is missing, LOW for stale documents, bank balance or verification run, and consecutive JSON feed failures"
       - name: "Timelock"
         description: "CallScheduled events from 24h and 7-day TimelockControllers via Envio"
 
@@ -82,7 +84,7 @@ protocols:
       - protocols/cap/agents.py
     monitors:
       - name: "stcUSD Backing"
-        description: "Same-block cUSD balance covers stcUSD totalAssets plus lockedProfit"
+        description: "Same-block cUSD balance covers stcUSD totalAssets plus lockedProfit; a deficit repeats every 6h"
       - name: "stcUSD Assets Per Share"
         description: "Critical alert if convertToAssets(1 stcUSD) decreases"
       - name: "Withdrawable Liquidity"
@@ -170,35 +172,85 @@ protocols:
       - name: "Timelock"
         description: "InstaTimelock events via Envio"
 
+  fx:
+    display_name: "f(x) Protocol"
+    description: "fxUSD and fxSAVE backing, oracle, liquidity, and governance monitoring on Mainnet"
+    cadence: "Hourly / Every 10 minutes (price) / 20 minutes (Safes) / 30 minutes (timelock)"
+    tasks:
+      - protocols/fx/main.py
+    monitors:
+      - name: "Pool Price Oracles"
+        description: "CRITICAL if any of the four pools reads an oracle other than the reviewed address, repeated every 6h"
+      - name: "Unbacked Supply"
+        description: "CRITICAL if legacy fxUSD supply exceeds 74, or total supply exceeds long-pool debt plus legacy supply by more than 1 fxUSD, repeated every 6h"
+      - name: "Collateral Ratio"
+        description: "xstETH and xWBTC pools at Chainlink prices: <120% HIGH, <105% CRITICAL; repeated every 24h while HIGH and every 6h while CRITICAL. A pool whose Chainlink feed is stale or unusable is not judged, an earlier breach keeps repeating, and the check is reported as failed"
+      - name: "fxSAVE Share Rate"
+        description: "Any convertToAssets decrease is HIGH; CRITICAL once it is 1% below its peak"
+      - name: "fxSAVE NAV"
+        description: "nav() at least 0.25% below its 24h high is HIGH, repeated every 24h until it is back within 0.20% of that high"
+      - name: "Stability Pool Mix"
+        description: "fxUSD share of the pool behind fxSAVE: >90% LOW, >95% HIGH, >98% CRITICAL; repeated every 24h while HIGH and every 6h while CRITICAL"
+      - name: "Curve USDC/fxUSD"
+        description: "EMA price outside 0.995-1.005 or USDC side <2M is HIGH, repeated every 24h"
+      - name: "Pauses"
+        description: "Paused managers, pool borrowing, or pool redemptions are HIGH, repeated every 24h"
+      - name: "Stablecoin Price"
+        description: "fxUSD price < $0.99 via stables monitor"
+      - name: "Timelock"
+        description: "3-day timelock CallScheduled events via Envio"
+      - name: "Safe Multisig"
+        description: "Emergency and fxSAVE-admin Safe queues"
+
   infinifi:
     display_name: "Infinifi"
-    description: "Infinifi iUSD reserves, backing, and farm monitoring"
-    cadence: "Hourly"
+    description: "Infinifi iUSD reserves, backing, and farm monitoring. Live event receipts are recorded, with Telegram notifications for evaluated risks and subscriber diagnostics"
+    cadence: "Hourly; issuer prices daily"
     tasks:
       - protocols/infinifi/main.py
       - protocols/infinifi/l2_vaults.py
+      - protocols/infinifi/losses.py
+      - protocols/infinifi/pendle.py
+      - protocols/infinifi/junior.py
+      - protocols/infinifi/escrow.py
+      - protocols/infinifi/access.py
+      - protocols/infinifi/issuer_prices.py
     monitors:
-      - name: "Liquid Reserves"
-        description: "Liquid reserves < max(10% of live API TVL, $4M) (HIGH) or <3% of TVL (CRITICAL); each severity deduped until recovery or a monitoring gap >3 hours"
+      - name: "Liquid Coverage"
+        description: "Sum of liquid-farm liquidity() / iUSD outside locking and unwinding <10% (HIGH), or liquidity <5% of on-chain TVL across 7 days of readings at most 3h apart (HIGH, no emergency dispatch). A longer gap restarts the streak. Repeated every 24h (HIGH) or 6h (CRITICAL)"
       - name: "Backing Per iUSD"
-        description: "On-chain Accounting.totalAssetsValue() / iUSD supply < 0.999, both read at the same block (CRITICAL); block included in alerts"
+        description: "On-chain Accounting.totalAssetsValue() / iUSD supply < 0.999, both read at the same block (CRITICAL), repeated every 6h; block included in alerts"
       - name: "Redemption Pressure"
-        description: "Pending redemptions / liquid reserves >80% (any pending with zero reserves); re-armed after a monitoring gap >3 hours"
+        description: "On-chain unfunded redemptions converted to collateral / withdrawable liquidity >80%, repeated every 24h; re-armed after a monitoring gap >3 hours. A non-empty on-chain queue alerts separately"
       - name: "Large iUSD Mints"
         description: "totalSupply delta >5% vs a cached prior no older than 3 hours"
       - name: "Farm Allocation Shift"
         description: "Farm allocation ratio change >30% vs prior run"
       - name: "Farm Activation"
         description: "Farm previously at 0 ratio moves above 3% of TVL"
-      - name: "Junior TVL Coverage"
-        description: "Junior TVL <50% of risky farm exposure; re-armed after a monitoring gap >3 hours"
+      - name: "Junior Floor"
+        description: "4-week slashable junior below 20% of the RWA escrow book (LOW, silent, no emergency dispatch). Floor re-arms after coverage reaches 21% or a monitoring gap >3 hours. Starts of at least $500k and a 7-day gross wave crossing 10% of junior stay HIGH and can alert at inclusion through Envio"
       - name: "L2 Vault Reports"
         description: >-
-          Finalized assets update books a farm-share value loss >50% and at least $10k,
-          or assets update stale >50h with at least $10k mirrored value. Liquidity
-          transfers alone do not trigger loss alerts.
+          Assets update books a farm-share value loss >50% and at least $10k,
+          or raises it by >20% and at least $10k, or assets update stale >50h with at
+          least $10k mirrored value. Event alerts can run through the live Envio subscriber.
+      - name: "siUSD Share Price"
+        description: "Any decrease in siUSD convertToAssets(1e18) (CRITICAL). Emergency dispatch after a 1bp drawdown from the peak"
+      - name: "Loss Waterfall"
+        description: "Nonzero LossesApplied, CriticalLoss, VaultLoss, or iUSD oracle price below 1 (CRITICAL). Live Envio notifications never dispatch emergency actions"
+      - name: "PT-reUSD Maturity"
+        description: "After 10 Dec 2026 maturity, PT still held 7 days later (MEDIUM)"
       - name: "Timelock"
         description: "Long and short timelock events via Envio, with farm deposit routes, caps, and funding for registrations"
+      - name: "Escrow Freshness"
+        description: "A funded RWA escrow with no book report, deposit, withdrawal, or router call for 48h (MEDIUM). Individual router transactions are not alerted"
+      - name: "Issuer Prices"
+        description: "Daily. GDADF book more than 5% above its issuer price, or mF-ONE / New Silver 2 diverging by more than 2% (HIGH, no dispatch)"
+      - name: "Roles and Pause"
+        description: "Direct Core role changes affecting protocol funds, siUSD vault withdrawal or Gateway unstaking pauses and resumptions, and emergency withdrawals can alert at inclusion through Envio. INFI governance-token roles are excluded. Emergency withdrawals are CRITICAL with dispatch disabled"
+      - name: "Redemption Queue"
+        description: "RedeemController queue length or pending claims non-zero (MEDIUM), once per breach"
 
   lido:
     display_name: "Lido"
@@ -210,7 +262,7 @@ protocols:
       - name: "stETH Exit Liquidity"
         description: >-
           Silent alert when Curve and Uniswap both quote a discount of at least 10 bp for 100 stETH.
-          Loud alert when both Curve quotes for 1,000 stETH exceed the loss budget of 50 bp by default.
+          Loud alert when both Curve quotes for 1,000 stETH exceed the loss budget of 50 bp by default, repeated every 24h.
           The alert re-arms when either quote reaches the recovery threshold of 45 bp by default.
       - name: "Timelock"
         description: "Lido StartVote events via Envio with direct governance vote links"
@@ -223,13 +275,10 @@ protocols:
     cadence: "Hourly"
     tasks:
       - protocols/lrt-pegs/curve/main.py
-      - protocols/lrt-pegs/fluid/main.py
       - protocols/lrt-pegs/origin_protocol.py
     monitors:
       - name: "Curve Pool Balance Ratios"
         description: "ETH+/WETH, OETH/ETH, weETH-WETH, stETH/ETH pool ratios >90%"
-      - name: "Fluid Pool Balance Ratio"
-        description: "weETH/ETH Fluid pool ratio >90% or balance <1 token"
       - name: "Origin Protocol"
         description: "Wrapped OETH redeem value decrease and vault backing ratio <1 on Mainnet and Base"
       - name: "Timelock"
@@ -293,13 +342,13 @@ protocols:
       - protocols/morpho/governance_v2.py
     monitors:
       - name: "Bad Debt Ratio"
-        description: "Bad debt >0.5% of borrowed TVL in v1 and v2 vault markets"
+        description: "Bad debt >0.5% of borrowed assets in v1 and v2 vault markets, calculated from borrow positions at the on-chain oracle price"
       - name: "Market Allocation Ratios"
         description: "Per-market allocation vs risk-adjusted thresholds"
       - name: "Vault Risk Levels"
         description: "Weighted total risk score vs vault threshold"
       - name: "Low Liquidity"
-        description: "V1 non-YV-collateral and all V2 vault liquidity <2%; combined V1/V2 YV-collateral unwind liquidity vs collateral at risk for Katana USDC, USDT, and WETH"
+        description: "V1 non-YV-collateral and all V2 vault liquidity <2%; liquidity redeemable from YV collateral vaults vs collateral at risk for Katana USDC, USDT, and WETH"
       - name: "V1 Governance"
         description: "Pending supply caps, market removals (HIGH while the vault still supplies the market), timelock decreases, guardian changes"
       - name: "V2 Governance"
@@ -350,7 +399,7 @@ protocols:
       - protocols/safe/main.py
     monitors:
       - name: "Queued Transactions"
-        description: "Pending transactions across monitored Safe multisigs, including lower-nonce and replacement proposals. Alerts are deduplicated by safeTxHash after Telegram accepts them."
+        description: "Pending transactions across monitored Safe multisigs, including lower-nonce and replacement proposals. Alerts are deduplicated by safeTxHash after Telegram accepts them. The full-details gist includes the queued nonce and a link to the Safe's queue."
       - name: "Proxy Upgrades"
         description: "Proxy upgrades in queued txs, including multisend, Safe v1.5 self-calls and timelock calls, with a Wavey Gist verified source diff backed by Sourcify and Etherscan"
       - name: "Unexpected Proposers"
@@ -398,7 +447,7 @@ protocols:
       - name: "Stablecoin Prices"
         description: "Depeg alerts via DeFiLlama; emergency dispatch only after two consecutive below-threshold checks"
       - name: "Oracle Health"
-        description: "Chainlink staleness, round health, peg deviation, oracle-market divergence; rate-oracle monotonicity/delta"
+        description: "Chainlink staleness, round health, peg deviation, oracle-market divergence; rate-oracle monotonicity/delta. The LBTC market-rate check is paused until the Pegs Telegram destination is configured."
 
   strata:
     display_name: "Strata"
@@ -426,21 +475,25 @@ protocols:
 
   tenderly:
     display_name: "Tenderly"
-    description: "Tenderly alert configuration and organization-wide TU usage monitoring"
+    description: "Tenderly alert configuration and organization-wide TU usage and quota monitoring"
     cadence: "Hourly / Daily"
     tasks:
       - utils/tenderly/usage.py
+      - utils/tenderly/quota.py
       - utils/tenderly/tenderly.py
     monitors:
       - name: "Usage Spikes"
-        description: "Hourly: settled organization usage >=3x the preceding 24-hour peak and >=100,000 extra TUs; retries missed hours and alerts the internal Yearn maintenance chat"
+        description: "Hourly: settled organization usage >=3x the preceding 24-hour peak and >=100,000 extra TUs; retries missed hours and reports project usage coverage in the internal Yearn maintenance chat"
         severity: "MEDIUM"
+      - name: "Monthly Quota"
+        description: "Hourly: >=80% of the monthly TU quota used, or projected to exceed it at the last 72 hours' rate; repeats every 24 hours while active, with projection alerts re-armed below 95%"
+        severity: "HIGH"
       - name: "Alert Configuration"
         description: "Daily: SAM alert configurations must match the stored snapshot"
 
   timelock:
     display_name: "Timelock Alerts"
-    description: "Cross-protocol timelock event monitoring"
+    description: "Cross-protocol timelock event monitoring on Ethereum mainnet, Base, Arbitrum, and Katana"
     cadence: "Every 30 minutes (stale operations: daily)"
     tasks:
       - protocols/timelock/timelock_alerts.py
@@ -505,7 +558,7 @@ protocols:
       - protocols/usdai/large_mints.py
     monitors:
       - name: "Backing Invariant"
-        description: "totalSupply + bridgedSupply - PYUSD balance >= 100 USDai; re-armed after a gap >3 hours"
+        description: "totalSupply + bridgedSupply - PYUSD balance >= 100 USDai, repeated every 24h; re-armed after a gap >3 hours"
       - name: "Loan Activity"
         description: "Total verified principal change >1% vs prior run"
       - name: "Legacy Loan Expiry"
@@ -516,7 +569,7 @@ protocols:
   yearn:
     display_name: "Yearn"
     description: "Yearn vault, strategy risk, and timelock monitoring"
-    cadence: "Every 30 minutes / 6 hours / Hourly / Daily"
+    cadence: "Every 20 minutes / 30 minutes / 6 hours / Hourly / Daily"
     tasks:
       - protocols/yearn/lender_borrower.py
       - protocols/yearn/alert_large_flows.py
@@ -524,9 +577,10 @@ protocols:
       - protocols/yearn/check_timelock_delay.py
       - protocols/yearn/check_indexer_freshness.py
       - protocols/yearn/check_strategy_keepers.py
+      - protocols/yearn/check_vault_endorsement.py
     monitors:
       - name: "Indexer Freshness"
-        description: "Envio indexer lag per chain; alerts the Envio channel when a chain's newest indexed block is older than 60 minutes, its lag cannot be measured for 2 consecutive runs, or the GraphQL endpoint is down"
+        description: "Envio indexer lag on Ethereum mainnet, Base, Arbitrum, and Katana; alerts the Envio channel when a chain's newest indexed block is older than 60 minutes, its lag cannot be measured for 2 consecutive runs, or the GraphQL endpoint is down"
       - name: "Lender-Borrower Risk"
         description: "All configured lender-borrower strategies: collateral and borrow-token prices plus LTV/liquidation risk every 30m; lender and borrow APR availability, 24h net spread, and debt coverage every 6h; alerts go to the internal Yearn maintenance chat"
         severity: "MEDIUM"
@@ -538,8 +592,10 @@ protocols:
       - name: "Small Parent Vault Flows"
         description: "Deposits and withdrawals with a raw ERC-4626 assets value below 10,000 for non-retired Yearn v3 parent vaults, excluding configured chain-specific transaction initiators; aggregated into one Telegram message per run and routed to the internal Yearn maintenance chat"
       - name: "Timelock Delay"
-        description: "Yearn TimelockController getMinDelay() < 7 days across Mainnet, Base, Arbitrum, Polygon, Katana"
+        description: "Yearn TimelockController getMinDelay() < 7 days across Mainnet, Base, Arbitrum, and Katana"
       - name: "Timelock Events"
-        description: "Yearn TimelockController events via Envio"
+        description: "Yearn TimelockController events via Envio on Mainnet, Base, Arbitrum, and Katana"
       - name: "Safe Multisigs"
         description: "Yearn multisig queues and unexpected-proposer escalation"
+      - name: "Vault Endorsement"
+        description: "endorsement data changes for yearn.fi vaults, internal alerts"

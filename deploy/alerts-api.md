@@ -203,6 +203,12 @@ separately:
 - `skipped_missing_credentials`: Telegram credentials were missing.
 - `not_attempted`: no Telegram attempt was made.
 
+A connection reset, timeout or Telegram 5xx is retried up to twice (after 1s,
+then 3s). The Bot API has no idempotency key, so when a retry succeeds after a
+failure that may have reached Telegram, the row is `delivered` and
+`delivery_error` says the message may have been posted twice. A row that is
+`failed` after the retries keeps the last error in `delivery_error`.
+
 ## Public Access
 
 Do not expose the Python service directly. Keep it bound to `127.0.0.1` and put

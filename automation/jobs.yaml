@@ -60,6 +60,7 @@ profiles:
       # stalls, so the freshness check tells us the silence is not good news.
       - { name: "yearn-check-indexer-freshness", script: protocols/yearn/check_indexer_freshness.py }
       - { name: "tenderly-usage",         script: utils/tenderly/usage.py }
+      - { name: "tenderly-quota",         script: utils/tenderly/quota.py }
       - { name: "apyusd",                 script: protocols/apyusd/main.py }
       - { name: "3jane",                  script: protocols/3jane/main.py }
       - { name: "morpho-markets",         script: protocols/morpho/markets.py }
@@ -68,14 +69,21 @@ profiles:
       - { name: "spark",                  script: protocols/spark/main.py }
       - { name: "lido-steth",             script: protocols/lido/steth/main.py }
       - { name: "lrt-pegs-curve",         script: protocols/lrt-pegs/curve/main.py }
-      - { name: "lrt-pegs-fluid",         script: protocols/lrt-pegs/fluid/main.py }
+      # Paused until the pegs Telegram destination is configured.
+      - { name: "lrt-pegs-fluid",         script: protocols/lrt-pegs/fluid/main.py, enabled: false }
       - { name: "rtoken",                 script: protocols/rtoken/monitor_rtoken.py }
       - { name: "lrt-pegs-origin",        script: protocols/lrt-pegs/origin_protocol.py }
       - { name: "infinifi",               script: protocols/infinifi/main.py }
       - { name: "infinifi-l2-vaults", script: protocols/infinifi/l2_vaults.py }
+      - { name: "infinifi-losses",    script: protocols/infinifi/losses.py }
+      - { name: "infinifi-pendle",    script: protocols/infinifi/pendle.py }
+      - { name: "infinifi-junior",    script: protocols/infinifi/junior.py }
+      - { name: "infinifi-escrow",    script: protocols/infinifi/escrow.py }
+      - { name: "infinifi-access",    script: protocols/infinifi/access.py }
       - { name: "usdai",                  script: protocols/usdai/main.py }
       - { name: "usdai-large-mints",      script: protocols/usdai/large_mints.py }
       - { name: "stables-oracles",         script: protocols/stables/oracles.py }
+      - { name: "fx",                     script: protocols/fx/main.py }
       - { name: "cap-status",              script: protocols/cap/status.py }
       # Moved from daily: its alerts latch, and the large-mint baseline is kept for a day.
       # Its cache rows now live in the default cache-id.txt, so the first hourly run re-baselines.
@@ -86,6 +94,7 @@ profiles:
       - { name: "yearn-check-strategy-keepers", script: protocols/yearn/check_strategy_keepers.py }
       # Cache: tks-trigger-cache.json under $CACHE_DIR (check_stuck_triggers.DEFAULT_CACHE_FILE).
       - { name: "yearn-check-stuck-triggers", script: protocols/yearn/check_stuck_triggers.py, enabled: false }
+      # Syrup pool monitoring stopped 2026-12-11. Peg checks are out of stables/main.py too.
       - { name: "maple",                  script: protocols/maple/main.py, enabled: false }
       - { name: "ustb",                   script: protocols/ustb/main.py }
       # Paused 2026-09-23 pending Bedrock response on the supply feeder omitting BOB (alert spam).
@@ -114,6 +123,7 @@ profiles:
       - { name: "yearn-check-timelock-delay", script: protocols/yearn/check_timelock_delay.py }
       - { name: "timelock-stale-operations", script: protocols/timelock/stale_operations.py }
       - { name: "prune-alerts",         script: utils/prune_alerts.py }
+      - { name: "infinifi-issuer-prices", script: protocols/infinifi/issuer_prices.py }
 
   ten_minute:
     cron: "0/10 * * * *"
@@ -126,8 +136,9 @@ profiles:
     # Tracked local edits are intentionally discarded in favor of reviewed main.
     # The sync also rewrites the live crontab when profiles or cadences change, and
     # a stale crontab calling a renamed profile still syncs (automation/__main__.py).
-    # The sync also runs `uv sync --frozen --extra ai`, so dependency changes land
-    # with the code (a running monitoring-api still needs a restart to pick them up).
+    # After the source, dependencies, and schedule are ready, the systemd restart
+    # watcher restarts monitoring-api and the timelock subscriber once per new
+    # revision; this scheduler is left running, since each tick re-execs the synced code.
     # stables gets a tight timeout: a hang here would stall the code-sync heartbeat.
     sync_before_run: true
     tasks:
@@ -136,7 +147,7 @@ profiles:
   twenty_minute:
     # Every 20 min, offset 2 min so it never starts mid-sync of the ten_minute profile.
     cron: "2-59/20 * * * *"
-    description: "Safe multisig queue polling every 20 minutes."
+    description: "Safe multisig queue polling and yearn.fi vault endorsement checks every 20 minutes."
     # Safe API budget: 50,000 requests per 30-day window per developer account.
     # Keys on the same account share that allowance; extra keys do not add quota.
     # One batched /queue request per run covers every Safe: 72 runs per day use
@@ -146,3 +157,6 @@ profiles:
     # No env override: nonces land in the default nonces.txt under $CACHE_DIR.
     tasks:
       - { name: "safe",    script: protocols/safe/main.py }
+      # Kong only, so this does not use the Safe API budget above. The timeout keeps
+      # a slow Kong from holding the profile past its next run.
+      - { name: "yearn-vault-endorsement", script: protocols/yearn/check_vault_endorsement.py, timeout: 300 }

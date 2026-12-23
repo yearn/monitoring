@@ -24,7 +24,8 @@ legacy `dispatch_last_<protocol>` cache values are retained but are not consulte
 The first alert after upgrading can therefore be delivered again.
 
 Alerts created with `dispatch=False` (unconfirmed signals such as a single depeg
-sample) still go to Telegram but are never queued. `client_payload.message` is passed
+sample) still go to Telegram but are never queued. Reminders of a lasting breach
+(`utils/alert_reminder.py`) are sent this way, so only the first alert dispatches. `client_payload.message` is passed
 through `utils.redact.redact_secrets` before it is persisted, so RPC keys and tokens
 never reach the database or the receivers.
 

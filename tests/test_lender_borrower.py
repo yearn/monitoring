@@ -21,7 +21,6 @@ from protocols.yearn.lender_borrower import (
     _should_send_alert,
     _should_send_error,
     aave_borrow_apr_wad,
-    accrue_market,
     average_spread,
     calculate_instantaneous_borrow_rate,
     calculate_warning_ltv,
@@ -72,16 +71,6 @@ def test_aave_borrow_apr_converts_ray_to_wad() -> None:
 def test_aave_borrow_apr_rejects_zero_rate() -> None:
     with pytest.raises(ValueError, match="non-positive variable borrow rate"):
         aave_borrow_apr_wad((0, 0, 0, 0, 0))
-
-
-def test_accrue_market_adds_expected_interest() -> None:
-    market = (2_000_000, 2_000_000, 1_000_000, 1_000_000, 100, 0)
-    accrued = accrue_market(market, 10**14, 200)
-    assert accrued[0] > market[0]
-    assert accrued[2] > market[2]
-    assert accrued[0] - market[0] == accrued[2] - market[2]
-    assert accrued[1] == market[1]
-    assert accrued[3] == market[3]
 
 
 def test_instantaneous_borrow_rate_inverts_irm_window_average() -> None:

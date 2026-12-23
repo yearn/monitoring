@@ -6,13 +6,14 @@
 
 - **PPS (Price Per Share):** `convertToAssets(1e6)` on USD3 and sUSD3 vs cached prior run. Alerts on any decrease — indicates loan markdowns or defaults (critical since loans are unsecured). Emergency dispatch needs a drawdown of at least **0.01%** (`PPS_DISPATCH_MIN_DECREASE_BPS`) from the peak PPS since the last dispatch-eligible alert, so float noise alerts without moving funds while a loss spread over several small drops still dispatches.
 - **TVL (Total Value Locked):** `totalAssets()` on both vaults vs cached prior run. Alerts when absolute change is **≥15%**. USD3 TVL is in USDC; sUSD3 TVL is in USD3 and is labelled as such.
-- **USD3 Protection (OC + Junior Buffer):** A single consistent protection check derived from sUSD3 backing and deployed credit. OC is `Deployed / (Deployed - sUSD3)` and the equivalent junior buffer is `sUSD3 / Deployed`. Alerts below **111% OC / 9.91% buffer** as HIGH and below **106% OC / 5.66% buffer** as CRITICAL. Both values appear in one alert, eliminating contradictory thresholds for the same first-loss protection. Deduped: while breached, re-alerts only when OC drops at least **0.5 percentage points** (`USD3_OC_REALERT_STEP`) below the last alerted value, or on a crossing below 106% (CRITICAL escalation is never suppressed; after a CRITICAL alert it re-arms only once OC recovers to ≥106.5%, so OC flapping around 106% cannot re-fire CRITICAL every run; that recovery does not lift the baseline, so a rebound followed by a small dip that stays above 106% does not send an extra HIGH); recovery above 111% re-arms. This excludes indirect enhancement from underlying credit-line assets and warehouse equity slices.
+- **USD3 Protection (Junior Buffer + OC):** A single protection check derived from sUSD3 backing and deployed credit. The junior buffer is `sUSD3 / Deployed` (first loss absorbed before USD3); the equivalent OC is `Deployed / (Deployed - sUSD3)` = `1 / (1 - buffer)`. Alerts on the buffer: below **6%** (≈106.38% OC) MEDIUM, below **5%** (≈105.26% OC) HIGH, below **2.5%** (≈102.56% OC) CRITICAL. Both values appear in one alert. Deduped: while breached, re-alerts only when the buffer drops at least **0.5 percentage points** (`USD3_BUFFER_REALERT_STEP`) below the last alerted value, or on a crossing into HIGH or CRITICAL (never suppressed by the step). After an escalated alert, that band re-arms only once the buffer recovers at least 0.5pp above its level, so a buffer flapping around 2.5% or 5% cannot re-fire every run; that recovery resets the baseline to the highest re-armed level, so a rebound followed by a dip that stays above it does not send an extra lower-severity alert. Recovery to 6% re-arms everything. HIGH and CRITICAL keep the default emergency dispatch. This excludes the insurance fund and indirect enhancement from underlying credit-line assets and warehouse equity slices.
 - **Insurance Fund:** Tracks the fund's raw waUSDC share balance and alerts when an outflow is worth **≥$50k USDC**. Caching shares instead of asset value prevents waUSDC yield from masking withdrawals.
-- **Withdraw Liquidity:** `availableWithdrawLimit()` on the USD3 vault. Alerts when it falls below **$4M** — low withdraw liquidity means senior-tranche withdrawals may queue or stall. Deduped: while breached, re-alerts only when the limit drops at least **$1M** (`WITHDRAW_LIMIT_REALERT_STEP`) below the last alerted value, so a fully utilized market draining dust to $0 alerts once. Falling below **$10k** (`WITHDRAW_LIMIT_DRAINED_THRESHOLD`, effectively drained) always alerts, so a limit last alerted under $1M cannot drain to $0 silently; that re-arms once the limit recovers above $1.01M, without lifting the baseline, so only another drain below $10k re-alerts before the limit clears $4M. Recovery above $4M re-arms.
-- **Vault Shutdown:** `isShutdown()` on both vaults, read at the same pinned block as the other onchain values, in its own batch so a failing shutdown read cannot skip the core checks. Alert-once when either vault enters emergency shutdown.
+- **Idle Liquidity:** USD3's unlent cash = Morpho market idle liquidity (`getMarketLiquidity()`) plus waUSDC (`balanceOfWaUSDC()`) and USDC held by USD3, all valued in USDC. Alerts LOW (informational, silent) when it falls below **5% of USD3 TVL** (`IDLE_LIQUIDITY_RATIO_THRESHOLD`). Ring-fenced cash counts as idle because borrowers are not bound by the fence: `MorphoCredit._beforeBorrow` checks only pause, freeze, repayment status, debt cap and minimum borrow, so a falling ratio means the market is being lent out. Deduped: while breached, re-alerts only on a further **1 percentage point** drop (`IDLE_LIQUIDITY_REALERT_STEP`); recovery to 5% re-arms.
+- **Withdrawable Liquidity:** `availableWithdrawLimit()` on the USD3 vault, the vault-wide form of ERC-4626 `maxWithdraw` (which also caps by the holder's balance). Aave's redeemable USDC and the pending-loss guard constrain the limit. During normal operation the vault also deducts `ringFencedLiquidity` (LCC conduit self-deposits that management can release through the 24h timelock) and applies the redemption floors. Shutdown bypasses the fence and the floors. Alerts HIGH below **$1M**, without emergency dispatch: blocked exits are not a loss, and a vault with no withdrawable cash cannot be exited anyway. Both liquidity alerts show idle cash, ring-fenced amount and withdrawable amount when the breakdown is available. If its separate RPC batch fails, the monitor still checks and reports the on-chain withdrawal limit. While breached, the alert repeats after a further drop of at least **$250k** (`WITHDRAW_LIMIT_REALERT_STEP`) or when the limit falls below **$10k** (`WITHDRAW_LIMIT_DRAINED_THRESHOLD`). Recovery to $260k re-arms the $10k crossing. Recovery to $1M clears the alert baseline.
+- **Vault Shutdown:** `isShutdown()` on both vaults, read at the same pinned block as the other onchain values, in its own batch so a failing shutdown read cannot skip the core checks. Alerts when either vault enters emergency shutdown.
 - **Debt Cap:** `ProtocolConfig.getDebtCap()` vs cached prior. The governed value is shown in waUSDC shares alongside its USDC equivalent at the current waUSDC conversion rate. Alerts on any change — signals governance scaling the protocol up or down.
 - **Nominal sUSD3 Backing Floor:** `ProtocolConfig.config(keccak256("SUSD3_NOMINAL_BACKING_FLOOR"))` vs cached prior. Alerts on any change (governance lever). Separate alert-once when the floor exceeds sUSD3's USD3 holdings valued in USDC — sUSD3 redemptions can be blocked while floor > backing.
-- **Protocol Pause:** `ProtocolConfig.config(keccak256("IS_PAUSED"))`. Alert-once on transition to true. Distinct from per-vault `isShutdown()` — pauses the underlying credit market.
+- **Protocol Pause:** `ProtocolConfig.config(keccak256("IS_PAUSED"))`. Alerts on transition to true. Distinct from per-vault `isShutdown()` — pauses the underlying credit market.
 - **Borrower Default Watch:** optional Envio-backed borrower default risk feed. The Envio indexer maintains `ThreeJaneBorrowerMarket` rows from MorphoCredit events, and the monitor computes the current delinquent/default status at runtime. Alerts are **MEDIUM only** and deduped per borrower/cycle/default milestone.
 
 ## Key Contracts
@@ -31,25 +32,34 @@
 | USD3 PPS decrease | Any decrease vs cached prior (dispatch at ≥0.01% drawdown from peak) | CRITICAL |
 | sUSD3 PPS decrease | Any decrease vs cached prior (dispatch at ≥0.01% drawdown from peak) | HIGH |
 | TVL change | ≥15% absolute change vs prior run | LOW |
-| USD3 protection low | OC < 111% (equivalent junior buffer < 9.91%) | HIGH |
-| USD3 protection critical | OC < 106% (equivalent junior buffer < 5.66%) | CRITICAL |
+| USD3 protection warning | Junior buffer < 6% (OC < 106.38%) | MEDIUM |
+| USD3 protection low | Junior buffer < 5% (OC < 105.26%) | HIGH |
+| USD3 protection critical | Junior buffer < 2.5% (OC < 102.56%) | CRITICAL |
 | Insurance fund outflow | ≥$50k USDC since prior run | MEDIUM |
-| Withdraw liquidity low | `availableWithdrawLimit()` < $4M | MEDIUM |
-| Vault shutdown | `isShutdown()` transitions to true (alert-once) | CRITICAL |
+| Idle liquidity low | Unlent USD3 cash < 5% of USD3 TVL | LOW |
+| Withdrawable liquidity low | `availableWithdrawLimit()` < $1M | HIGH (no dispatch) |
+| Vault shutdown | `isShutdown()` transitions to true | CRITICAL |
 | Debt cap change | Any change to `getDebtCap()` | LOW |
 | Nominal backing floor change | Any change to `SUSD3_NOMINAL_BACKING_FLOOR` | MEDIUM |
 | Nominal floor breach | Floor > sUSD3 backing valued in USDC (alert-once) | MEDIUM |
-| Protocol paused | `IS_PAUSED` transitions to true (alert-once) | CRITICAL |
+| Protocol paused | `IS_PAUSED` transitions to true | CRITICAL |
 | Borrower delinquent/default watch | New milestone: delinquent, ≤14d, ≤7d, ≤3d, ≤1d, default | MEDIUM |
-| DefiLlama Verified source issue | Record marked out of date, stale verification or source data, or required source missing | MEDIUM |
+| DefiLlama Verified source issue | DefiLlama reports `state.upToDate: false` (with its `state.error`), or a required source is missing | MEDIUM |
+| DefiLlama Verified stale data | Verification run, bank balance, or originator document older than its age limit | LOW |
 | DefiLlama Verified unavailable | 2 consecutive runs without a usable JSON report | LOW |
 | DefiLlama Verified outage continues | 6 consecutive runs without a usable JSON report | MEDIUM |
 | Monitoring run failure | Uncaught exception in `main()` | LOW |
 
+## Reminders
+
+While a breach lasts, HIGH alerts (USD3 protection, withdrawable liquidity) repeat every 24 hours and CRITICAL alerts
+(USD3 protection, vault shutdown, protocol pause) every 6 hours. Reminders never trigger the emergency dispatch. PPS
+decreases are one-time events and do not repeat. See [`utils/alert_reminder.py`](../../utils/alert_reminder.py).
+
 ## Cache Freshness
 
 TVL delta baselines expire after 3 hours and initialize from the next valid observation. Current-state and threshold
-dedupe for USD3 protection, withdraw liquidity, vault shutdown, nominal-floor breach, and protocol pause is
+dedupe for USD3 protection, idle and withdrawable liquidity, vault shutdown, nominal-floor breach, and protocol pause is
 re-armed after the same monitoring gap. PPS, insurance-fund, governance-value, and borrower-event history does not
 expire.
 
@@ -99,8 +109,9 @@ complete reserves and liabilities, borrower addresses or individual loan IDs, or
 attestation. The 99% and 95% Accountable coverage bands cannot be applied to these figures, and
 MorphoCredit total borrow and Envio borrower rows cannot be reconciled to this disclosure.
 
-The monitor uses the following age limits. Cadences are operational estimates based on the
-source methodology and observed timestamps. Document ages count UTC calendar days.
+The monitor uses the following age limits. The cadences are the ones the record's methodology
+states; the grace is our own, since the record publishes no lateness limit. Document ages count
+UTC calendar days.
 DefiLlama publishes only the latest record, so the monitor keeps the last 12 distinct
 `reportDate` values per originator in monitor state (`3JANE_DEFILLAMA_VERIFIED_REPORT_DATES`,
 a JSON object keyed by originator) and logs each new date with the gap since the previous one.
@@ -109,16 +120,28 @@ Use that history to replace these estimates with the observed cadence.
 | Source | Cadence + grace | Maximum age |
 |--------|-----------------|-------------|
 | Verification run (`timestampOnRun`) and Erebor Bank balance | Hourly + 2 hours | 3 hours |
-| LendSwift, GigFi, and Slope documents | Weekly + 3 days | 10 days |
-| Settle documents | Monthly (up to 31 days) + 7 days | 38 days |
+| LendSwift and GigFi documents ("weekly surveillance report") | Weekly + 3 days | 10 days |
+| Slope documents (remittance reports, stated "twice a week") | Weekly + 3 days | 10 days |
+| Settle documents (sale tapes, payment schedules, "monthly servicer reports") | Monthly (up to 31 days) + 7 days | 38 days |
 
-A missing required source, stale timestamp, or provider `state.upToDate: false` sends a MEDIUM
-alert when the set of issues changes. A usable report clears the availability failure streak
-even if its data is stale. Redirects, non-JSON responses, HTTP failures, invalid JSON or
+The Slope limit is looser than its stated cadence: in December 2026 its latest remittance report
+was 25 days old, so the twice-weekly cadence is not observed in practice.
+
+`state.upToDate` does not measure document age. It is `false` when DefiLlama's last run failed to
+read a source, usually with a reason in `state.error`; the record otherwise counts each originator
+"from its latest document until a newer one replaces it, however old it is". So the two kinds of
+issue alert separately, each when its own set of issues changes:
+
+- **MEDIUM:** `state.upToDate: false` (the alert includes `state.error`), or a required source
+  missing from the record.
+- **LOW:** a stale verification run, bank balance, or originator document. This is disclosure
+  lag: DefiLlama keeps counting the old figure.
+
+A usable report clears the availability failure streak even if its data is stale. Redirects, non-JSON responses, HTTP failures, invalid JSON or
 schema, and unexpected errors while fetching or evaluating the report count as unavailable. Each
 run counts once, and an availability alert is marked sent only after Telegram accepts it, so a
-failed send retries on the next failed run. A failed source-issue alert retries on the next run
-and does not count as a feed outage. Availability alerts stay at LOW and MEDIUM because they
+failed send retries on the next failed run. A failed source-issue or stale-data alert retries on
+the next run and does not count as a feed outage. Availability alerts stay at LOW and MEDIUM because they
 reflect feed health. The feed check runs first, in its own failure
 boundary, so it still runs when RPC access fails, and its failures cannot skip the onchain and
 Envio checks. Document dates may be up to one calendar day ahead of the UTC verification run,
@@ -157,7 +180,7 @@ Alerts use the structured `send_alert` path. HIGH and CRITICAL alerts invoke the
 
 The sender posts a signed `emergency_withdrawal` webhook using protocol key `3jane`. Dispatch requires `LIQUIDITY_WEBHOOK_SECRET`, is skipped in `LOG_LEVEL=DEBUG`, and has a 60-minute per-protocol cooldown. The receiving liquidity-monitoring deployment must independently map `3jane` to the vaults, collateral names, and markets whose caps should be zeroed.
 
-Only HIGH and CRITICAL alerts dispatch, and PPS alerts below the 0.01% drawdown gate are sent with dispatch disabled. LOW and MEDIUM alerts—including insurance-fund outflows—remain Telegram/database alerts only.
+Only HIGH and CRITICAL alerts dispatch, and PPS alerts below the 0.01% drawdown gate, withdrawable-liquidity alerts, and reminders are sent with dispatch disabled. LOW and MEDIUM alerts—including insurance-fund outflows—remain Telegram/database alerts only.
 
 ## Governance
 

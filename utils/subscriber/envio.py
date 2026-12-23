@@ -10,7 +10,7 @@ from typing import Any
 import requests
 from eth_utils import to_checksum_address
 
-from utils.http_client import request_with_retry
+from utils.http_client import envio_auth_headers, request_with_retry
 from utils.subscriber.stream import EventStream
 
 CHAIN_METADATA_QUERY = "{ chain_metadata { chain_id latest_processed_block block_height } }"
@@ -58,6 +58,7 @@ def http_poster(url: str, timeout: int = 30) -> GraphQLPost:
                 timeout=timeout,
                 log_errors=False,
                 session=session,
+                headers=envio_auth_headers(),
                 json={"query": query, "variables": variables},
             )
             return response.json()

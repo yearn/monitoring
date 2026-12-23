@@ -7,23 +7,33 @@ from types import SimpleNamespace
 import pytest
 
 import protocols.unibtc.main as unibtc
+from utils import breach
 from utils.alert import Alert, AlertSeverity
+from utils.runner import CheckFailuresError
 
 
 def stub_cache(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
-    """Replace unibtc cache reads and writes with an in-memory mapping."""
+    """Replace unibtc and breach cache reads and writes with an in-memory mapping."""
     cache: dict[str, str] = {}
-    monkeypatch.setattr(
-        unibtc,
-        "get_last_value_for_key_from_file",
-        lambda _filename, key: cache.get(key, 0),
-    )
-    monkeypatch.setattr(
-        unibtc,
-        "write_last_value_to_file",
-        lambda _filename, key, value: cache.__setitem__(key, str(value)),
-    )
+    for module in (unibtc, breach):
+        monkeypatch.setattr(module, "get_last_value_for_key_from_file", lambda _filename, key: cache.get(key, 0))
+        monkeypatch.setattr(
+            module,
+            "write_last_value_to_file",
+            lambda _filename, key, value: cache.__setitem__(key, str(value)),
+        )
     return cache
+
+
+def stub_send(monkeypatch: pytest.MonkeyPatch, alerts: list[Alert]) -> None:
+    """Record alerts sent directly or through ``utils.breach`` as delivered."""
+
+    def send(alert: Alert) -> bool:
+        alerts.append(alert)
+        return True
+
+    for module in (unibtc, breach):
+        monkeypatch.setattr(module, "send_alert", send)
 
 
 def make_state(**overrides: object) -> unibtc.UnibtcState:
@@ -271,7 +281,7 @@ def test_reserve_gate_diffs_lists_each_changed_field() -> None:
 def test_unexpected_minting_1h_is_critical(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
     now = 1_700_000_000
     unibtc.store_supply_snapshots([(now - 3600, 298_112_556_288)])
 
@@ -285,7 +295,7 @@ def test_unexpected_minting_1h_is_critical(monkeypatch: pytest.MonkeyPatch) -> N
 def test_unexpected_minting_24h_is_high(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
     now = 1_700_000_000
     unibtc.store_supply_snapshots([(now - 24 * 3600, 298_112_556_288)])
 
@@ -299,7 +309,7 @@ def test_unexpected_minting_24h_is_high(monkeypatch: pytest.MonkeyPatch) -> None
 def test_unexpected_minting_initializes_without_alert(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
 
     unibtc.check_unexpected_minting(make_state())
 
@@ -311,7 +321,7 @@ def test_unexpected_minting_24h_does_not_repeat_for_same_mint(monkeypatch: pytes
     """One mint stays in the 24h window for ~20 runs; it must alert only once."""
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
     now = 1_700_000_000
     base = 298_112_556_288
     minted = base + 5 * 10**8
@@ -327,7 +337,7 @@ def test_unexpected_minting_24h_does_not_repeat_for_same_mint(monkeypatch: pytes
 def test_unexpected_minting_realerts_after_further_growth(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
     now = 1_700_000_000
     base = 298_112_556_288
     unibtc.store_supply_snapshots([(now - 24 * 3600, base)])
@@ -343,7 +353,7 @@ def test_unexpected_minting_rearms_after_baseline_gap(monkeypatch: pytest.Monkey
     """A stale alert marker must not suppress a real mint after a polling gap."""
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
     now = 1_700_000_000
     btc = 10**8
     base = 300 * btc
@@ -433,7 +443,7 @@ def test_reserve_gate_alerts_on_each_distinct_change(monkeypatch: pytest.MonkeyP
     """A second tampered field must not be swallowed by the first alert's latch."""
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
 
     unibtc.check_reserve_gate(make_state(adequacy_ratio=0))
     unibtc.check_reserve_gate(make_state(adequacy_ratio=0))
@@ -448,7 +458,7 @@ def test_reserve_gate_alerts_on_each_distinct_change(monkeypatch: pytest.MonkeyP
 def test_paused_alerts_again_when_pause_set_shifts(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
 
     unibtc.check_paused(make_state(router_paused=True))
     unibtc.check_paused(make_state(router_paused=True))
@@ -461,7 +471,7 @@ def test_paused_alerts_again_when_pause_set_shifts(monkeypatch: pytest.MonkeyPat
 def test_por_stale_follows_tightened_heartbeat(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
     now = 1_700_000_000
 
     unibtc.check_por_stale(make_state(block_timestamp=now, por_updated_at=now - 3_700, feeder_heartbeat=3_600))
@@ -478,7 +488,7 @@ def test_por_stale_threshold_capped_at_default() -> None:
 def test_reserve_gate_alerts_once_until_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
     changed = make_state(adequacy_ratio=0)
 
     unibtc.check_reserve_gate(changed)
@@ -493,7 +503,7 @@ def test_reserve_gate_alerts_once_until_recovery(monkeypatch: pytest.MonkeyPatch
 def test_paused_alerts_once(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
 
     unibtc.check_paused(make_state(vault_out_of_service=True, router_paused=True))
     unibtc.check_paused(make_state(vault_out_of_service=True, router_paused=True))
@@ -507,7 +517,7 @@ def test_paused_alerts_once(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_por_coverage_critical_then_quiet(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
     state = make_state(por_answer=4 * 10**18)
 
     unibtc.check_por_coverage(state, Decimal("5"))
@@ -520,7 +530,7 @@ def test_por_coverage_critical_then_quiet(monkeypatch: pytest.MonkeyPatch) -> No
 def test_por_coverage_high_then_escalates_to_critical(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
 
     unibtc.check_por_coverage(make_state(por_answer=int(Decimal("4.55") * 10**18)), Decimal("4.54667793"))
     unibtc.check_por_coverage(make_state(por_answer=4 * 10**18), Decimal("5"))
@@ -531,7 +541,7 @@ def test_por_coverage_high_then_escalates_to_critical(monkeypatch: pytest.Monkey
 def test_por_coverage_recovery_does_not_realert_high(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
 
     unibtc.check_por_coverage(make_state(por_answer=4 * 10**18), Decimal("5"))
     unibtc.check_por_coverage(make_state(por_answer=int(Decimal("4.55") * 10**18)), Decimal("4.54667793"))
@@ -542,7 +552,7 @@ def test_por_coverage_recovery_does_not_realert_high(monkeypatch: pytest.MonkeyP
 def test_por_stale_uses_heartbeat(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
     now = 1_700_000_000
 
     unibtc.check_por_stale(make_state(block_timestamp=now, por_updated_at=now - 86_401))
@@ -556,7 +566,7 @@ def test_supply_feeder_healthy_is_quiet(monkeypatch: pytest.MonkeyPatch) -> None
     """A feeder tracking API supply (as through 2026-09-12) must not alert."""
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
 
     unibtc.check_supply_feeder(make_state(feeder_supply=454_649_306_457), make_api())
 
@@ -567,7 +577,7 @@ def test_supply_feeder_gap_alerts_once_and_names_chain(monkeypatch: pytest.Monke
     """The 2026-09-16 fault: feeder 3,845.33 vs API 4,546.70."""
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
     broken = make_state(feeder_supply=384_533_051_367)
 
     unibtc.check_supply_feeder(broken, make_api())
@@ -584,7 +594,7 @@ def test_supply_feeder_gap_alerts_once_and_names_chain(monkeypatch: pytest.Monke
 def test_supply_feeder_gap_without_matching_chain(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
 
     unibtc.check_supply_feeder(make_state(feeder_supply=430_000_000_000), make_api())
 
@@ -595,7 +605,7 @@ def test_supply_feeder_gap_without_matching_chain(monkeypatch: pytest.MonkeyPatc
 def test_supply_feeder_gap_rearms_after_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
 
     unibtc.check_supply_feeder(make_state(feeder_supply=384_533_051_367), make_api())
     unibtc.check_supply_feeder(make_state(feeder_supply=454_649_306_457), make_api())
@@ -608,7 +618,7 @@ def test_supply_feeder_gap_rearms_after_recovery(monkeypatch: pytest.MonkeyPatch
 def test_supply_feeder_gap_skipped_without_api(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
 
     unibtc.check_supply_feeder(make_state(feeder_supply=384_533_051_367), None)
 
@@ -757,7 +767,7 @@ def test_request_api_payload_wraps_timeout(monkeypatch: pytest.MonkeyPatch) -> N
 def test_feeder_zero_is_critical_on_first_run_without_api(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
 
     unibtc.check_supply_feeder(make_state(feeder_supply=0), None)
     unibtc.check_supply_feeder(make_state(feeder_supply=0, block_timestamp=1_700_003_600), None)
@@ -770,7 +780,7 @@ def test_feeder_zero_is_critical_on_first_run_without_api(monkeypatch: pytest.Mo
 def test_feeder_zero_rearms_after_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
 
     unibtc.check_feeder_zero(make_state(feeder_supply=0))
     unibtc.check_feeder_zero(make_state())
@@ -782,7 +792,7 @@ def test_feeder_zero_rearms_after_recovery(monkeypatch: pytest.MonkeyPatch) -> N
 def test_feeder_zero_quiet_for_normal_supply(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
 
     unibtc.check_feeder_zero(make_state())
 
@@ -824,7 +834,7 @@ def test_batch_call_count_matches_load_state() -> None:
 def test_redemptions_underfunded_waits_24h_and_growth(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
     now = 1_700_000_000
     underfunded = make_state(
         block_timestamp=now,
@@ -859,7 +869,7 @@ def test_redemptions_underfunded_waits_24h_and_growth(monkeypatch: pytest.Monkey
 def test_redemptions_recover_rearms(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
     now = 1_700_000_000
 
     unibtc.check_redemptions_underfunded(
@@ -892,24 +902,30 @@ def test_redemptions_recover_rearms(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("price", "band"),
+    ("price", "severities"),
     [
-        (Decimal("0.9942"), "ok"),
-        (Decimal("0.985"), "ok"),
-        (Decimal("0.9849"), "high"),
-        (Decimal("0.97"), "high"),
-        (Decimal("0.9699"), "critical"),
+        (Decimal("0.9942"), []),
+        (Decimal("0.985"), []),
+        (Decimal("0.9849"), [AlertSeverity.HIGH]),
+        (Decimal("0.97"), [AlertSeverity.HIGH]),
+        (Decimal("0.9699"), [AlertSeverity.CRITICAL]),
     ],
 )
-def test_peg_band_boundaries(price: Decimal, band: str) -> None:
-    assert unibtc.severity_band(price, unibtc.PEG_CRITICAL_FLOOR, unibtc.PEG_HIGH_FLOOR) == band
+def test_peg_band_boundaries(monkeypatch: pytest.MonkeyPatch, price: Decimal, severities: list[AlertSeverity]) -> None:
+    alerts: list[Alert] = []
+    stub_cache(monkeypatch)
+    stub_send(monkeypatch, alerts)
+
+    unibtc.check_peg(price)
+
+    assert [alert.severity for alert in alerts] == severities
 
 
 def test_peg_quiet_at_current_level(monkeypatch: pytest.MonkeyPatch) -> None:
     """0.9942 was the live price on 2026-09-16 and sits in the normal range."""
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
 
     unibtc.check_peg(Decimal("0.994160279174270683"))
 
@@ -919,7 +935,7 @@ def test_peg_quiet_at_current_level(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_peg_high_once_then_escalates_to_critical(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
 
     unibtc.check_peg(Decimal("0.98"))
     unibtc.check_peg(Decimal("0.978"))
@@ -934,7 +950,7 @@ def test_peg_high_once_then_escalates_to_critical(monkeypatch: pytest.MonkeyPatc
 def test_peg_partial_recovery_is_quiet_full_recovery_rearms(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
 
     unibtc.check_peg(Decimal("0.96"))
     unibtc.check_peg(Decimal("0.98"))
@@ -947,7 +963,7 @@ def test_peg_partial_recovery_is_quiet_full_recovery_rearms(monkeypatch: pytest.
 def test_peg_skips_missing_price(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
 
     unibtc.check_peg(None)
 
@@ -1154,11 +1170,42 @@ def test_main_withholds_rejected_api_from_checks(monkeypatch: pytest.MonkeyPatch
     assert received["feeder_api"] is None
 
 
+def test_main_runs_later_checks_when_telegram_skips_an_alert(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A skipped alert stays pending and must not stop redemption tracking from starting its clock."""
+    alerts: list[Alert] = []
+    delivered = [False]
+
+    def send(alert: Alert) -> bool:
+        alerts.append(alert)
+        return delivered[0]
+
+    state = make_state(adequacy_ratio=0)
+    cache = stub_cache(monkeypatch)
+    for module in (unibtc, breach):
+        monkeypatch.setattr(module, "send_alert", send)
+    monkeypatch.setattr(unibtc.ChainManager, "get_client", lambda _chain: object())
+    monkeypatch.setattr(unibtc, "load_state", lambda _client: state)
+    monkeypatch.setattr(unibtc, "load_api_stats", lambda _state: None)
+    monkeypatch.setattr(unibtc, "fetch_price_in_wbtc", lambda: None)
+
+    with pytest.raises(CheckFailuresError, match="reserve gate .RuntimeError: Telegram skipped the unibtc alert"):
+        unibtc.main()
+
+    assert cache[unibtc.CACHE_KEY_REDEEM_SINCE] == str(state.block_timestamp)
+    assert not cache.get(unibtc.CACHE_KEY_RESERVE_GATE)
+
+    delivered[0] = True
+    unibtc.main()
+
+    assert [alert.severity for alert in alerts] == [AlertSeverity.CRITICAL, AlertSeverity.CRITICAL]
+    assert cache[unibtc.CACHE_KEY_RESERVE_GATE].startswith("CRITICAL|")
+
+
 def test_feeder_gap_alert_is_valid_markdown(monkeypatch: pytest.MonkeyPatch) -> None:
     """A bare ``_`` (e.g. ``total_supply``) breaks Telegram Markdown V1 and forces a plain-text resend."""
     alerts: list[Alert] = []
     stub_cache(monkeypatch)
-    monkeypatch.setattr(unibtc, "send_alert", alerts.append)
+    stub_send(monkeypatch, alerts)
 
     unibtc.check_supply_feeder(make_state(feeder_supply=384_533_051_367), make_api())
     unibtc.check_por_coverage(make_state(por_answer=4_000 * 10**18), make_api().total_supply)
@@ -1167,3 +1214,75 @@ def test_feeder_gap_alert_is_valid_markdown(monkeypatch: pytest.MonkeyPatch) -> 
     for alert in alerts:
         text = alert.message.replace("etherscan.io/address/", "")
         assert "_" not in text.split("🔗")[0]
+
+
+# ---------------------------------------------------------------------------
+# Latches stored before utils.breach
+# ---------------------------------------------------------------------------
+
+
+def test_old_band_latch_is_kept_and_still_escalates(monkeypatch: pytest.MonkeyPatch) -> None:
+    alerts: list[Alert] = []
+    cache = stub_cache(monkeypatch)
+    stub_send(monkeypatch, alerts)
+    cache[unibtc.CACHE_KEY_PEG_BAND] = "high"
+
+    unibtc.check_peg(Decimal("0.98"))
+    assert alerts == []
+    assert cache[unibtc.CACHE_KEY_PEG_BAND] == "HIGH|"
+
+    cache[unibtc.CACHE_KEY_PEG_BAND] = "high"
+    unibtc.check_peg(Decimal("0.96"))
+    assert [alert.severity for alert in alerts] == [AlertSeverity.CRITICAL]
+
+
+@pytest.mark.parametrize("old", ["ok", "0"])
+def test_old_clear_latch_alerts_on_a_new_breach(monkeypatch: pytest.MonkeyPatch, old: str) -> None:
+    alerts: list[Alert] = []
+    cache = stub_cache(monkeypatch)
+    stub_send(monkeypatch, alerts)
+    cache[unibtc.CACHE_KEY_PEG_BAND] = old
+
+    unibtc.check_peg(Decimal("0.99"))
+    assert alerts == []
+    assert cache[unibtc.CACHE_KEY_PEG_BAND] == ""
+
+    cache[unibtc.CACHE_KEY_PEG_BAND] = old
+    unibtc.check_peg(Decimal("0.98"))
+    assert [alert.severity for alert in alerts] == [AlertSeverity.HIGH]
+
+
+def test_old_flag_latch_is_kept_and_clears_on_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    alerts: list[Alert] = []
+    cache = stub_cache(monkeypatch)
+    stub_send(monkeypatch, alerts)
+    cache[unibtc.CACHE_KEY_FEEDER_ZERO] = "1"
+
+    unibtc.check_feeder_zero(make_state(feeder_supply=0))
+    assert alerts == []
+    assert cache[unibtc.CACHE_KEY_FEEDER_ZERO] == "CRITICAL|"
+
+    cache[unibtc.CACHE_KEY_FEEDER_ZERO] = "1"
+    unibtc.check_feeder_zero(make_state())
+    assert cache[unibtc.CACHE_KEY_FEEDER_ZERO] == ""
+    unibtc.check_feeder_zero(make_state(feeder_supply=0))
+    assert [alert.severity for alert in alerts] == [AlertSeverity.CRITICAL]
+
+
+def test_old_fingerprint_latch_is_kept_until_the_contents_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    alerts: list[Alert] = []
+    cache = stub_cache(monkeypatch)
+    stub_send(monkeypatch, alerts)
+    vault_paused = make_state(vault_paused=True)
+    unibtc.check_paused(vault_paused)
+    fingerprint = cache[unibtc.CACHE_KEY_PAUSED].removeprefix("HIGH|")
+    alerts.clear()
+
+    cache[unibtc.CACHE_KEY_PAUSED] = fingerprint
+    unibtc.check_paused(vault_paused)
+    assert alerts == []
+    assert cache[unibtc.CACHE_KEY_PAUSED] == f"HIGH|{fingerprint}"
+
+    cache[unibtc.CACHE_KEY_PAUSED] = fingerprint
+    unibtc.check_paused(make_state(vault_paused=True, router_paused=True))
+    assert len(alerts) == 1

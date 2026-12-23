@@ -401,7 +401,6 @@ SHARED_NOTES = {
     ),
     "setKeeper": "The keeper may call report() and tend().",
 }
-REPORT_TRANSFERS_NOTE = SHARED_NOTES["report"]
 
 
 def _shared_notes(contexts: list[YearnStrategyContext]) -> list[str]:

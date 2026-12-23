@@ -88,6 +88,13 @@ VAULTS_V2_BY_CHAIN: dict[Chain, tuple[VaultConfig, ...]] = {
 }
 
 
+# Morpho Blue singleton on each chain with YV-collateral markets. It holds the collateral
+# shares, so it is the owner used to read how much of them can be redeemed.
+MORPHO_BLUE_BY_CHAIN: dict[Chain, str] = {
+    Chain.KATANA: "0xD50F2DffFd62f94Ee4AEd9ca05C61d0753268aBc",
+}
+
+
 YV_COLLATERAL_MARKETS_BY_ASSET: dict[Chain, dict[str, tuple[str, ...]]] = {
     Chain.KATANA: {
         KATANA_USDC: ("0x6691cdcadd5d23ac68d2c1cf54dc97ab8242d2a888230de411094480252c2ed3",),
@@ -102,17 +109,6 @@ def iter_vaults(vaults_by_chain: dict[Chain, tuple[VaultConfig, ...]]) -> Iterab
     for chain, vaults in vaults_by_chain.items():
         for vault in vaults:
             yield chain, vault
-
-
-def get_vault_query_config(
-    vaults_by_chain: dict[Chain, tuple[VaultConfig, ...]],
-) -> tuple[dict[str, tuple[Chain, VaultConfig]], list[str], list[int]]:
-    """Flatten vault configuration for GraphQL queries and response joins."""
-    entries = list(iter_vaults(vaults_by_chain))
-    metadata = {vault.address.lower(): (chain, vault) for chain, vault in entries}
-    addresses = [vault.address for _, vault in entries]
-    chain_ids = sorted({chain.chain_id for chain, _ in entries})
-    return metadata, addresses, chain_ids
 
 
 def get_vault_config(vault_address: str, chain: Chain, *, version: int) -> VaultConfig:

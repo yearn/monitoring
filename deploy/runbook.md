@@ -79,10 +79,9 @@ Available profiles: `half_hourly`, `six_hourly`, `hourly`, `daily`, `ten_minute`
 ## Propagating code or config edits
 
 Contributors merge to `main` through PRs; nobody normally SSHes in to ship code.
-Two things move `main` onto the box, split on *"does the change need the
-scheduler restarted to take effect?"*
+The scheduled sync brings `main` onto the host and activates the new revision.
 
-**Auto-sync (no restart, the common case).** The `ten_minute` profile fetches
+**Auto-sync.** The `ten_minute` profile fetches
 `origin main` and runs `git reset --hard origin/main` before its tasks every 10
 minutes (`sync_before_run: true` in `jobs.yaml`). Since supercronic re-spawns
 every profile fresh against the on-disk tree, that one sync keeps the whole
@@ -102,7 +101,7 @@ Both the pre-run sync and the crontab rewrite only happen under the scheduler
 (`CRONTAB_PATH` set by the unit). Running `python -m automation run ten_minute`
 by hand runs the tasks without touching the checkout.
 
-**Schedule changes (no restart).** Adding, removing or renaming a profile, or
+**Schedule changes.** Adding, removing or renaming a profile, or
 changing its `cron:` cadence, also lands on the next sync. After each successful
 sync the runner re-renders the crontab from the pulled `jobs.yaml` and rewrites
 `$CRONTAB_PATH` (`/tmp/crontab`) when it differs; supercronic runs with
@@ -113,7 +112,7 @@ i.e. when `CRONTAB_PATH` is set, so a local typo never hard-resets a checkout), 
 `sync_before_run` profile cannot stop the box from pulling code (this happened
 on 2026-09-24 and stalled syncs for two days).
 
-**Dependencies (no restart).** After each successful sync the runner also runs
+**Dependencies.** After each successful sync the runner also runs
 `uv sync --frozen --extra ai`, so a `pyproject.toml` / `uv.lock` change —
 including a `requires-python` bump, which makes uv recreate `.venv` — lands in
 the venv on the same tick as the code that needs it. It is a ~40ms no-op when
@@ -121,8 +120,22 @@ the venv already matches the lockfile, and a failure is logged (`journalctl -u
 monitoring | grep 'pre-run uv sync'`) and retried on the next tick. Because the
 unit runs with `ProtectHome=read-only`, uv's cache and any managed-Python
 downloads go to `$CACHE_DIR/uv/` (`/srv/cache/uv/`) instead of `~`.
-`monitoring-api` is a long-running process, so it keeps its old imports until
-`sudo systemctl restart monitoring-api`. To rebuild by hand:
+Once the source, dependencies, and crontab are ready, the scheduler publishes
+the synced revision in `$CACHE_DIR/monitoring-code-revision`.
+`monitoring-code-restart.path` then triggers a restart of the running
+`monitoring-api.service` and `monitoring-timelock-subscriber.service` — the two
+long-running processes that keep their old imports. An unchanged revision keeps
+the same marker. `monitoring.service` is deliberately not restarted: supercronic
+re-spawns every profile fresh against the on-disk tree, so it already runs the
+synced code, and stopping it would wait for in-flight jobs to drain (firing no
+ticks meanwhile) and then kill whatever was still running. To inspect the
+restart, run `journalctl -u monitoring-code-restart.service`.
+
+On an existing host, rerun `sudo bash /srv/monitoring/deploy/install.sh` once
+after this change lands. The installer enables the restart watcher. The first
+successful sync publishes the initial revision.
+
+To rebuild dependencies by hand:
 
 ```sh
 cd /srv/monitoring
@@ -273,13 +286,24 @@ directly.
 ## Timelock event subscriber (pilot)
 
 `monitoring-timelock-subscriber` is the continuous timelock event worker from
-[#438](https://github.com/yearn/monitoring/issues/438). It runs alongside the
-`timelock-alerts` task (every 30 minutes), which still sends every timelock alert. The pilot
-sends no alerts: it records what it observes in one SQLite inbox per stream
-(`/srv/cache/timelock_subscriber.db`, and `/srv/cache/morpho_subscriber.db` once
-the `morpho` stream is enabled) and journald. With `TIMELOCK_SUBSCRIBER_NOTIFY=errors` it also posts diagnostic
-notices (new events, WebSocket outages, stalls, failures, a daily summary) to the
-internal errors chat; see the timelock README for the list. Stopping it has no effect on alerting. Design notes are in
+[#438](https://github.com/yearn/monitoring/issues/438). It stores events in a SQLite
+inbox per stream and logs to journald. The scheduled `timelock-alerts` task sends
+timelock alerts every 30 minutes. Morpho and InfiniFi can deliver production
+alerts through the subscriber.
+
+With `TIMELOCK_SUBSCRIBER_NOTIFY=errors`, the worker posts diagnostics to the
+internal errors chat. Received events are not posted to Telegram: each stream
+records them in its inbox and logs each new event id. Set
+`TELEGRAM_CHAT_ID_SUBSCRIBER_EVENTS` to send changes to indexed events (reorgs)
+from every stream to a separate group. `TELEGRAM_TOPIC_ID_SUBSCRIBER_EVENTS`
+selects a topic in the shared topics group instead. Add the configured Telegram bot
+to that group. A notice the group does not take is posted to the errors chat with
+the reason, so a wrong id or a missing bot shows up there.
+
+With `TELEGRAM_CHAT_ID_ENVIO` set, the worker's indexer-health notices (WebSocket
+down and reconnected, a stalled indexed head, reconciliation failing and recovered)
+go to the Envio chat, next to the scheduled jobs' Envio failures. WS misses and the
+daily summary stay in the errors chat. Design notes are in
 [`protocols/timelock/README.md`](../protocols/timelock/README.md#continuous-subscriber-pilot).
 
 ```sh
@@ -288,9 +312,8 @@ systemctl status monitoring-timelock-subscriber
 journalctl -u monitoring-timelock-subscriber -f
 ```
 
-It is a long-running process, so the 10-minute code sync does not reload it.
-Restart it after a change to `protocols/timelock/`, `utils/subscriber/`,
-`protocols/morpho/governance_stream.py`, or `utils/graphql_ws.py`:
+The code sync restarts the running subscriber through the restart watcher.
+After editing the subscriber environment, run
 `sudo systemctl restart monitoring-timelock-subscriber`.
 
 Check health and read the coverage/latency report:
@@ -315,6 +338,8 @@ The `morpho` stream ([#447](https://github.com/yearn/monitoring/issues/447)) obs
 to `MORPHO_LIVE_DELIVERY` (below). The indexer and vault subscriptions are
 maintained in [yearn/yearn-envio](https://github.com/yearn/yearn-envio).
 The [hosted GraphQL endpoint](https://indexer.hyperindex.xyz/5a089e4/v1/graphql) serves the Morpho entity.
+The hosted endpoint rejects requests without `Authorization: Bearer <ENVIO_PASSWORD>`,
+so set `ENVIO_PASSWORD` in `/etc/monitoring/.env` and restart the units.
 Before enabling the stream, check that the monitoring host's `ENVIO_GRAPHQL_URL`
 points to a deployment serving the entity on all five chains. Pass
 `CACHE_DIR=/srv/cache` so the commands open the service's inbox.
@@ -370,6 +395,37 @@ the watchdog only while HTTP reconciliation keeps completing, so a wedged worker
 is killed and restarted. `Restart=always` also covers a crash, after which
 `run_with_alert` posts to the internal errors feed and exits 0.
 
+### InfiniFi live risk alerts
+
+[yearn-envio#79](https://github.com/yearn/yearn-envio/pull/79) indexes
+`InfinifiRiskEvent` from mainnet block 26594127, the default for
+`INFINIFI_EVENT_START_BLOCK`. Set that variable only if the indexer is redeployed
+with another start block. The indexer config hard-codes the emitters at block
+26594126. A new Outland vault or a replaced iUSD oracle needs a config edit there.
+The hourly jobs send a one-time alert when either happens. The hourly loss, Outland,
+junior, and access scans read their events from Envio and never scan logs over RPC.
+Until the config lists a new Outland vault, nothing sees its assets updates.
+
+Add `infinifi` to the existing `EVENT_SUBSCRIBER_STREAMS` list and restart
+`monitoring-timelock-subscriber`. In `INFINIFI_LIVE_DELIVERY=shadow`, use the
+subscriber's `health` and `report` for the `infinifi` stream to verify
+transport, checkpoint progress, and pending deliveries.
+
+For production, retain the shadow inbox and choose a future mainnet cutover
+block at or after the first indexed block. Set `INFINIFI_LIVE_DELIVERY=production`
+and `INFINIFI_LIVE_FROM_BLOCK=<cutover block>`, then restart the subscriber and
+scheduled runner before cutover. The scheduled event alerts cover blocks below
+the cutover. The live consumer starts at the cutover with independent shadow
+and production delivery state. Hourly state checks continue, including the
+finalized PPS and iUSD oracle emergency rules. Inclusion notifications have
+emergency dispatch disabled.
+
+To return delivery to the hourly scans, set the shared mode to `shadow`
+and restart both units. The parked cursors catch up through the live interval,
+which can repeat messages that already went out. A live Telegram response lost
+after acceptance can also cause a retry. Preserve the inbox and cache files
+for either transition.
+
 ### Controlled recovery tests
 
 Run each test, then confirm with `report` that the events from the test window
@@ -391,13 +447,16 @@ Set in `/etc/monitoring/.env`, then restart the unit:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `EVENT_SUBSCRIBER_STREAMS` | `timelock` | Streams to follow: `timelock`, `morpho`, comma-separated |
+| `EVENT_SUBSCRIBER_STREAMS` | `timelock` | Streams to follow: `timelock`, `morpho`, `infinifi`, comma-separated |
 | `MORPHO_LIVE_DELIVERY` | `shadow` | Live Morpho governance decisions: `shadow` posts them to the internal errors chat (records only without one); `observe` records them only; `production` sends them to the Morpho channel |
 | `TIMELOCK_SUBSCRIBER_TRANSPORT` | `both` | `both`, `ws`, or `http` (every stream) |
-| `TIMELOCK_SUBSCRIBER_NOTIFY` | `none` | `errors` posts pilot notices to the internal errors chat (needs `TELEGRAM_TOPIC_ID_ERRORS` or `TELEGRAM_CHAT_ID_ERRORS`) |
+| `TIMELOCK_SUBSCRIBER_NOTIFY` | `none` | `errors` enables subscriber diagnostics and event notices (needs `TELEGRAM_TOPIC_ID_ERRORS` or `TELEGRAM_CHAT_ID_ERRORS`) |
+| `TELEGRAM_CHAT_ID_ENVIO` | errors chat | Chat for indexer-health notices from every subscriber stream: WebSocket outages, stalled heads, and reconcile failure streaks. Shared with the scheduled jobs' Envio failures |
+| `TELEGRAM_CHAT_ID_SUBSCRIBER_EVENTS` | errors chat | Telegram group for change notices (reorgs) from every subscriber stream. `TELEGRAM_TOPIC_ID_SUBSCRIBER_EVENTS` selects a topic instead. Failed sends fall back to the errors chat |
 | `TIMELOCK_SUBSCRIBER_RECONCILE_SECONDS` | `60` | HTTP reconcile interval |
 | `TIMELOCK_SUBSCRIBER_STALL_SECONDS` | `900` | Indexed head age that counts as stalled |
 | `TIMELOCK_SUBSCRIBER_START_LOOKBACK_SECONDS` | `0` | History to backfill on a chain's first run |
+| `ENVIO_PASSWORD` | required for the hosted endpoint | Sent as `Authorization: Bearer` on every Envio HTTP request and on the WebSocket upgrade. Without it the endpoint answers 401 |
 | `ENVIO_GRAPHQL_WS_URL` | derived | WebSocket URL; defaults to `ENVIO_GRAPHQL_URL` with `wss://` |
 
 To start the pilot over, stop the unit and delete
@@ -472,7 +531,8 @@ Remove the variable and restart to return to SQLite-backed cache state.
   operator-supplied, not in git).
 - systemd units: `/etc/systemd/system/monitoring.service`,
   `/etc/systemd/system/monitoring-api.service`, and
-  `/etc/systemd/system/monitoring-timelock-subscriber.service`.
+  `/etc/systemd/system/monitoring-timelock-subscriber.service`, plus the
+  `monitoring-code-restart.path` and `monitoring-code-restart.service` units.
 - Timelock subscriber inbox: `/srv/cache/timelock_subscriber.db` plus WAL/shm
   sidecars.
 - Rendered crontab: `/tmp/crontab` (per-service `PrivateTmp`; regenerated on
