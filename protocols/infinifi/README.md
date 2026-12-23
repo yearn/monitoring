@@ -31,11 +31,10 @@ Live delivery begins at the Envio cutover. Scheduled state checks continue.
 | Area | What triggers an alert |
 | --- | --- |
 | Backing and price | iUSD backing below 0.999, iUSD oracle below $1, or any siUSD share-price drop. |
-| Liquidity and redemptions | Withdrawable liquidity falls below 10% of free iUSD (supply outside locks and unwinds), or below 5% of TVL for seven days. Unfunded redemptions exceed 80% of liquidity (any demand at zero liquidity), or the on-chain queue or funded claims are nonempty. A liquid farm whose asset is not USDC, USDT, DAI, or USDS and that still holds liquidity is excluded and named on the errors channel. Coverage and redemption pressure do not emergency-dispatch while that sum is only a lower bound. |
+| Liquidity and redemptions | Withdrawable liquidity falls below 8% (HIGH) or 3% (CRITICAL) of free iUSD (supply outside locks and unwinds), or below 5% of TVL for seven days. Unfunded redemptions exceed 80% of liquidity (any demand at zero liquidity), or the on-chain queue or funded claims are nonempty. A liquid farm whose asset is not USDC, USDT, DAI, or USDS and that still holds liquidity is excluded and named on the errors channel. Coverage and redemption pressure do not emergency-dispatch while that sum is only a lower bound. |
 | Junior cover | Four-week slashable junior falls below 20% of the RWA book (LOW, silent, no emergency dispatch). |
 | Supply and allocation | iUSD supply grows over 5%, an eligible farm's allocation moves over 30%, or a farm with zero previous allocation rises above 3% of TVL. |
 | Escrow and Outland | A funded escrow goes over 48 hours without an update, an Outland report is stale over 50 hours, or a watched escrow's book diverges from its issuer price. |
-| PT-reUSD unwind | After maturity, unexplained farm book loss exceeds 1% and is at least $10k, or at least 1,000 PT remains a week later. |
 
 ## RWA Monitoring Scope
 
@@ -58,7 +57,7 @@ unwinding. It does not establish the recoverable value of any individual RWA pos
 
 `junior.py` reads lock buckets and rebuilds open unwinding positions from
 `UnwindingStarted`, `UnwindingCanceled`, and `Withdrawal`, starting at the
-module's deployment block. A position's live balance comes from `balanceOf`,
+first indexed block. A position's live balance comes from `balanceOf`,
 so accrued rewards and applied losses are included. Bucket `n` is still
 slashable `h` weeks out while `n + 1 > h`: a holder who starts unwinding now
 stays slashable for about `n + 1` weeks. An open position counts while its
@@ -86,11 +85,11 @@ inclusion on large starts and waves that cross the threshold on a start from
 the cutover block onward. The hourly check still reads balances and computes the
 coverage floor. The first hourly run establishes a baseline.
 
-TODO: positions opened before the index are not tracked. Their unwinding iUSD
-(`totalReceiptTokens()` minus the tracked positions' balances) is left out of
-the floor and named in the floor alert. Wave checks miss starts before the index
-until 16/12/2026. Starting InfinifiUnwindingModule at the UnwindingModule
-deployment block (22540451) in the yearn-envio config would remove both gaps.
+Positions opened before block 26594127 (9 December 2026) are not tracked. Their
+unwinding iUSD (`totalReceiptTokens()` minus the tracked positions' balances) is
+left out of the floor and named in the floor alert, so the floor can read low.
+The gap closes by 14 February 2027, when the last of those positions drops below
+the four-week horizon.
 
 ## L2 Vault Reports
 
@@ -105,6 +104,8 @@ The hourly monitor or live event stream sends MEDIUM alerts for booked updates. 
 The hourly monitor discovers every registered chain from PortalHub, including Base (8453) and Monad (143). It reads assets updates for the vaults in the yearn-envio config from Envio. A vault PortalHub lists but the config does not, such as a new chain, gets a one-time MEDIUM alert to add it to the indexer config and to `INDEXED_OUTLAND_VAULTS`. Until then only its report staleness is checked: the monitors do not scan logs over RPC. For Monad, it monitors the mainnet OutlandVault's processed reports and booked losses. It does not track individual CCIP accounting messages or CCTP USDC transfers through to completion.
 
 This monitor reads only mainnet contracts. The API mismatch check was removed because outbound bridge transfers raise the mirrored L2 value before the assets reach L2 farms. On October 12, 2026, an $800,000 transfer produced a mismatch while CCTP awaited Ethereum finality. The API matched live Monad accounting before settlement and lagged after the funds arrived. Replacing the API with L2 RPC reads would still produce a temporary gap during settlement. A reliable cross-chain comparison would need to reconcile transfers in flight and snapshot timing. The reserves and allocation monitor in `main.py` still uses the API.
+
+All vault reads and event cursors use finalized Ethereum blocks. On the first run for a vault, the monitor initializes a cursor at the current finalized block without replaying historical losses. Later runs scan every `PortalUpdate` since that cursor in bounded block ranges. Cursors never expire, so monitoring gaps and a loss followed by recovery between runs do not hide a booked loss. The cursor advances only after event reads and loss alerts succeed. Alert dedupe for stale reports uses the 3h fresh window. Cursors are keyed by vault address, so a planned vault migration starts fresh.
 
 These checks detect booked losses, inflated assets updates, and stale reporting. They do not independently validate L2 backing or track whether an outbound bridge transfer completes.
 
@@ -140,16 +141,6 @@ configured. `observe` records decisions only. Compare the live and scheduled res
 before enabling production. See the [subscriber runbook](../../deploy/runbook.md#infinifi-live-risk-alerts)
 for the cutover boundary and rollback.
 
-## PT-reUSD Maturity
-
-`pendle.py` reads farm `0xe9E44C0A68C49aDe51CdA5e027909C5996B5c71a`, which holds PT-reUSD maturing 10 December 2026. After maturity:
-
-- **Still held**: MEDIUM alert if the farm's PT balance is still at least 1,000 tokens a week after maturity. reUSD redemption is KYC-gated, so USDC within that week is not expected. The alert fires once until the balance drops below that floor.
-
-TODO: a post-maturity unwind-loss check needs the farm's `AssetsUpdated` events to tell a loss from a booked withdrawal. yearn-envio does not index them, and the monitors do not scan logs over RPC, so that check does not run.
-
-All vault reads and event cursors use finalized Ethereum blocks. On the first run for a vault, the monitor initializes a cursor at the current finalized block without replaying historical losses. Later runs scan every `PortalUpdate` since that cursor in bounded block ranges. Cursors never expire, so monitoring gaps and a loss followed by recovery between runs do not hide a booked loss. The cursor advances only after event reads and loss alerts succeed. Alert dedupe for stale reports uses the 3h fresh window. Cursors are keyed by vault address, so a planned vault migration starts fresh.
-
 ## Large Mint Monitoring (No Event Scanning)
 
 `main.py` includes large iUSD mint monitoring and intentionally does **not** scan events.
@@ -160,9 +151,9 @@ It compares cached `totalSupply` deltas and alerts when the increase is above:
 
 ## Cache Freshness
 
-Skipped share-price, 10% coverage, below-par oracle, backing, and redemption-pressure alerts retry with one emergency event ID, so a missed Telegram send does not open a second withdrawal after the destination cooldown. A skipped seven-day liquidity alert keeps its streak and retries on the next qualifying reading. It does not dispatch.
+Skipped share-price, 8% and 3% coverage, below-par oracle, backing, and redemption-pressure alerts retry with one emergency event ID, so a missed Telegram send does not open a second withdrawal after the destination cooldown. A skipped seven-day liquidity alert keeps its streak and retries on the next qualifying reading. It does not dispatch.
 
-Hourly delta baselines expire after 3 hours and initialize from the next valid observation. The 10% coverage breach and the iUSD oracle breach re-arm after that same gap. The seven-day liquidity streak restarts when the latest reading is more than 3 hours old, so downtime does not count as time below 5% of TVL. The siUSD share-price baseline does not expire. A redemption-pressure breach clears after a successful on-chain reading within the limit.
+Hourly delta baselines expire after 3 hours and initialize from the next valid observation. The 8% and 3% coverage breaches and the iUSD oracle breach re-arm after that same gap. The seven-day liquidity streak restarts when the latest reading is more than 3 hours old, so downtime does not count as time below 5% of TVL. The siUSD share-price baseline does not expire. A redemption-pressure breach clears after a successful on-chain reading within the limit.
 
 While a breach lasts, HIGH alerts repeat every 24 hours and CRITICAL alerts every 6 hours. Reminders never trigger the emergency dispatch. Single unwinds and losses are one-time events and do not repeat.
 
@@ -172,7 +163,8 @@ HIGH and CRITICAL alerts trigger a signed webhook to
 [liquidity-monitoring](https://github.com/tapired/liquidity-monitoring)
 for siUSD collateral, except where a check sets `dispatch=False`:
 
-- **10% liquid coverage** (HIGH) opens a PR with zeroed Morpho caps for review.
+- **8% liquid coverage** (HIGH) opens a PR with zeroed Morpho caps for review.
+- **3% liquid coverage** (CRITICAL) dispatches as a CRITICAL alert, so it bypasses the HIGH cooldown. While it lasts, it replaces the 8% alert and its reminders.
 - **Backing per iUSD below 0.999** and **finalized iUSD oracle price below 1** (CRITICAL) dispatch cap reductions and reallocation.
 - **Loss-waterfall logs** and **live event notifications** reach Telegram without emergency dispatch.
 - **siUSD share price** (CRITICAL) dispatches only after a 1bp drawdown from the peak. A smaller decrease still alerts.

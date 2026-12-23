@@ -86,17 +86,17 @@ def run_main(
     return client
 
 
-def test_coverage_below_ten_percent_alerts_once(reserve_state: dict[str, Any]) -> None:
-    check_liquid_coverage(_snapshot("4000000"))
-    check_liquid_coverage(_snapshot("4000000"))
+def test_coverage_below_eight_percent_alerts_once(reserve_state: dict[str, Any]) -> None:
+    check_liquid_coverage(_snapshot("3900000"))
+    check_liquid_coverage(_snapshot("3900000"))
 
     assert len(reserve_state["alerts"]) == 1
     alert = reserve_state["alerts"][0]
     assert alert.severity == AlertSeverity.HIGH
     assert alert.dispatch is True
     assert alert.dispatch_id
-    assert "below 10%" in alert.message
-    assert "Liquidity: $4,000,000.00" in alert.message
+    assert "below 8%" in alert.message
+    assert "Liquidity: $3,900,000.00" in alert.message
     assert "Free iUSD: $50,000,000.00" in alert.message
 
 
@@ -108,30 +108,47 @@ def test_skipped_coverage_alert_is_sent_again(reserve_state: dict[str, Any], mon
         return len(sent) > 1
 
     monkeypatch.setattr(liquidity, "send_alert", send)
-    check_liquid_coverage(_snapshot("4000000"))
+    check_liquid_coverage(_snapshot("3900000"))
     assert reserve_state["values"][liquidity._COVERAGE_KEY] == 0
     assert sent[0].dispatch is True and sent[0].dispatch_id
 
-    check_liquid_coverage(_snapshot("4000000"))
+    check_liquid_coverage(_snapshot("3900000"))
     assert len(sent) == 2
     assert sent[1].dispatch_id == sent[0].dispatch_id
     assert reserve_state["values"][liquidity._COVERAGE_KEY] == 1
     assert reserve_state["values"][liquidity._COVERAGE_DISPATCH_KEY] == 0
 
 
-def test_coverage_at_ten_percent_is_quiet(reserve_state: dict[str, Any]) -> None:
-    check_liquid_coverage(_snapshot("5000000"))
+def test_coverage_at_eight_percent_is_quiet(reserve_state: dict[str, Any]) -> None:
+    check_liquid_coverage(_snapshot("4000000"))
     assert reserve_state["alerts"] == []
 
 
+def test_critical_line_is_measured_against_free_iusd_not_tvl(reserve_state: dict[str, Any]) -> None:
+    # 9% of free iUSD but 2.81% of TVL: neither coverage line is breached.
+    check_liquid_coverage(_snapshot("4500000", tvl="160000000"))
+    assert reserve_state["alerts"] == []
+
+    # Exactly 3% of free iUSD is still HIGH, not CRITICAL.
+    check_liquid_coverage(_snapshot("1500000"))
+    # 2.98% of free iUSD is CRITICAL, although it is 4.97% of this TVL.
+    check_liquid_coverage(_snapshot("1490000", tvl="30000000"))
+
+    high, critical = reserve_state["alerts"]
+    assert high.severity == AlertSeverity.HIGH
+    assert critical.severity == AlertSeverity.CRITICAL
+    assert critical.dispatch is True and critical.dispatch_id
+    assert "2.98% of iUSD outside the locking and unwinding contracts, below 3%." in critical.message
+
+
 def test_coverage_recovery_and_monitoring_gap_rearm(reserve_state: dict[str, Any]) -> None:
-    check_liquid_coverage(_snapshot("4000000"))
+    check_liquid_coverage(_snapshot("3900000"))
     check_liquid_coverage(_snapshot("6000000"))
-    check_liquid_coverage(_snapshot("4000000"))
+    check_liquid_coverage(_snapshot("3900000"))
     assert len(reserve_state["alerts"]) == 2
 
     reserve_state["stale"] = True
-    check_liquid_coverage(_snapshot("4000000"))
+    check_liquid_coverage(_snapshot("3900000"))
     assert len(reserve_state["alerts"]) == 3
 
 
@@ -274,7 +291,7 @@ def test_unpriced_farm_keeps_known_liquidity_and_does_not_dispatch(
         queue=redemptions.RedemptionQueue(1, 0, 1, 6, 5_000_000 * 10**6),
     )
     assert not any("Redemption Pressure" in alert.message for alert in reserve_state["alerts"])
-    assert not any("below 10%" in alert.message for alert in reserve_state["alerts"])
+    assert not any("below 8%" in alert.message for alert in reserve_state["alerts"])
     assert any("unknown asset" in error for error in reserve_state["errors"])
 
 
@@ -310,7 +327,7 @@ def test_main_zero_liquidity_alerts_coverage_and_redemption_pressure(
     alerts = reserve_state["alerts"]
     assert reserve_state["errors"] == []
     assert [alert.severity for alert in alerts] == [AlertSeverity.CRITICAL, AlertSeverity.MEDIUM, AlertSeverity.HIGH]
-    assert "below 3% of TVL" in alerts[0].message
+    assert "contracts, below 3%." in alerts[0].message
     assert "unbounded (no withdrawable liquidity)" in alerts[2].message
 
 

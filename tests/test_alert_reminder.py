@@ -174,7 +174,7 @@ def test_lasting_critical_alert_repeats_every_six_hours(harness: Harness, build:
 
 
 def test_infinifi_critical_coverage_reminds_without_a_second_high_alert(harness: Harness) -> None:
-    """Liquidity under 3% of TVL also breaches the 10% line; only CRITICAL repeats."""
+    """Coverage under 3% also breaches the 8% line; only CRITICAL repeats."""
     run = _coverage("1000000", "100000000")(harness)
     harness.monkeypatch.setattr(liquidity, "TVL_RATIO_DURATION_SECONDS", 365 * 24 * HOUR)
 

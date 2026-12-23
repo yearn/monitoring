@@ -419,8 +419,6 @@ def live_unwind_message(client: Web3Client, event_row: dict, log: dict) -> str |
         for row in history
         if row["eventName"] == "UnwindingStarted" and (int(row["blockNumber"]), int(row["logIndex"])) < (block, index)
     )
-    # TODO: starts before the index are not counted, so for its first seven days
-    # (to 16/12/2026) the wave can cross later than it did on chain.
     junior = read_junior_total(client, block)
     threshold = junior * WAVE_FRACTION
     messages = [single_unwind_message(start, log["args"]["user"])]
@@ -751,7 +749,8 @@ def sync_positions(client: Web3Client, state: JuniorState, block_number: int) ->
         )
     # TODO: yearn-envio indexes UnwindingModule only from the index start, so positions
     # opened earlier are not tracked. Their receipt tokens are reported as untracked and
-    # left out of the floor. Starting InfinifiUnwindingModule at the UnwindingModule
+    # left out of the floor until 14/02/2027, when the last of them drops below the
+    # four-week horizon. Starting InfinifiUnwindingModule at the UnwindingModule
     # deployment block (22540451) in the yearn-envio config would track them.
     start_block = state.cursor + 1 if state.cursor else indexed_event_start_block()
     cutover = live_event_cutover_block()

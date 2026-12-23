@@ -8,7 +8,6 @@ import pytest
 from eth_utils import to_checksum_address
 from web3.exceptions import ContractLogicError
 
-from protocols.infinifi import pendle
 from protocols.infinifi.common import (
     FARM_REGISTRY,
     LOCKING_CONTROLLER,
@@ -29,7 +28,6 @@ ESCROW_A = to_checksum_address("0x" + "e1" * 20)
 ESCROW_B = to_checksum_address("0x" + "e2" * 20)
 USDC = to_checksum_address("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48")
 OTHER = to_checksum_address("0x88887bE419578051FF9F4eb6C858A951921D8888")
-PT = to_checksum_address("0x" + "d4" * 20)
 NO_ESCROW = ContractLogicError("execution reverted")
 
 USDC_TOKEN = {"symbol": "USDC", "decimals": 6}
@@ -245,33 +243,3 @@ def test_empty_redemption_queue_skips_the_conversion() -> None:
 
     assert fetch_redemption_queue(client, BLOCK) == RedemptionQueue(0, 0, 0, 6, 0)
     client.contracts[REDEEM_CONTROLLER].functions.receiptToAsset.assert_not_called()
-
-
-def _pendle_client(asset: str) -> MagicMock:
-    return contract_client(
-        {
-            pendle.FARM: {"assetToken": asset, "PT": PT, "maturity": 1_796_860_800, "assets": 9_000_000 * 10**6},
-            USDC: USDC_TOKEN,
-            OTHER: OTHER_TOKEN,
-            PT: {"decimals": 18, "balanceOf": 8_500_000 * 10**18, "symbol": "PT-reUSD-10DEC2026"},
-        }
-    )
-
-
-def test_pendle_position_is_read_in_two_batches() -> None:
-    client = _pendle_client(USDC)
-
-    assert pendle._read(client, BLOCK) == (
-        1_796_860_800,
-        Decimal(9_000_000),
-        6,
-        Decimal(8_500_000),
-        "PT-reUSD-10DEC2026",
-    )
-    assert client.execute_batch.call_count == 2
-    client.contracts[PT].functions.balanceOf.assert_called_once_with(pendle.FARM)
-
-
-def test_pendle_farm_with_an_unknown_asset_fails_the_read() -> None:
-    with pytest.raises(ValueError, match="stcUSD is not a known USD stable"):
-        pendle._read(_pendle_client(OTHER), BLOCK)
