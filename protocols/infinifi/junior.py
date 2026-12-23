@@ -28,7 +28,6 @@ from protocols.infinifi.common import (
     MATURITY_FARM_TYPE,
     UNWINDING_MODULE,
     USD_STABLE_SYMBOLS,
-    address_link,
     batch_call,
     event,
     indexed_event_start_block,
@@ -51,6 +50,7 @@ from utils.cache import (
     write_last_value_with_timestamp_to_file,
 )
 from utils.chains import Chain
+from utils.formatting import address_link
 from utils.logger import get_logger
 from utils.multicall import try_aggregate
 from utils.telegram import send_error_message

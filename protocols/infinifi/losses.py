@@ -22,7 +22,6 @@ from protocols.infinifi.common import (
     SIUSD,
     UNWINDING_MODULE,
     WAD,
-    address_link,
     event,
     live_event_cutover_block,
     transaction_hash,
@@ -41,6 +40,7 @@ from utils.cache import (
 )
 from utils.chains import Chain
 from utils.drawdown import peak_drawdown_dispatch_eligible
+from utils.formatting import address_link
 from utils.logger import get_logger
 from utils.telegram import send_error_message
 from utils.web3_wrapper import ChainManager, Web3Client

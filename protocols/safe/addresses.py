@@ -73,6 +73,11 @@ ALL_SAFE_ADDRESSES = [
         "0xb8FC49402dF3ee4f8587268FB89fda4d621a8793",
         "Cap Money Multisig",
     ],
+    # The Emergency Safe can replace f(x) pool price oracles with no delay. The Operational
+    # Safe 0x26B2ec4E02ebe2F54583af25b647b1D619e67BbF can too, but is left out: it executes
+    # about 26 transactions a month, mostly token transfers.
+    ["FX", "mainnet", "0x28c921adAC4c1072658eB01a28DA06b5F651eF62", "f(x) Emergency Safe (3/4)"],
+    ["FX", "mainnet", "0xA0FB1b11ccA5871fb0225B64308e249B97804E99", "f(x) fxSAVE-admin Safe (6/9)"],
     # [
     #     "MAPLE",
     #     "mainnet",

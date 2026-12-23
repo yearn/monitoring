@@ -22,7 +22,7 @@ from protocols.morpho._market_data import fetch_asset_metadata, fetch_market_met
 from protocols.morpho._shared import get_market_url
 from utils.calldata.decoder import resolve_selector
 from utils.chains import Chain
-from utils.formatting import format_token_amount, format_with_suffix
+from utils.formatting import address_link, format_token_amount, format_with_suffix
 from utils.logger import get_logger
 
 logger = get_logger("morpho.v2_decoders")
@@ -102,10 +102,7 @@ def _address_link(addr: str, chain: Chain | None) -> str:
     the chain is unknown (e.g. when decoding without chain context).
     """
     checksummed = _format_address(addr)
-    base = chain.explorer_url if chain else None
-    if not base:
-        return checksummed
-    return f"[{checksummed}]({base}/address/{checksummed})"
+    return address_link(checksummed, chain) if chain else checksummed
 
 
 def _token_link(addr: str, chain: Chain | None) -> str:

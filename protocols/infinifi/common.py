@@ -113,11 +113,6 @@ def event(name: str, inputs: list[tuple[str, str, bool]]) -> dict:
     }
 
 
-def address_link(address: str) -> str:
-    """Markdown link to the address on Etherscan."""
-    return f"[{address}]({EXPLORER}/address/{address})"
-
-
 def tx_link(transaction_hash: str) -> str:
     """Markdown link to a transaction on Etherscan."""
     return f"[{transaction_hash}]({EXPLORER}/tx/{transaction_hash})"

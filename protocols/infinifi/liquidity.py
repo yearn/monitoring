@@ -24,7 +24,6 @@ from protocols.infinifi.common import (
     LOCKING_CONTROLLER,
     UNWINDING_MODULE,
     USD_STABLE_SYMBOLS,
-    address_link,
     batch_call,
     token_amount,
     usd,
@@ -39,6 +38,7 @@ from utils.cache import (
     get_last_value_for_key_from_file,
     write_last_value_with_timestamp_to_file,
 )
+from utils.formatting import address_link
 from utils.logger import get_logger
 from utils.telegram import send_error_message
 from utils.web3_wrapper import Web3Client

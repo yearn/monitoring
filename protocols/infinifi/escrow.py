@@ -12,7 +12,7 @@ from decimal import Decimal
 
 from eth_utils import to_checksum_address
 
-from protocols.infinifi.common import address_link, require_delivery, token_amount, usd, view
+from protocols.infinifi.common import require_delivery, token_amount, usd, view
 from protocols.infinifi.junior import EscrowBook, read_books
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.alert_reminder import mark_alert_sent, remind_if_due
@@ -24,6 +24,7 @@ from utils.cache import (
     write_last_value_with_timestamp_to_file,
 )
 from utils.chains import Chain
+from utils.formatting import address_link
 from utils.logger import get_logger
 from utils.telegram import send_error_message
 from utils.web3_wrapper import ChainManager, Web3Client
