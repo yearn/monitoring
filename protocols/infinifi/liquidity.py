@@ -46,7 +46,7 @@ from utils.web3_wrapper import Web3Client
 PROTOCOL = "infinifi"
 logger = get_logger(f"{PROTOCOL}.liquidity")
 
-COVERAGE_MIN = Decimal("0.10")
+COVERAGE_MIN = Decimal("0.08")
 TVL_CRITICAL_MIN = Decimal("0.03")
 TVL_RATIO_MIN = Decimal("0.05")
 TVL_RATIO_DURATION_SECONDS = 7 * 24 * 60 * 60
@@ -229,7 +229,7 @@ def _critical_message(snapshot: LiquidSnapshot) -> str:
         f"Block: {snapshot.block_number}\n"
         f"Farms: {address_link(FARM_REGISTRY)}"
         + _unreadable_line(snapshot)
-        + "\n\nThe 10% coverage alert has already fired or is firing with this one. "
+        + f"\n\nThe {COVERAGE_MIN:.0%} coverage alert has already fired or is firing with this one. "
         "This is the collapse line."
     )
 
@@ -292,9 +292,9 @@ def _raise_latched(key: str, dispatch_key: str, breached: bool, alert: Alert | N
 def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> None:
     """Alert when withdrawable liquidity fails either coverage line.
 
-    The 10% free-iUSD line alerts once per breach and re-arms after recovery or
+    The 8% free-iUSD line alerts once per breach and re-arms after recovery or
     a monitoring gap. Liquidity below 3% of TVL sends a second CRITICAL alert,
-    including after the 10% alert has already latched. A skipped Telegram send
+    including after the 8% alert has already latched. A skipped Telegram send
     leaves that latch open and retries with the same emergency id, so a failed
     delivery does not open a second withdrawal after the destination cooldown.
     The 5%-of-TVL line alerts once the

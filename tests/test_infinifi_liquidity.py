@@ -86,17 +86,17 @@ def run_main(
     return client
 
 
-def test_coverage_below_ten_percent_alerts_once(reserve_state: dict[str, Any]) -> None:
-    check_liquid_coverage(_snapshot("4000000"))
-    check_liquid_coverage(_snapshot("4000000"))
+def test_coverage_below_eight_percent_alerts_once(reserve_state: dict[str, Any]) -> None:
+    check_liquid_coverage(_snapshot("3900000"))
+    check_liquid_coverage(_snapshot("3900000"))
 
     assert len(reserve_state["alerts"]) == 1
     alert = reserve_state["alerts"][0]
     assert alert.severity == AlertSeverity.HIGH
     assert alert.dispatch is True
     assert alert.dispatch_id
-    assert "below 10%" in alert.message
-    assert "Liquidity: $4,000,000.00" in alert.message
+    assert "below 8%" in alert.message
+    assert "Liquidity: $3,900,000.00" in alert.message
     assert "Free iUSD: $50,000,000.00" in alert.message
 
 
@@ -108,30 +108,30 @@ def test_skipped_coverage_alert_is_sent_again(reserve_state: dict[str, Any], mon
         return len(sent) > 1
 
     monkeypatch.setattr(liquidity, "send_alert", send)
-    check_liquid_coverage(_snapshot("4000000"))
+    check_liquid_coverage(_snapshot("3900000"))
     assert reserve_state["values"][liquidity._COVERAGE_KEY] == 0
     assert sent[0].dispatch is True and sent[0].dispatch_id
 
-    check_liquid_coverage(_snapshot("4000000"))
+    check_liquid_coverage(_snapshot("3900000"))
     assert len(sent) == 2
     assert sent[1].dispatch_id == sent[0].dispatch_id
     assert reserve_state["values"][liquidity._COVERAGE_KEY] == 1
     assert reserve_state["values"][liquidity._COVERAGE_DISPATCH_KEY] == 0
 
 
-def test_coverage_at_ten_percent_is_quiet(reserve_state: dict[str, Any]) -> None:
-    check_liquid_coverage(_snapshot("5000000"))
+def test_coverage_at_eight_percent_is_quiet(reserve_state: dict[str, Any]) -> None:
+    check_liquid_coverage(_snapshot("4000000"))
     assert reserve_state["alerts"] == []
 
 
 def test_coverage_recovery_and_monitoring_gap_rearm(reserve_state: dict[str, Any]) -> None:
-    check_liquid_coverage(_snapshot("4000000"))
+    check_liquid_coverage(_snapshot("3900000"))
     check_liquid_coverage(_snapshot("6000000"))
-    check_liquid_coverage(_snapshot("4000000"))
+    check_liquid_coverage(_snapshot("3900000"))
     assert len(reserve_state["alerts"]) == 2
 
     reserve_state["stale"] = True
-    check_liquid_coverage(_snapshot("4000000"))
+    check_liquid_coverage(_snapshot("3900000"))
     assert len(reserve_state["alerts"]) == 3
 
 
@@ -274,7 +274,7 @@ def test_unpriced_farm_keeps_known_liquidity_and_does_not_dispatch(
         queue=redemptions.RedemptionQueue(1, 0, 1, 6, 5_000_000 * 10**6),
     )
     assert not any("Redemption Pressure" in alert.message for alert in reserve_state["alerts"])
-    assert not any("below 10%" in alert.message for alert in reserve_state["alerts"])
+    assert not any("below 8%" in alert.message for alert in reserve_state["alerts"])
     assert any("unknown asset" in error for error in reserve_state["errors"])
 
 

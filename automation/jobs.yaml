@@ -76,7 +76,6 @@ profiles:
       - { name: "infinifi",               script: protocols/infinifi/main.py }
       - { name: "infinifi-l2-vaults", script: protocols/infinifi/l2_vaults.py }
       - { name: "infinifi-losses",    script: protocols/infinifi/losses.py }
-      - { name: "infinifi-pendle",    script: protocols/infinifi/pendle.py }
       - { name: "infinifi-junior",    script: protocols/infinifi/junior.py }
       - { name: "infinifi-escrow",    script: protocols/infinifi/escrow.py }
       - { name: "infinifi-access",    script: protocols/infinifi/access.py }
