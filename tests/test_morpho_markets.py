@@ -3,16 +3,16 @@
 import os
 import unittest
 from collections.abc import Mapping
-from dataclasses import replace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+from protocols.morpho import markets, markets_v2
+from protocols.morpho._market_data import Market, MarketConfigs, PricedToken, Token
+from protocols.morpho._positions import BadDebt
+from protocols.morpho._read_api import MorphoApiError
 from protocols.morpho._shared import (
     PROTOCOL,
-    Asset,
-    BadDebt,
-    MarketMetrics,
-    MarketState,
+    FailureLog,
     MorphoMonitoringError,
     MorphoV2MonitoringError,
     get_vault_url,
@@ -23,52 +23,488 @@ from protocols.morpho.config import (
     VaultConfig,
     get_collateral_vaults_by_asset,
 )
-from protocols.morpho.markets import (
-    YV_COLLATERAL_AT_RISK_POINTS,
-    YV_COLLATERAL_STABLE_PRICE_SHOCK,
-    LiquidityGroup,
-    calculate_combined_metrics,
-    check_yv_collateral_market_liquidity,
-    collect_yv_collateral_markets,
-    fetch_configured_vaults,
-    get_markets_collateral_at_risk_usd,
-    get_yv_collateral_liquidity_by_asset,
-    load_redeemable_collateral_usd,
-    load_v1_withdraw_queues,
-)
-from protocols.morpho.markets_v2 import (
-    LiquidityMarket,
-    V2Vault,
-    _parse_liquidity_market,
-    _parse_market_allocations,
-    analyze_v2_vault,
-    check_low_liquidity,
-    discover_v2_vaults_by_chain,
-    main,
-    score_market_allocations,
-)
+from protocols.morpho.markets_v2 import LiquidityMarket, V2Vault, load_v2_vault
 from protocols.morpho.risk import MARKETS_RISK_2, get_market_risk_level
+from tests.morpho_api_fakes import ADAPTER, USDC, WETH, ZERO_ADDRESS, FakeMorphoApi, http_error
 from utils.chains import Chain
 from utils.telegram import CURATION_CHANNEL, TelegramError
 
-
-def _sample_metrics(market_id: str, asset_address: str = "0x" + "22" * 20) -> MarketMetrics:
-    return MarketMetrics(
-        market_id=market_id,
-        loan_asset=Asset(address=asset_address, symbol="USDC"),
-        collateral_asset=Asset(address="0x" + "44" * 20, symbol="WETH"),
-        state=MarketState(
-            utilization=0.5,
-            borrow_assets=100,
-            supply_assets=100,
-            borrow_assets_usd=100,
-            supply_assets_usd=100,
-        ),
-        bad_debt=BadDebt(underlying=0, usd=0),
-    )
+PAR = 10**36
+M = 10**6  # one USDC
+VAULT_A = "0x" + "11" * 20
+VAULT_B = "0x" + "55" * 20
+MARKET_A = "0x" + "aa" * 32
+MARKET_B = "0x" + "bb" * 32
+IDLE = "0x" + "dd" * 32
+ASSET = PricedToken(Token(USDC, "USDC", 6), 1.0)
 
 
-class TestMorphoV2Configuration(unittest.TestCase):
+def _config(name: str = "Example", address: str = VAULT_A, risk_level: int = 1, **kwargs: Any) -> VaultConfig:
+    return VaultConfig(name, address, risk_level, **kwargs)
+
+
+def _messages(send: MagicMock) -> list[str]:
+    return [call.args[0].message for call in send.call_args_list]
+
+
+class MorphoApiTestCase(unittest.TestCase):
+    """Serves a fake Read API with USDC and WETH, and oracles that price collateral at par."""
+
+    chain = Chain.MAINNET
+
+    def setUp(self) -> None:
+        self.api = FakeMorphoApi()
+        self.enterContext(self.api.serve())
+        self.api.add_token(self.chain.chain_id, USDC, "USDC", 6)
+        self.api.add_token(self.chain.chain_id, WETH, "WETH", 18)
+        self.enterContext(
+            patch(
+                "protocols.morpho._positions.read_oracle_prices",
+                side_effect=lambda _chain, oracles: dict.fromkeys(oracles, PAR),
+            )
+        )
+
+    def _healthy_market(self, market_id: str, borrow: int = 1_000 * M, supply: int = 10**15) -> None:
+        self.api.add_market(
+            self.chain.chain_id, market_id, supply=supply, borrow=borrow, positions=[[(borrow, 2 * borrow)]]
+        )
+
+
+class TestMorphoV1Markets(MorphoApiTestCase):
+    def _run(self, *configs: VaultConfig) -> tuple[list[str], str]:
+        """Run the V1 job for mainnet vaults; return the alerts sent and the error raised at its end."""
+        error = ""
+        with (
+            patch.object(markets, "VAULTS_V1_BY_CHAIN", {Chain.MAINNET: configs}),
+            patch.object(markets, "YV_COLLATERAL_MARKETS_BY_ASSET", {}),
+            patch.object(markets, "send_alert") as send,
+        ):
+            try:
+                markets.main()
+            except MorphoMonitoringError as e:
+                error = str(e)
+        return _messages(send), error
+
+    def test_healthy_vault_is_silent(self) -> None:
+        self._healthy_market(MARKET_A)
+        self.api.add_v1_vault(1, VAULT_A, total=10**12, withdrawable=10**12, allocations={MARKET_A: 10**9})
+        self.assertEqual(self._run(_config()), ([], ""))
+
+    def test_allocation_and_risk_alert_for_an_unrated_market(self) -> None:
+        self._healthy_market(MARKET_A)
+        self.api.add_v1_vault(1, VAULT_A, total=10**12, withdrawable=10**12, allocations={MARKET_A: 8 * 10**11})
+        messages, error = self._run(_config())
+        self.assertEqual(error, "")
+        self.assertEqual(len(messages), 2)
+        self.assertIn("High allocation in [Example]", messages[0])
+        self.assertIn(f"[WETH/USDC](https://app.morpho.org/ethereum/market/{MARKET_A}", messages[0])
+        self.assertIn("80.0%", messages[0])
+        self.assertIn("High risk level", messages[1])
+
+    def test_alert_with_an_unreadable_market_name_is_sent_and_fails_the_run(self) -> None:
+        self._healthy_market(MARKET_A)
+        self.api.add_v1_vault(1, VAULT_A, total=10**12, withdrawable=10**12, allocations={MARKET_A: 8 * 10**11})
+        self.api.routes[f"/v0/tokens/1:{WETH}"] = http_error(503)
+        messages, error = self._run(_config())
+        self.assertEqual(len(messages), 2)
+        self.assertIn(f"[{MARKET_A}](https://app.morpho.org", messages[0])
+        self.assertIn(f"metadata of market {MARKET_A} on MAINNET", error)
+
+    def test_market_without_a_cap_is_not_checked(self) -> None:
+        self.api.add_market(1, MARKET_A, supply=10**12, borrow=10**12, positions=[[(10**12, 0)]])
+        self.api.add_v1_vault(1, VAULT_A, total=10**12, withdrawable=10**12, allocations={MARKET_A: 8 * 10**11}, cap=0)
+        self.assertEqual(self._run(_config()), ([], ""))
+
+    def test_idle_market_carries_no_risk_and_needs_no_oracle(self) -> None:
+        self.api.add_market(1, IDLE, collateral=ZERO_ADDRESS, supply=10**12)
+        self.api.add_v1_vault(1, VAULT_A, total=10**12, withdrawable=10**12, allocations={IDLE: 10**12})
+        self.assertEqual(self._run(_config()), ([], ""))
+        self.assertFalse(any("borrow-positions" in path for path in self.api.requests))
+
+    def test_low_liquidity_alert(self) -> None:
+        self._healthy_market(MARKET_A)
+        self.api.add_v1_vault(1, VAULT_A, total=10**12, withdrawable=10**9, allocations={MARKET_A: 10**9})
+        (message,), error = self._run(_config())
+        self.assertIn("Low liquidity", message)
+        self.assertEqual(error, "")
+
+    def test_bad_debt_in_a_shared_market_alerts_once(self) -> None:
+        self.api.add_market(1, MARKET_A, supply=1_000 * M, borrow=1_000 * M, positions=[[(1_000 * M, 900 * M)]])
+        for address in (VAULT_A, VAULT_B):
+            self.api.add_v1_vault(1, address, total=10**12, withdrawable=10**12, allocations={MARKET_A: 10**9})
+        messages, error = self._run(_config("A"), _config("B", VAULT_B))
+        self.assertEqual(error, "")
+        self.assertEqual(len(messages), 1)
+        self.assertIn("Bad debt detected in [A]", messages[0])
+        self.assertIn("Bad debt: $100.00 (10.00% of borrowed)", messages[0])
+
+    def test_bad_debt_still_alerts_when_reading_the_full_amount_fails(self) -> None:
+        self.api.add_market(1, MARKET_A, supply=1_000 * M, borrow=1_000 * M, positions=[[(600 * M, 500 * M)], []])
+        self.api.pages[f"/v0/blue/markets/1:{MARKET_A}/borrow-positions"][1] = http_error(503)
+        self.api.add_v1_vault(1, VAULT_A, total=10**12, withdrawable=10**12, allocations={MARKET_A: 10**9})
+        (message,), _ = self._run(_config())
+        self.assertIn("Bad debt: at least $100.00 (10.00% of borrowed)", message)
+
+    def test_dust_position_skips_bad_debt_but_not_the_market_checks(self) -> None:
+        self.api.add_market(1, MARKET_A, supply=99 * M, borrow=99 * M, positions=[[(99 * M, 0)]])
+        self.api.add_v1_vault(1, VAULT_A, total=10**12, withdrawable=10**12, allocations={MARKET_A: 99 * M})
+        self.assertEqual(self._run(_config()), ([], ""))
+        self.assertFalse(any("borrow-positions" in path for path in self.api.requests))
+        self.assertIn("/v0/blue/markets", self.api.requests)
+
+    def test_failed_vault_does_not_stop_the_next_and_fails_the_run(self) -> None:
+        self._healthy_market(MARKET_A)
+        self.api.add_v1_vault(1, VAULT_B, total=10**12, withdrawable=10**9, allocations={MARKET_A: 10**9})
+        self.api.routes[f"/v0/vaults-v1/1:{VAULT_A}"] = http_error(503)
+        (message,), error = self._run(_config("Broken"), _config("Working", VAULT_B))
+        self.assertIn("Low liquidity", message)
+        self.assertIn("Broken on MAINNET: MorphoApiError", error)
+        self.assertNotIn("Working", error)
+
+    def test_failed_bad_debt_read_fails_the_run_after_the_other_checks(self) -> None:
+        self._healthy_market(MARKET_A)
+        self.api.pages[f"/v0/blue/markets/1:{MARKET_A}/borrow-positions"] = [[]]
+        self.api.add_v1_vault(1, VAULT_A, total=10**12, withdrawable=10**9, allocations={MARKET_A: 8 * 10**11})
+        messages, error = self._run(_config())
+        self.assertEqual(len(messages), 3)  # low liquidity, high allocation, high risk
+        self.assertIn(f"bad debt of market {MARKET_A} on MAINNET", error)
+
+    def test_missing_market_configuration_is_not_scored(self) -> None:
+        """An idle market without configuration would look like an unrated risk-5 market."""
+        self.api.pages["/v0/blue/markets"] = [[]]
+        self.api.add_v1_vault(1, VAULT_A, total=10**12, withdrawable=10**9, allocations={IDLE: 10**12})
+        (message,), error = self._run(_config())
+        self.assertIn("Low liquidity", message)
+        self.assertIn(f"no configuration for market {IDLE}", error)
+
+    def test_rate_limit_stops_requests_and_fails_the_run(self) -> None:
+        self.api.routes[f"/v0/vaults-v1/1:{VAULT_A}"] = http_error(429, {"Retry-After": "60"})
+        messages, error = self._run(_config("A"), _config("B", VAULT_B))
+        self.assertEqual(messages, [])
+        self.assertEqual(len(self.api.requests), 1)
+        self.assertIn("A on MAINNET: MorphoRateLimitError", error)
+        self.assertIn("B on MAINNET: MorphoRateLimitError", error)
+
+
+class TestMorphoV2Markets(MorphoApiTestCase):
+    def _run(self, *configs: VaultConfig, side_effect: Any = None) -> tuple[list[str], str]:
+        """Run the V2 job for mainnet vaults; return the alerts sent and the error raised at its end."""
+        error = ""
+        with (
+            patch.object(markets_v2, "VAULTS_V2_BY_CHAIN", {Chain.MAINNET: configs}),
+            patch.object(markets_v2, "send_alert", side_effect=side_effect) as send,
+        ):
+            try:
+                markets_v2.main()
+            except MorphoV2MonitoringError as e:
+                error = str(e)
+        return _messages(send), error
+
+    def _risky_vault(self) -> None:
+        """A vault with 80% in an unrated market that has 10% bad debt, and 1% withdrawable."""
+        self.api.add_market(1, MARKET_A, supply=10**12, borrow=10**12, positions=[[(10**12, 9 * 10**11)]])
+        self.api.add_v2_vault(1, VAULT_A, total=10**12, idle=10**10, allocations={MARKET_A: 8 * 10**11})
+
+    def test_every_check_alerts(self) -> None:
+        self._risky_vault()
+        messages, error = self._run(_config())
+        self.assertEqual(error, "")
+        self.assertEqual(len(messages), 4)
+        self.assertIn("V2 high allocation", messages[0])
+        self.assertIn("V2 bad debt", messages[1])
+        self.assertIn("$100,000.00 (10.00% of borrowed)", messages[1])
+        self.assertIn("V2 high risk", messages[2])
+        self.assertIn("Low liquidity", messages[3])
+
+    def test_alert_with_an_unreadable_market_name_is_sent_and_fails_the_run(self) -> None:
+        self._risky_vault()
+        self.api.routes[f"/v0/tokens/1:{WETH}"] = http_error(503)
+        messages, error = self._run(_config())
+        self.assertEqual(len(messages), 4)
+        self.assertIn(f"[{MARKET_A}](https://app.morpho.org", messages[0])
+        self.assertIn(f"metadata of market {MARKET_A} on MAINNET", error)
+
+    def test_position_without_a_value_fails_the_vault(self) -> None:
+        self._risky_vault()
+        (row,) = self.api.routes[f"/v0/vaults-v2/1:{VAULT_A}/allocations"]["data"]["allocations"]
+        row["caps"][0]["expected_supply_assets"] = None
+        messages, error = self._run(_config())
+        self.assertEqual(messages, [])
+        self.assertIn(f"no expected_supply_assets for adapter {ADAPTER} in market {MARKET_A}", error)
+
+    def test_undelivered_alert_does_not_skip_remaining_checks(self) -> None:
+        self._risky_vault()
+        reset = TelegramError("Failed to send telegram message after 3 attempts: Connection reset by peer")
+        messages, error = self._run(_config(), side_effect=[reset, True, True, True])
+        self.assertEqual(len(messages), 4)
+        self.assertRegex(error, "V2 high allocation.*Connection reset by peer")
+
+    def test_vaults_without_market_monitoring_are_not_read(self) -> None:
+        self.assertEqual(self._run(_config("Wrapper", monitor_markets=False)), ([], ""))
+        self.assertEqual(self.api.requests, [])
+
+    def test_failed_vault_does_not_stop_the_next_and_fails_the_run(self) -> None:
+        self._risky_vault()
+        messages, error = self._run(_config("Missing", VAULT_B), _config("Working"))
+        self.assertEqual(len(messages), 4)
+        self.assertIn("Missing on MAINNET: MorphoNotFoundError", error)
+
+    def test_failed_market_configurations_still_check_liquidity_without_scoring(self) -> None:
+        self._risky_vault()
+        self.api.pages["/v0/blue/markets"] = [[]]
+        (message,), error = self._run(_config())
+        self.assertIn("Low liquidity", message)
+        self.assertIn(f"no configuration for market {MARKET_A}", error)
+
+    def test_shared_market_and_price_are_read_once(self) -> None:
+        self._healthy_market(MARKET_A)
+        for address in (VAULT_A, VAULT_B):
+            self.api.add_v2_vault(
+                1, address, total=10**12, idle=10**12, allocations={MARKET_A: 10**9}, liquidity_market=MARKET_A
+            )
+        self.assertEqual(self._run(_config("A"), _config("B", VAULT_B)), ([], ""))
+        for path in (f"/v0/blue/markets/1:{MARKET_A}/state", f"/v0/tokens/1:{USDC}/price", "/v0/blue/markets"):
+            self.assertEqual(self.api.requests.count(path), 1, path)
+
+    def test_non_market_adapters_are_rejected(self) -> None:
+        for kind in ("morpho_vault_v1", "something_new"):
+            with self.subTest(kind):
+                self.api.add_v2_vault(1, VAULT_A, total=10**12, kind=kind)
+                with self.assertRaises(MorphoApiError):
+                    load_v2_vault(Chain.MAINNET, _config())
+
+    def test_liquidity_market_uses_the_active_adapters_position(self) -> None:
+        self._healthy_market(MARKET_A, borrow=900 * M, supply=1_000 * M)
+        allocations = {MARKET_A: 500 * M, MARKET_B: 9_999 * M}
+        self.api.add_v2_vault(1, VAULT_A, total=10**12, allocations=allocations, liquidity_market=MARKET_A)
+        vault = load_v2_vault(Chain.MAINNET, _config())
+        self.assertEqual(vault.liquidity_market, LiquidityMarket(MARKET_A, 100.0, 0.9, 500.0))
+        self.assertEqual(vault.liquidity_usd, 100.0)
+        self.assertEqual(vault.market_allocations_usd, {MARKET_A: 500.0, MARKET_B: 9_999.0})
+
+    def test_unresolvable_liquidity_adapter_raises(self) -> None:
+        self.api.add_v2_vault(1, VAULT_A, total=10**12, liquidity_market=MARKET_A)  # market has no cap
+        with self.assertRaisesRegex(MorphoApiError, "no recognized market"):
+            load_v2_vault(Chain.MAINNET, _config())
+        self.api.routes[f"/v0/vaults-v2/1:{VAULT_A}/allocations"] = {"data": {"allocations": []}}
+        with self.assertRaisesRegex(MorphoApiError, "missing from the vault's adapters"):
+            load_v2_vault(Chain.MAINNET, _config())
+
+
+class TestMorphoV2Liquidity(MorphoApiTestCase):
+    @staticmethod
+    def _vault(idle_usd: float = 0, market: LiquidityMarket | None = None) -> V2Vault:
+        return V2Vault(
+            name="Example",
+            address=VAULT_A,
+            chain=Chain.MAINNET,
+            asset=ASSET,
+            risk_level=1,
+            total_assets_usd=100_000,
+            idle_assets_usd=idle_usd,
+            liquidity_adapter=ADAPTER if market else None,
+            liquidity_market=market,
+        )
+
+    @staticmethod
+    def _market(vault_supply_usd: float, available_usd: float) -> LiquidityMarket:
+        return LiquidityMarket(MARKET_A, available_usd, utilization=0.98, vault_supply_usd=vault_supply_usd)
+
+    def _alerts(self, vault: V2Vault) -> list[str]:
+        with patch.object(markets_v2, "send_alert") as send:
+            markets_v2.check_low_liquidity(vault)
+        return _messages(send)
+
+    def test_liquidity_is_idle_plus_adapter_supply_capped_by_market_cash(self) -> None:
+        # Market cash is the bottleneck.
+        self.assertEqual(self._vault(1_000, self._market(90_000, 2_000)).liquidity_usd, 3_000)
+        # The vault's own position in the liquidity market is the bottleneck.
+        self.assertEqual(self._vault(0, self._market(4_000, 1_000_000)).liquidity_usd, 4_000)
+        # No liquidity adapter: only idle assets.
+        self.assertEqual(self._vault(700).liquidity_usd, 700)
+
+    def test_low_liquidity_threshold_is_two_percent(self) -> None:
+        self.assertEqual(self._alerts(self._vault(0, self._market(90_000, 2_000))), [])
+        self.assertEqual(len(self._alerts(self._vault(0, self._market(90_000, 1_999)))), 1)
+
+    def test_low_liquidity_alerts_on_adapter_position_despite_ample_market_cash(self) -> None:
+        # The adapter can only pull its own 1% position even though the market holds
+        # 100x the vault in free cash; market cash alone must not suppress the alert.
+        (message,) = self._alerts(self._vault(0, self._market(1_000, 1_000_000)))
+        self.assertIn("$1,000.00 (1.0% of $100,000.00)", message)
+
+    def test_low_liquidity_alert_names_liquidity_adapter_market(self) -> None:
+        self._healthy_market(MARKET_A)
+        (message,) = self._alerts(self._vault(1_000, self._market(90_000, 900)))
+        self.assertIn("$1,900.00 (1.9% of $100,000.00)", message)
+        self.assertIn("Min threshold: 2.0%", message)
+        self.assertIn("Idle: $1,000.00 | via liquidity adapter: $900.00", message)
+        self.assertIn(f"https://etherscan.io/address/{ADAPTER}", message)
+        self.assertIn(f"[WETH/USDC](https://app.morpho.org/ethereum/market/{MARKET_A}", message)
+        self.assertIn("vault supply $90,000.00, market cash $900.00 (98.0% utilized)", message)
+
+    def test_low_liquidity_alert_flags_missing_liquidity_adapter(self) -> None:
+        self.assertIn("No liquidity adapter set", self._alerts(self._vault(1_000))[0])
+
+
+class TestYvCollateral(MorphoApiTestCase):
+    """The unwind check, on a Katana market backed by a Yearn vault."""
+
+    chain = Chain.KATANA
+    YV_VAULT = "0x" + "99" * 20
+    MARKET = "0x6691cdcadd5d23ac68d2c1cf54dc97ab8242d2a888230de411094480252c2ed3"
+    V1_CONFIG = VaultConfig("Yearn V1", VAULT_A, 1, USDC)
+    V2_CONFIG = VaultConfig("Yearn V2", VAULT_B, 1, USDC)
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.api.add_token(self.chain.chain_id, self.YV_VAULT, "yvUSDC", 6)
+        self.enterContext(
+            patch(
+                "protocols.morpho.markets.read_oracle_prices",
+                side_effect=lambda _chain, oracles: dict.fromkeys(oracles, PAR),
+            )
+        )
+
+    def _serve_market(self, positions: list[tuple[int, int]]) -> None:
+        """Serve the market with ``(debt, collateral)`` positions in whole USDC."""
+        self.api.add_market(
+            self.chain.chain_id,
+            self.MARKET,
+            collateral=self.YV_VAULT,
+            borrow=sum(debt for debt, _ in positions) * M,
+            positions=[[(debt * M, held * M) for debt, held in positions]],
+        )
+
+    def _run(
+        self, redeemable_usd: int | None, *, fallback_usd: float = 0, other_markets: tuple[str, ...] = ()
+    ) -> tuple[list[Any], str]:
+        """Run the unwind check; ``None`` makes the ``maxRedeem`` read fail."""
+        client = MagicMock()
+        call = client.get_contract.return_value.functions.maxRedeem.return_value.call
+        call.side_effect = ValueError("rpc unavailable") if redeemable_usd is None else [redeemable_usd * M]
+        failures = FailureLog()
+        with (
+            patch.object(
+                markets, "YV_COLLATERAL_MARKETS_BY_ASSET", {self.chain: {USDC: (*other_markets, self.MARKET)}}
+            ),
+            patch("protocols.morpho.markets.ChainManager.get_client", return_value=client),
+            patch.object(markets, "load_morpho_vault_liquidity_usd", return_value=fallback_usd) as fallback,
+            patch.object(markets, "send_alert") as send,
+        ):
+            markets.check_yv_collateral_liquidity(failures)
+        self.assertEqual(fallback.called, redeemable_usd is None and bool(client.get_contract.called))
+        self.max_redeem = client.get_contract.return_value.functions.maxRedeem
+        return [call.args[0] for call in send.call_args_list], "; ".join(failures.failures)
+
+    def test_enough_redeemable_collateral_is_silent(self) -> None:
+        # The 2% shock makes $100k of collateral liquidatable; $125k is required.
+        self._serve_market([(85_000, 100_000), (10_000, 100_000)])
+        self.assertEqual(self._run(125_000), ([], ""))
+        self.assertEqual(self.max_redeem.call_args.args[0], MORPHO_BLUE_BY_CHAIN[self.chain])
+
+    def test_too_little_redeemable_collateral_alerts(self) -> None:
+        self._serve_market([(85_000, 100_000), (10_000, 100_000)])
+        (alert,), error = self._run(124_000)
+        self.assertEqual(error, "")
+        self.assertIn("Insufficient USDC unwind liquidity", alert.message)
+        self.assertIn("$124,000.00 (redeemable from yvUSDC)", alert.message)
+        self.assertIn("Required with buffer: $125,000.00", alert.message)
+        self.assertIn(
+            f"- [yvUSDC/USDC](https://app.morpho.org/katana/market/{self.MARKET}/): $100,000.00 at risk", alert.message
+        )
+
+    def test_failed_redeemable_read_falls_back_to_morpho_vault_liquidity(self) -> None:
+        self._serve_market([(85_000, 100_000), (10_000, 100_000)])
+        self.assertEqual(self._run(None, fallback_usd=200_000), ([], ""))
+        (alert,), _ = self._run(None, fallback_usd=50_000)
+        self.assertIn("$50,000.00 (Morpho vaults only, yvUSDC read failed)", alert.message)
+
+    def test_requirement_is_capped_at_the_markets_whole_collateral(self) -> None:
+        # $100k at risk needs $125k with the buffer, but Morpho only holds $100k.
+        self._serve_market([(85_000, 100_000)])
+        self.assertEqual(self._run(100_000), ([], ""))
+        self.assertEqual(len(self._run(99_000)[0]), 1)
+
+    def test_small_markets_and_small_risk_are_skipped(self) -> None:
+        self._serve_market([(9_999, 10_000)])
+        self.assertEqual(self._run(0), ([], ""))
+        self.setUp()
+        markets.fetch_market_state.cache_clear()
+        self._serve_market([(8_500, 9_999), (10_000, 100_000)])
+        self.assertEqual(self._run(0), ([], ""))
+
+    def test_failed_positions_are_reported_not_skipped(self) -> None:
+        self._serve_market([(85_000, 100_000)])
+        self.api.pages[f"/v0/blue/markets/747474:{self.MARKET}/borrow-positions"] = [[]]
+        alerts, error = self._run(0)
+        self.assertEqual(alerts, [])
+        self.assertIn(f"YV collateral market {self.MARKET} on KATANA: MorphoApiError", error)
+
+    def test_failed_market_does_not_stop_the_others_of_its_vault(self) -> None:
+        self._serve_market([(85_000, 100_000), (10_000, 100_000)])
+        unknown, broken_oracle, broken_positions = MARKET_A, MARKET_B, "0x" + "cd" * 32
+        for market_id, oracle in ((broken_oracle, "0xbad"), (broken_positions, "0xgood")):
+            self.api.add_market(747474, market_id, collateral=self.YV_VAULT, borrow=20_000 * M)
+            self.api.pages["/v0/blue/markets"][0][-1]["oracle_address"] = oracle
+        prices = lambda _chain, oracles: {o: ValueError("reverted") if o == "0xbad" else PAR for o in oracles}  # noqa: E731
+        with patch("protocols.morpho.markets.read_oracle_prices", side_effect=prices):
+            alerts, error = self._run(124_000, other_markets=(unknown, broken_oracle, broken_positions))
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(error.count("YV collateral market "), 3)
+        for market_id in (unknown, broken_oracle, broken_positions):
+            self.assertIn(f"YV collateral market {market_id} on KATANA: MorphoApiError", error)
+
+    def test_alert_goes_to_curation_chat_or_falls_back_to_morpho(self) -> None:
+        self._serve_market([(85_000, 100_000)])
+        for chat, channel in (("curation_chat_id", CURATION_CHANNEL), ("", PROTOCOL)):
+            with self.subTest(chat), patch.dict(os.environ, {"TELEGRAM_CHAT_ID_CURATION": chat}):
+                (alert,), _ = self._run(1)
+                self.assertEqual(alert.channel, channel)
+                # protocol stays morpho so the emergency-withdrawal dispatch hook still fires.
+                self.assertEqual(alert.protocol, PROTOCOL)
+
+    def test_redeemable_read_requires_a_configured_morpho_address(self) -> None:
+        market = Market(self.MARKET, Chain.BASE, USDC, self.YV_VAULT, "0x0a", 86 * 10**16)
+        with self.assertRaisesRegex(MorphoMonitoringError, "No Morpho Blue address"):
+            markets.load_redeemable_collateral_usd(Chain.BASE, markets.YvCollateralMarket(market, ASSET, PAR))
+
+    def _fallback(self, **v1: Any) -> float:
+        """Liquidity of a V1 vault and a V2 vault that both supply $80k to one market with $100k of cash."""
+        chain_id = self.chain.chain_id
+        self._healthy_market(MARKET_A, borrow=900_000 * M, supply=1_000_000 * M)
+        self.api.add_v2_vault(
+            chain_id,
+            VAULT_B,
+            total=100_000 * M,
+            idle=20_000 * M,
+            allocations={MARKET_A: 80_000 * M},
+            liquidity_market=MARKET_A,
+        )
+        allocations = {MARKET_A: 80_000 * M}
+        self.api.add_v1_vault(chain_id, VAULT_A, total=100_000 * M, withdrawable=0, allocations=allocations, **v1)
+        by_version: Mapping[int, dict[str, list[VaultConfig]]] = {
+            1: {USDC: [self.V1_CONFIG]},
+            2: {USDC: [self.V2_CONFIG]},
+        }
+        with patch.object(
+            markets, "get_collateral_vaults_by_asset", side_effect=lambda _chain, version: by_version[version]
+        ):
+            return markets.load_morpho_vault_liquidity_usd(self.chain, USDC)
+
+    def test_fallback_counts_shared_market_liquidity_once(self) -> None:
+        self.assertEqual(self._fallback(), 120_000)
+
+    def test_fallback_ignores_v1_allocations_outside_the_withdraw_queue(self) -> None:
+        self.assertEqual(self._fallback(queued=False), 100_000)
+
+    def test_fallback_raises_instead_of_summing_partial_data(self) -> None:
+        with self.assertRaises(MorphoApiError):
+            self.api.routes.pop(f"/v0/tokens/747474:{USDC}/price")
+            self._fallback()
+
+
+class TestMorphoConfiguration(unittest.TestCase):
     def test_collateral_markets_have_configured_liquidity_vaults(self) -> None:
         """Every watched collateral asset needs a vault to supply its liquidity group."""
         for chain, markets_by_asset in YV_COLLATERAL_MARKETS_BY_ASSET.items():
@@ -79,635 +515,18 @@ class TestMorphoV2Configuration(unittest.TestCase):
                 with self.subTest(chain=chain.name, asset=asset_address):
                     self.assertIn(asset_address.lower(), configured_assets)
 
-    def test_discovery_fails_if_api_omits_configured_vaults(self) -> None:
-        response = MagicMock()
-        response.json.return_value = {"data": {"vaultV2s": {"items": []}}}
-
+    def test_missing_bad_debt_still_scores_the_allocation(self) -> None:
+        vault = V2Vault("Example", VAULT_A, Chain.MAINNET, ASSET, 1, 100, market_allocations_usd={MARKET_A: 80})
+        configs = MarketConfigs({MARKET_A: Market(MARKET_A, Chain.MAINNET, USDC, WETH, "0x0a", 86 * 10**16)})
         with (
-            patch("protocols.morpho._shared.request_with_retry", return_value=response),
-            self.assertRaisesRegex(MorphoV2MonitoringError, "omitted configured Vault V2"),
+            patch.object(markets_v2, "send_alert") as send,
+            patch.object(markets_v2, "format_market_link", return_value="link"),
         ):
-            discover_v2_vaults_by_chain()
-
-    def test_discovery_skips_vaults_without_market_monitoring(self) -> None:
-        wrapper = VaultConfig("Wrapper", "0x" + "55" * 20, 2, monitor_markets=False)
-        response = MagicMock()
-        response.json.return_value = {"data": {"vaultV2s": {"items": []}}}
-
-        with (
-            patch("protocols.morpho.markets_v2.VAULTS_V2_BY_CHAIN", {Chain.HYPEREVM: (wrapper,)}),
-            patch("protocols.morpho._shared.request_with_retry", return_value=response) as request,
-        ):
-            self.assertEqual(discover_v2_vaults_by_chain(), {})
-        request.assert_not_called()
-
-    def test_discovery_rejects_non_market_adapters(self) -> None:
-        item = {
-            "adapters": {
-                "items": [
-                    {
-                        "address": "0x" + "33" * 20,
-                        "type": "MetaMorpho",
-                        "assetsUsd": 100_000,
-                    }
-                ]
-            }
-        }
-
-        with self.assertRaisesRegex(MorphoV2MonitoringError, "unsupported adapter type"):
-            _parse_market_allocations(item, "Example", Chain.MAINNET)
-
-    def test_parse_market_allocations_aggregates_morpho_market_v1_positions(self) -> None:
-        market_a = "0x" + "aa" * 32
-        market_b = "0x" + "bb" * 32
-        item = {
-            "adapters": {
-                "items": [
-                    {
-                        "address": "0x" + "33" * 20,
-                        "type": "MorphoMarketV1",
-                        "positions": {
-                            "items": [
-                                {
-                                    "market": {"marketId": market_a},
-                                    "state": {"supplyAssetsUsd": 10_000},
-                                },
-                                {
-                                    "market": {"marketId": market_a},
-                                    "state": {"supplyAssetsUsd": 5_000},
-                                },
-                                {
-                                    "market": {"marketId": market_b},
-                                    "state": {"supplyAssetsUsd": 0},
-                                },
-                            ]
-                        },
-                    }
-                ]
-            }
-        }
-
-        self.assertEqual(
-            _parse_market_allocations(item, "Example", Chain.MAINNET),
-            {market_a: 15_000.0},
-        )
-
-    def test_market_scoring_consolidates_all_v2_risk_alerts(self) -> None:
-        market_id = "0x" + "ab" * 32
-        vault = V2Vault(
-            name="Example",
-            address="0x" + "11" * 20,
-            chain=Chain.MAINNET,
-            asset_address="0x" + "22" * 20,
-            asset_symbol="USDC",
-            risk_level=1,
-            total_assets_usd=100,
-            market_allocations_usd={market_id: 80},
-        )
-        metrics = {
-            market_id: MarketMetrics(
-                market_id=market_id,
-                loan_asset=Asset(address=vault.asset_address, symbol="USDC"),
-                collateral_asset=Asset(address="0x" + "44" * 20, symbol="WETH"),
-                state=MarketState(
-                    utilization=0.5,
-                    borrow_assets=100,
-                    supply_assets=100,
-                    borrow_assets_usd=100,
-                    supply_assets_usd=100,
-                ),
-                bad_debt=BadDebt(underlying=1, usd=1),
-            )
-        }
-
-        with patch("protocols.morpho.markets_v2.send_alert") as send:
-            score_market_allocations(vault, metrics)
-
-        messages = [call.args[0].message for call in send.call_args_list]
-        self.assertEqual(len(messages), 3)
-        self.assertTrue(any("V2 high allocation" in message for message in messages))
-        self.assertTrue(any("V2 bad debt" in message for message in messages))
-        self.assertTrue(any("V2 high risk" in message for message in messages))
-
-    def test_undelivered_v2_alert_does_not_skip_remaining_checks(self) -> None:
-        market_id = "0x" + "ab" * 32
-        vault = V2Vault(
-            name="Example",
-            address="0x" + "11" * 20,
-            chain=Chain.BASE,
-            asset_address="0x" + "22" * 20,
-            asset_symbol="USDC",
-            risk_level=1,
-            total_assets_usd=100_000,
-            market_allocations_usd={market_id: 80_000},
-        )
-        metrics = {market_id: replace(_sample_metrics(market_id, vault.asset_address), bad_debt=BadDebt(1, 1))}
-        reset = TelegramError("Failed to send telegram message after 3 attempts: Connection reset by peer")
-
-        with (
-            patch("protocols.morpho.markets_v2.send_alert", side_effect=[reset, True, True, True]) as send,
-            self.assertRaisesRegex(MorphoV2MonitoringError, "V2 high allocation.*Connection reset by peer"),
-        ):
-            analyze_v2_vault(vault, metrics)
-
-        messages = [call.args[0].message for call in send.call_args_list]
-        self.assertEqual(len(messages), 4)
-        self.assertIn("V2 high allocation", messages[0])
-        self.assertIn("V2 bad debt", messages[1])
-        self.assertIn("V2 high risk", messages[2])
-        self.assertIn("Low liquidity", messages[3])
-
-    def test_main_batches_metrics_per_chain_and_continues_after_failure(self) -> None:
-        market_a = "0x" + "aa" * 32
-        market_b = "0x" + "bb" * 32
-        market_c = "0x" + "cc" * 32
-        vault_mainnet_a = V2Vault(
-            name="Mainnet A",
-            address="0x" + "11" * 20,
-            chain=Chain.MAINNET,
-            asset_address="0x" + "22" * 20,
-            asset_symbol="USDC",
-            risk_level=1,
-            total_assets_usd=100_000,
-            market_allocations_usd={market_a: 40_000, market_b: 60_000},
-        )
-        vault_mainnet_b = V2Vault(
-            name="Mainnet B",
-            address="0x" + "33" * 20,
-            chain=Chain.MAINNET,
-            asset_address="0x" + "22" * 20,
-            asset_symbol="USDC",
-            risk_level=1,
-            total_assets_usd=50_000,
-            market_allocations_usd={market_b: 50_000},
-        )
-        vault_base = V2Vault(
-            name="Base Vault",
-            address="0x" + "55" * 20,
-            chain=Chain.BASE,
-            asset_address="0x" + "66" * 20,
-            asset_symbol="USDC",
-            risk_level=1,
-            total_assets_usd=100_000,
-            market_allocations_usd={market_c: 100_000},
-        )
-        base_metrics = {market_c: _sample_metrics(market_c, vault_base.asset_address)}
-
-        def fetch_side_effect(market_ids: list[str], chain: Chain) -> dict[str, MarketMetrics]:
-            if chain == Chain.MAINNET:
-                self.assertEqual(market_ids, sorted({market_a, market_b}))
-                raise MorphoV2MonitoringError("mainnet metrics unavailable")
-            self.assertEqual(chain, Chain.BASE)
-            self.assertEqual(market_ids, [market_c])
-            return base_metrics
-
-        with (
-            patch(
-                "protocols.morpho.markets_v2.discover_v2_vaults_by_chain",
-                return_value={
-                    Chain.MAINNET: [vault_mainnet_a, vault_mainnet_b],
-                    Chain.BASE: [vault_base],
-                },
-            ),
-            patch("protocols.morpho.markets_v2.fetch_market_metrics", side_effect=fetch_side_effect) as fetch,
-            patch("protocols.morpho.markets_v2.analyze_v2_vault") as analyze,
-            self.assertRaisesRegex(MorphoV2MonitoringError, "markets on MAINNET"),
-        ):
-            main()
-
-        self.assertEqual(fetch.call_count, 2)
-        analyze.assert_called_once_with(vault_base, base_metrics)
-
-
-class TestMorphoCollateralLiquidity(unittest.TestCase):
-    def test_collateral_curve_can_resolve_stable_price_shock(self) -> None:
-        self.assertGreaterEqual(YV_COLLATERAL_AT_RISK_POINTS, round(1 / YV_COLLATERAL_STABLE_PRICE_SHOCK))
-
-    def test_collateral_risk_api_failure_is_not_silently_skipped(self) -> None:
-        response = MagicMock()
-        response.json.return_value = {"errors": [{"message": "unavailable"}]}
-
-        with (
-            patch("protocols.morpho._shared.request_with_retry", return_value=response),
-            self.assertRaisesRegex(MorphoMonitoringError, "errors fetching collateral at risk"),
-        ):
-            get_markets_collateral_at_risk_usd({"0x" + "ab" * 32: 0.02}, Chain.KATANA)
-
-    def test_configured_data_fetch_fails_if_v1_vaults_are_omitted(self) -> None:
-        response = MagicMock()
-        response.json.return_value = {
-            "data": {
-                "vaults": {"items": []},
-                "vaultV2s": {"items": []},
-                "markets": {"items": []},
-            }
-        }
-
-        with (
-            patch("protocols.morpho._shared.request_with_retry", return_value=response),
-            self.assertRaisesRegex(MorphoMonitoringError, "omitted configured Vault V1"),
-        ):
-            fetch_configured_vaults()
-
-    def test_collateral_markets_do_not_depend_on_v1_vault_allocations(self) -> None:
-        market_id = "0x6691cdcadd5d23ac68d2c1cf54dc97ab8242d2a888230de411094480252c2ed3"
-        asset_address = "0x203a662b0bd271a6ed5a60edfbd04bfce608fd36"
-        market = {
-            "marketId": market_id,
-            "collateralAsset": {"chain": {"id": Chain.KATANA.chain_id}},
-            "state": {"borrowAssetsUsd": 100_000},
-        }
-        liquidity_group = LiquidityGroup("USDC", asset_address, 0.0, 0.0, [])
-
-        result = collect_yv_collateral_markets(
-            Chain.KATANA,
-            [market],
-            {asset_address: liquidity_group},
-        )
-
-        self.assertEqual(result, {market_id: (market, liquidity_group)})
-
-    YV_VAULT = "0x" + "99" * 20
-
-    def _run_unwind_check(
-        self,
-        redeemable: Mapping[str, float],
-        *,
-        at_risk_usd: float = 516_853.61,
-        collateral_usd: float = 2_000_000,
-    ) -> MagicMock:
-        """Run the YV unwind check with $425,077.48 withdrawable from the Morpho vaults."""
-        market_id = "0x6691cdcadd5d23ac68d2c1cf54dc97ab8242d2a888230de411094480252c2ed3"
-        asset_address = "0x203a662b0bd271a6ed5a60edfbd04bfce608fd36"
-        market = {
-            "marketId": market_id,
-            "collateralAsset": {
-                "address": self.YV_VAULT,
-                "symbol": "yvvbUSDT",
-                "chain": {"id": Chain.KATANA.chain_id},
-            },
-            "loanAsset": {"symbol": "vbUSDC"},
-            "lltv": str(int(0.86 * 1e18)),
-            "state": {"borrowAssetsUsd": 1_000_000, "collateralAssetsUsd": collateral_usd},
-        }
-        liquidity_by_asset = {
-            asset_address: LiquidityGroup(
-                asset_symbol="vbUSDT",
-                asset_address=asset_address,
-                combined_total_assets=1_000_000,
-                combined_liquidity=425_077.48,
-                vault_names=["Gauntlet USDT", "Yearn OG USDT (V2)"],
-            )
-        }
-
-        with (
-            patch(
-                "protocols.morpho.markets.get_markets_collateral_at_risk_usd",
-                return_value={market_id: at_risk_usd},
-            ),
-            patch("protocols.morpho.markets.load_redeemable_collateral_usd", return_value=redeemable),
-            patch("protocols.morpho.markets.send_alert") as send,
-        ):
-            check_yv_collateral_market_liquidity(Chain.KATANA, [market], liquidity_by_asset)
-        return send
-
-    def _run_underfunded_unwind_check(self) -> Any:
-        """Return the alert for a market whose redeemable collateral cannot cover it."""
-        send = self._run_unwind_check({self.YV_VAULT: 300_000})
-        send.assert_called_once()
-        return send.call_args.args[0]
-
-    def test_redeemable_collateral_overrides_low_morpho_vault_liquidity(self) -> None:
-        self._run_unwind_check({self.YV_VAULT: 700_000}).assert_not_called()
-
-    def test_low_redeemable_collateral_alerts_despite_morpho_vault_liquidity(self) -> None:
-        send = self._run_unwind_check({self.YV_VAULT: 100_000}, at_risk_usd=200_000)
-
-        send.assert_called_once()
-        self.assertIn("$100,000.00 (redeemable from yvvbUSDT)", send.call_args.args[0].message)
-
-    def test_unwind_check_falls_back_to_morpho_vault_liquidity(self) -> None:
-        self._run_unwind_check({}, at_risk_usd=200_000).assert_not_called()
-
-        send = self._run_unwind_check({})
-        send.assert_called_once()
-        self.assertIn("$425,077.48 (Morpho vaults only, yvvbUSDT read failed)", send.call_args.args[0].message)
-
-    def test_unwind_requirement_is_capped_at_market_collateral(self) -> None:
-        # $90k at risk needs $112.5k with the buffer, but Morpho only holds $100k.
-        # A fully redeemable balance can read one share low.
-        fully_redeemable = {self.YV_VAULT: 100_000 * (1 - 1e-9)}
-        self._run_unwind_check(fully_redeemable, at_risk_usd=90_000, collateral_usd=100_000).assert_not_called()
-
-        partly_redeemable = {self.YV_VAULT: 99_000}
-        self._run_unwind_check(partly_redeemable, at_risk_usd=90_000, collateral_usd=100_000).assert_called_once()
-
-    def _redeemable_market(self) -> dict[str, Any]:
-        return {
-            "collateralAsset": {"address": self.YV_VAULT},
-            "state": {"collateralAssets": str(200 * 10**18), "collateralAssetsUsd": 300_000},
-        }
-
-    def test_redeemable_shares_are_valued_at_the_market_collateral_price(self) -> None:
-        client = MagicMock()
-        client.execute_batch.return_value = [80 * 10**18]
-        with patch("protocols.morpho.markets.ChainManager.get_client", return_value=client):
-            redeemable = load_redeemable_collateral_usd(Chain.KATANA, [self._redeemable_market()])
-
-        self.assertEqual(redeemable.keys(), {self.YV_VAULT})
-        self.assertAlmostEqual(redeemable[self.YV_VAULT], 120_000)
-        max_redeem = client.get_contract.return_value.functions.maxRedeem
-        self.assertEqual(max_redeem.call_args.args[0], MORPHO_BLUE_BY_CHAIN[Chain.KATANA])
-
-    def test_redeemable_read_failure_returns_empty_for_fallback(self) -> None:
-        client = MagicMock()
-        client.execute_batch.side_effect = ValueError("rpc unavailable")
-        with patch("protocols.morpho.markets.ChainManager.get_client", return_value=client):
-            self.assertEqual(load_redeemable_collateral_usd(Chain.KATANA, [self._redeemable_market()]), {})
-
-    def test_redeemable_read_requires_a_configured_morpho_address(self) -> None:
-        with self.assertRaisesRegex(MorphoMonitoringError, "No Morpho Blue address"):
-            load_redeemable_collateral_usd(Chain.BASE, [self._redeemable_market()])
-
-    def test_unwind_alert_goes_to_curation_chat(self) -> None:
-        with patch.dict(os.environ, {"TELEGRAM_CHAT_ID_CURATION": "curation_chat_id"}):
-            alert = self._run_underfunded_unwind_check()
-
-        self.assertEqual(alert.channel, CURATION_CHANNEL)
-        # protocol stays morpho so the emergency-withdrawal dispatch hook still fires.
-        self.assertEqual(alert.protocol, PROTOCOL)
-        self.assertIn("Insufficient vbUSDT unwind liquidity", alert.message)
-        self.assertIn(
-            "- [yvvbUSDT/vbUSDC](https://app.morpho.org/katana/market/"
-            "0x6691cdcadd5d23ac68d2c1cf54dc97ab8242d2a888230de411094480252c2ed3/): $516,853.61 at risk",
-            alert.message,
-        )
-
-    def test_unwind_alert_falls_back_to_morpho_chat_when_curation_unset(self) -> None:
-        with patch.dict(os.environ, {"TELEGRAM_CHAT_ID_CURATION": ""}):
-            alert = self._run_underfunded_unwind_check()
-
-        self.assertEqual(alert.channel, PROTOCOL)
-
-    def test_combines_v1_and_v2_withdrawable_liquidity(self) -> None:
-        vaults: list[dict[str, Any]] = [
-            {
-                "__typename": "Vault",
-                "name": "Yearn OG USDC",
-                "state": {"totalAssetsUsd": 100_000},
-                "liquidity": {"usd": 30_000},
-            },
-            {
-                "__typename": "VaultV2",
-                "name": "Yearn OG USDC",
-                "totalAssetsUsd": 200_000,
-                "liquidityUsd": 80_000,
-            },
-            {
-                "__typename": "VaultV2",
-                "name": "Dust",
-                "totalAssetsUsd": 9_999,
-                "liquidityUsd": 9_999,
-            },
-        ]
-
-        total_assets, liquidity, names = calculate_combined_metrics(vaults, {})
-
-        self.assertEqual(total_assets, 300_000)
-        self.assertEqual(liquidity, 110_000)
-        self.assertEqual(names, ["Yearn OG USDC", "Yearn OG USDC (V2)"])
-
-    def test_shared_market_liquidity_is_counted_once_across_v1_and_v2(self) -> None:
-        market_id = "0x" + "ab" * 32
-        market = {
-            "marketId": market_id,
-            "collateralAsset": {"symbol": "WETH"},
-            "state": {"liquidityAssetsUsd": 100_000},
-        }
-        vaults: list[dict[str, Any]] = [
-            {
-                "__typename": "Vault",
-                "name": "V1",
-                "address": "0x" + "11" * 20,
-                "chain": {"id": Chain.MAINNET.chain_id},
-                "state": {
-                    "totalAssetsUsd": 100_000,
-                    "block": {"number": 123},
-                    "allocation": [
-                        {
-                            "supplyAssetsUsd": 80_000,
-                            "market": market,
-                        }
-                    ],
-                },
-                "liquidity": {"usd": 80_000},
-            },
-            {
-                "__typename": "VaultV2",
-                "name": "V2",
-                "totalAssetsUsd": 100_000,
-                "idleAssetsUsd": 0,
-                "liquidityUsd": 80_000,
-                "liquidityData": {"market": market},
-            },
-        ]
-
-        v1_address = vaults[0]["address"]
-        _, liquidity, _ = calculate_combined_metrics(vaults, {v1_address: {market_id}})
-        self.assertEqual(liquidity, 100_000)
-
-        # An allocation outside the withdrawal queue does not share the V2 market's liquidity.
-        _, liquidity, _ = calculate_combined_metrics(vaults, {v1_address: {"0x" + "cd" * 32}})
-        self.assertEqual(liquidity, 160_000)
-
-        # Without a queue read, every collateral allocation is treated as shared.
-        _, liquidity, _ = calculate_combined_metrics(vaults, {})
-        self.assertEqual(liquidity, 100_000)
-
-    def test_withdraw_queues_are_batched_per_chain_and_capped_at_rpc_head(self) -> None:
-        market_id = "0x" + "ab" * 32
-        vaults = [
-            {"address": "0x" + "11" * 20, "state": {"block": {"number": 120}}},
-            {"address": "0x" + "22" * 20, "state": {"block": {"number": 130}}},
-        ]
-        client = MagicMock()
-        client.eth.block_number = 125
-        with (
-            patch("protocols.morpho.markets.ChainManager.get_client", return_value=client),
-            patch(
-                "protocols.morpho.markets.read_v1_vault_queues",
-                return_value=[[bytes.fromhex(market_id[2:])], []],
-            ) as queue,
-        ):
-            queues = load_v1_withdraw_queues(Chain.MAINNET, vaults)
-
-        queue.assert_called_once()
-        self.assertEqual([block for _, block in queue.call_args.args[1]], [120, 125])
-        self.assertEqual(queues, {"0x" + "11" * 20: {market_id}, "0x" + "22" * 20: set()})
-
-    def test_withdraw_queue_read_failure_falls_back_to_allocations(self) -> None:
-        vaults = [{"address": "0x" + "11" * 20, "state": {"block": {"number": 120}}}]
-        with (
-            patch("protocols.morpho.markets.ChainManager.get_client"),
-            patch("protocols.morpho.markets.read_v1_vault_queues", side_effect=ValueError("header not found")),
-        ):
-            self.assertEqual(load_v1_withdraw_queues(Chain.MAINNET, vaults), {})
-
-    ADAPTER = "0x" + "33" * 20
-
-    @staticmethod
-    def _v2_vault(idle_usd: float = 0, market: LiquidityMarket | None = None) -> V2Vault:
-        return V2Vault(
-            name="Example",
-            address="0x" + "11" * 20,
-            chain=Chain.MAINNET,
-            asset_address="0x" + "22" * 20,
-            asset_symbol="USDC",
-            risk_level=1,
-            total_assets_usd=100_000,
-            idle_assets_usd=idle_usd,
-            liquidity_adapter=TestMorphoCollateralLiquidity.ADAPTER if market else None,
-            liquidity_market=market,
-        )
-
-    @staticmethod
-    def _market(vault_supply_usd: float, available_usd: float) -> LiquidityMarket:
-        return LiquidityMarket(
-            label="[WETH/USDC](url)",
-            available_usd=available_usd,
-            utilization=0.98,
-            vault_supply_usd=vault_supply_usd,
-        )
-
-    def test_v2_liquidity_is_idle_plus_adapter_supply_capped_by_market_cash(self) -> None:
-        # Market cash is the bottleneck.
-        self.assertEqual(self._v2_vault(1_000, self._market(90_000, 2_000)).liquidity_usd, 3_000)
-        # The vault's own position in the liquidity market is the bottleneck.
-        self.assertEqual(self._v2_vault(0, self._market(4_000, 1_000_000)).liquidity_usd, 4_000)
-        # No liquidity adapter: only idle assets.
-        self.assertEqual(self._v2_vault(700).liquidity_usd, 700)
-
-    def test_v2_low_liquidity_threshold_is_two_percent(self) -> None:
-        with patch("protocols.morpho.markets_v2.send_alert") as send:
-            check_low_liquidity(self._v2_vault(0, self._market(90_000, 2_000)))
-            send.assert_not_called()
-            check_low_liquidity(self._v2_vault(0, self._market(90_000, 1_999)))
-            send.assert_called_once()
-
-    def test_v2_low_liquidity_alerts_on_adapter_position_despite_ample_market_cash(self) -> None:
-        # The adapter can only pull its own 1% position even though the market holds
-        # 100x the vault in free cash; market cash alone must not suppress the alert.
-        with patch("protocols.morpho.markets_v2.send_alert") as send:
-            check_low_liquidity(self._v2_vault(0, self._market(1_000, 1_000_000)))
-
-        send.assert_called_once()
-        self.assertIn("$1,000.00 (1.0% of $100,000.00)", send.call_args.args[0].message)
-
-    def test_v2_low_liquidity_alert_names_liquidity_adapter_market(self) -> None:
-        vault = self._v2_vault(1_000, self._market(90_000, 900))
-
-        with patch("protocols.morpho.markets_v2.send_alert") as send:
-            check_low_liquidity(vault)
-
-        message = send.call_args.args[0].message
-        self.assertIn("$1,900.00 (1.9% of $100,000.00)", message)
-        self.assertIn("Min threshold: 2.0%", message)
-        self.assertIn("Idle: $1,000.00 | via liquidity adapter: $900.00", message)
-        self.assertIn(f"https://etherscan.io/address/{self.ADAPTER}", message)
-        self.assertIn("[WETH/USDC](url): vault supply $90,000.00, market cash $900.00 (98.0% utilized)", message)
-
-    def test_v2_low_liquidity_alert_flags_missing_liquidity_adapter(self) -> None:
-        with patch("protocols.morpho.markets_v2.send_alert") as send:
-            check_low_liquidity(self._v2_vault(1_000))
-
-        self.assertIn("No liquidity adapter set", send.call_args.args[0].message)
-
-    def test_analyze_v2_vault_runs_low_liquidity_check(self) -> None:
-        vault = self._v2_vault(0, self._market(90_000, 1_000))
-
-        with (
-            patch("protocols.morpho.markets_v2.score_market_allocations", return_value=[]),
-            patch("protocols.morpho.markets_v2.send_alert") as send,
-        ):
-            analyze_v2_vault(vault, {})
-
-        send.assert_called_once()
-
-    @staticmethod
-    def _liquidity_item(adapter_address: str, market_id: str) -> dict[str, Any]:
-        return {
-            "liquidityAdapter": {"address": adapter_address},
-            "liquidityData": {
-                "market": {
-                    "marketId": market_id,
-                    "loanAsset": {"symbol": "USDC"},
-                    "collateralAsset": {"symbol": "cbBTC"},
-                    "state": {"liquidityAssetsUsd": 1_234.5, "utilization": 0.9},
-                }
-            },
-            "adapters": {
-                "items": [
-                    {
-                        "address": adapter_address,
-                        "type": "MorphoMarketV1",
-                        "positions": {
-                            "items": [
-                                {"market": {"marketId": market_id.upper()}, "state": {"supplyAssetsUsd": 50_000}},
-                                {"market": {"marketId": "0x" + "ef" * 32}, "state": {"supplyAssetsUsd": 9_999}},
-                            ]
-                        },
-                    }
-                ]
-            },
-        }
-
-    def test_parse_liquidity_market_uses_active_adapter_position(self) -> None:
-        market_id = "0x" + "cd" * 32
-        item = self._liquidity_item(self.ADAPTER, market_id)
-
-        market = _parse_liquidity_market(item, "Example", Chain.MAINNET)
-
-        assert market is not None
-        self.assertTrue(market.label.startswith("[cbBTC/USDC]("))
-        self.assertIn(market_id, market.label)
-        self.assertEqual(market.available_usd, 1_234.5)
-        self.assertEqual(market.vault_supply_usd, 50_000)
-        self.assertEqual(market.withdrawable_usd, 1_234.5)
-
-    def test_parse_liquidity_market_without_adapter_returns_none(self) -> None:
-        self.assertIsNone(_parse_liquidity_market({"liquidityAdapter": None}, "Example", Chain.MAINNET))
-
-    def test_parse_liquidity_market_fails_on_unresolvable_adapter(self) -> None:
-        item = self._liquidity_item(self.ADAPTER, "0x" + "cd" * 32)
-        unknown_market = {**item, "liquidityData": None}
-        missing_adapter = {**item, "adapters": {"items": []}}
-
-        for broken in (unknown_market, missing_adapter):
-            with self.assertRaises(MorphoV2MonitoringError):
-                _parse_liquidity_market(broken, "Example", Chain.MAINNET)
-
-    def test_zero_asset_group_is_retained_for_collateral_risk_check(self) -> None:
-        vault_address = "0x" + "77" * 20
-        asset_address = "0x" + "88" * 20
-        v1_vaults = [
-            {
-                "__typename": "Vault",
-                "address": vault_address,
-                "name": "Yearn OG WBTC",
-                "chain": {"id": Chain.KATANA.chain_id},
-                "asset": {"address": asset_address, "symbol": "vbWBTC"},
-                "state": {"totalAssetsUsd": 0},
-                "liquidity": {"usd": 0},
-            }
-        ]
-        vault_config = VaultConfig("Yearn OG WBTC", vault_address, 1, asset_address)
-
-        with patch.dict("protocols.morpho.config.VAULTS_V1_BY_CHAIN", {Chain.KATANA: (vault_config,)}):
-            groups = get_yv_collateral_liquidity_by_asset(Chain.KATANA, v1_vaults, [])
-        wbtc_group = groups[asset_address]
-
-        self.assertEqual(wbtc_group.combined_total_assets, 0)
-        self.assertEqual(wbtc_group.combined_liquidity, 0)
+            markets_v2.score_market_allocations(vault, configs, {})
+            self.assertEqual(len(_messages(send)), 2)
+            send.reset_mock()
+            markets_v2.score_market_allocations(vault, configs, {MARKET_A: BadDebt(1, 100)})
+            self.assertEqual(len(_messages(send)), 3)
 
 
 class TestMorphoRiskLookup(unittest.TestCase):

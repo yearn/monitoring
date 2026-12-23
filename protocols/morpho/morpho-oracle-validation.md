@@ -7,7 +7,7 @@ Use this when adding or checking a row in `morpho/markets.py`: resolve the **ora
 - **Market `marketId`**: 66-char hex `0x…` from the Morpho app URL path, e.g.  
   `https://app.morpho.org/ethereum/market/0x94b823e6bd8ea533b4e33fbc307faea0b307301bc48763acc4d4aa4def7636cd/weth-usdc` →  
   `marketId = 0x94b823e6bd8ea533b4e33fbc307faea0b307301bc48763acc4d4aa4def7636cd`
-- **Chain `chainId`** for the GraphQL query (must match the network in the URL):
+- **Chain `chainId`** for the API request (must match the network in the URL):
 
 | Network   | `chainId` |
 |-----------|-----------|
@@ -20,25 +20,20 @@ Use this when adding or checking a row in `morpho/markets.py`: resolve the **ora
 - **RPC URL** for that chain (public node is fine for read-only calls).
 - `cast` from [Foundry](https://book.getfoundry.sh/) (or any Web3 client that can call view functions).
 
-## 2. Fetch market + oracle from Morpho GraphQL
+## 2. Fetch market + oracle from the Morpho Read API
 
-Endpoint: `POST https://api.morpho.org/graphql` with `Content-Type: application/json`.
-
-Minimal query (inline `marketId` and `chainId`):
-
-```json
-{
-  "query": "{ marketById(marketId: \"0xYOUR_MARKET_ID\", chainId: 1) { loanAsset { symbol address } collateralAsset { symbol address } lltv oracle { address } } }"
-}
+```bash
+curl -s https://api.morpho.org/v0/blue/markets/1:0xYOUR_MARKET_ID   # chainId:marketId
+curl -s https://api.morpho.org/v0/tokens/1:0xTOKEN_ADDRESS          # symbol and decimals
 ```
 
 Check:
 
-- **`collateralAsset` / `loanAsset`**: match the pair you expect.
-- **`lltv`**: `int(lltv) / 1e18` for human-readable LLTV (e.g. `860000000000000000` → 86%).
-- **`oracle.address`**: address to read on-chain in the next step.
+- **`collateral_token` / `loan_token`**: addresses of the pair you expect. Idle markets have the zero address as collateral.
+- **`lltv_wad`**: `int(lltv_wad) / 1e18` for human-readable LLTV (e.g. `860000000000000000` → 86%).
+- **`oracle_address`**: address to read on-chain in the next step.
 
-If the API returns `null`, the `marketId` or `chainId` is wrong.
+If the API returns 404, the `marketId` or `chainId` is wrong.
 
 ## 3. On-chain: `MorphoChainlinkOracleV2` (most common)
 
@@ -46,7 +41,7 @@ Most Morpho oracles on this repo expose the same layout. Read each address; `0x0
 
 ```bash
 RPC=https://ethereum.publicnode.com   # or your chain’s RPC
-O=0x0F948CBa8231Db7898ef36A4212581Ad7b1B4580   # oracle.address from API
+O=0x0F948CBa8231Db7898ef36A4212581Ad7b1B4580   # oracle_address from the API
 
 for sig in BASE_VAULT QUOTE_VAULT BASE_FEED_1 BASE_FEED_2 QUOTE_FEED_1 QUOTE_FEED_2; do
   raw=$(cast call "$O" "${sig}()(address)" --rpc-url "$RPC" | tail -1)
@@ -143,41 +138,32 @@ If `cast` reverts on `BASE_FEED_1()(address)"`, the contract may be a different 
 
 ## 6. Validate against `markets.py`
 
-- **LLTV** in the comment matches `int(lltv)/1e18` from the API.
+- **LLTV** in the comment matches `int(lltv_wad)/1e18` from the API.
 - **Asset symbols** match the API (collateral vs loan order in comments: `COLLATERAL/LOAN`).
 - **Oracle description** matches what you read: feed names from `description()`, vaults named explicitly, and note when a stable feed is missing but implied.
 
-## 7. Quick copy-paste (Python + GraphQL)
+## 7. Quick copy-paste (Python)
 
 ```python
 import json, urllib.request
 
 
+def fetch(path: str) -> dict:
+    with urllib.request.urlopen(f"https://api.morpho.org/v0/{path}", timeout=30) as r:
+        return json.loads(r.read())["data"]
+
+
 def market_by_id(market_id: str, chain_id: int) -> dict:
-    body = {
-        "query": (
-            '{ marketById(marketId: "%s", chainId: %d) '
-            "{ loanAsset { symbol address } collateralAsset { symbol address } lltv oracle { address } } }"
-        )
-        % (market_id, chain_id)
-    }
-    req = urllib.request.Request(
-        "https://api.morpho.org/graphql",
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=30) as r:
-        data = json.loads(r.read())
-    if "errors" in data:
-        raise RuntimeError(data["errors"])
-    return data["data"]["marketById"]
+    market = fetch(f"blue/markets/{chain_id}:{market_id}")
+    for side in ("loan_token", "collateral_token"):
+        market[f"{side}_symbol"] = fetch(f"tokens/{chain_id}:{market[side]}")["symbol"]
+    return market
 ```
 
 ## References
 
 - Morpho app (markets): `https://app.morpho.org`
-- GraphQL: `https://api.morpho.org/graphql`
-- Local schema snapshot: `morpho/morpho_ql_schema.txt` (oracle union types include `MorphoChainlinkOracleData` / `MorphoChainlinkOracleV2Data`).
+- Read API: [docs.morpho.org/api](https://docs.morpho.org/api/)
 - Chainlink: [Price Feed Contract Addresses](https://docs.chain.link/data-feeds/price-feeds/addresses), [data.chain.link](https://data.chain.link), [Using Data Feeds](https://docs.chain.link/data-feeds/using-data-feeds).
 - RedStone: [docs.redstone.finance](https://docs.redstone.finance/), [app.redstone.finance](https://app.redstone.finance/).
 - Chronicle: [Chronicle Oracles dashboard](https://chroniclelabs.org/dashboard/oracles), [Chronicle Protocol](https://chroniclelabs.org/).

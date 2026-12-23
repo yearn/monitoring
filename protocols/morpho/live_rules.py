@@ -31,19 +31,15 @@ from web3 import Web3
 
 from protocols.morpho import governance, governance_v2
 from protocols.morpho._alerts import VaultAlert, VaultDiff
-from protocols.morpho._shared import ABI_VAULT_V1, ABI_VAULT_V2
+from protocols.morpho._shared import ABI_ADAPTER, ABI_VAULT_V1, ABI_VAULT_V2
 from protocols.morpho.config import VAULTS_V1_BY_CHAIN, VAULTS_V2_BY_CHAIN, VaultConfig
 from protocols.morpho.governance_v2 import PendingConfig, V2GovernanceSnapshot
 from protocols.morpho.v2_decoders import selector_function_name
-from utils.abi import load_abi
 from utils.chains import Chain
 from utils.erc20_metadata import fetch_erc20_metadata
 from utils.logger import get_logger
 
 logger = get_logger("morpho.live_rules")
-
-# Any V2 adapter exposes realAssets(); this ABI carries it.
-ABI_ADAPTER = load_abi("protocols/morpho/abi/morpho_vault_v1_adapter.json")
 
 V1_MARKET_EVENTS = frozenset({"SubmitCap", "SubmitMarketRemoval"})
 RESOLUTION_EVENTS = frozenset({"Accept"})
@@ -189,7 +185,7 @@ def evaluate_v1(client: Any, chain: Chain, vault: VaultConfig, events: list[Gove
 def load_v2_snapshot(client: Any, chain: Chain, vault: VaultConfig, block: int) -> V2GovernanceSnapshot:
     """Read the parts of a V2 vault's governance snapshot the live rules need, on-chain.
 
-    The Morpho API lags the chain, so the daily job's GraphQL snapshot cannot be
+    The Morpho API lags the chain, so the daily job's snapshot cannot be
     used for a seconds-old event. Sentinels and allocators are mappings (not
     enumerable on-chain) and are not needed: no indexed event changes them.
     """

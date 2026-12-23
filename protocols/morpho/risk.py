@@ -299,6 +299,10 @@ LIQUIDITY_THRESHOLD = 0.02
 # market, so it cannot walk the whole withdraw queue like V1.
 V2_LIQUIDITY_THRESHOLD = 0.02
 MIN_VAULT_ASSETS_USD = 10_000
+# Bad debt is only calculated for markets where a vault's own position is worth at
+# least this much, since each market costs API requests. The vault cannot lose more
+# than its position, whatever the size of the market.
+MIN_BAD_DEBT_POSITION_USD = 100
 
 
 def get_market_allocation_threshold(market_risk_level: int, vault_risk_level: int) -> float:
@@ -336,12 +340,15 @@ def assess_exposure(
     market_risk_level: int,
     vault_risk_level: int,
     *,
-    bad_debt_usd: float = 0,
-    borrow_assets_usd: float = 0,
+    bad_debt: float = 0,
+    borrow_assets: float = 0,
 ) -> ExposureAssessment:
-    """Apply common allocation, weighted-risk, and bad-debt policy."""
+    """Apply common allocation, weighted-risk, and bad-debt policy.
+
+    ``bad_debt`` and ``borrow_assets`` only need to share a unit.
+    """
     allocation_ratio = min(max(allocation_ratio, 0), 1.0)
-    bad_debt_ratio = calculate_bad_debt_ratio(bad_debt_usd, borrow_assets_usd)
+    bad_debt_ratio = calculate_bad_debt_ratio(bad_debt, borrow_assets)
     return ExposureAssessment(
         allocation_ratio=allocation_ratio,
         market_risk_level=market_risk_level,
@@ -351,14 +358,14 @@ def assess_exposure(
     )
 
 
-def calculate_bad_debt_ratio(bad_debt_usd: float, borrow_assets_usd: float) -> float:
+def calculate_bad_debt_ratio(bad_debt: float, borrow_assets: float) -> float:
     """Return bad debt as a share of borrowed assets, or zero without borrows."""
-    return bad_debt_usd / borrow_assets_usd if borrow_assets_usd > 0 else 0
+    return bad_debt / borrow_assets if borrow_assets > 0 else 0
 
 
-def is_bad_debt_excessive(bad_debt_usd: float, borrow_assets_usd: float) -> bool:
+def is_bad_debt_excessive(bad_debt: float, borrow_assets: float) -> bool:
     """Return whether a market exceeds the common bad-debt alert threshold."""
-    return calculate_bad_debt_ratio(bad_debt_usd, borrow_assets_usd) > BAD_DEBT_RATIO
+    return calculate_bad_debt_ratio(bad_debt, borrow_assets) > BAD_DEBT_RATIO
 
 
 def is_low_liquidity(

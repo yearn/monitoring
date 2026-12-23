@@ -17,15 +17,15 @@ The script checks if there are any new values pending in the timelock for a give
 
 ### How to Add a New Vault
 
-Add a `VaultConfig` to `VAULTS_V1_BY_CHAIN` in [config.py](./config.py). Every configured V1 vault receives both market and governance monitoring. `governance.py` iterates every chain in that mapping, so a new chain needs no script change; a failure on one chain is logged and the remaining chains are still checked before the run fails.
+Add a `VaultConfig` to `VAULTS_V1_BY_CHAIN` in [config.py](./config.py). Every configured V1 vault receives both market and governance monitoring. `governance.py` iterates every chain in that mapping, so a new chain needs no script change; a failed check, vault, or chain is logged and everything else is still checked before the run fails. Markets that only have a pending cap are found through the Morpho API; if that read fails, the caps and removals of the vault's queued markets, its timelock, and its guardian are still checked on-chain.
 
-Monitored chains: Mainnet, Base, Katana, HyperEVM, and Robinhood Chain (V2 only). HyperEVM uses `PROVIDER_URL_HYPEREVM` when set; if no `PROVIDER_URL_HYPEREVM*` variable exists it falls back to the public `https://rpc.hyperliquid.xyz/evm` (`PUBLIC_RPC_URLS` in [utils/chains.py](../../utils/chains.py)). Robinhood Chain likewise falls back to its official `https://rpc.mainnet.chain.robinhood.com`, used by the V2 adapter timelock reads. RPC requests time out after 60 seconds so a stalled public endpoint cannot hang the daily profile.
+Monitored chains: Mainnet, Base, Katana, HyperEVM, and Robinhood Chain (V2 only). HyperEVM uses `PROVIDER_URL_HYPEREVM` when set; if no `PROVIDER_URL_HYPEREVM*` variable exists it falls back to the public `https://rpc.hyperliquid.xyz/evm` (`PUBLIC_RPC_URLS` in [utils/chains.py](../../utils/chains.py)). Robinhood Chain likewise falls back to its official `https://rpc.mainnet.chain.robinhood.com`, used by the V2 oracle price and adapter timelock reads. RPC requests time out after 60 seconds so a stalled public endpoint cannot hang the daily profile.
 
 ## Vaults & Markets
 
 Morpho Vaults consist of multiple markets, each defining key parameters such as LTV, interest rate models, and oracle data.
 
-Market monitoring is configured through [config.py](./config.py), while shared market and liquidity policy lives in [risk.py](./risk.py). Vaults with TVL below `MIN_VAULT_ASSETS_USD` ($10k) are skipped. The script fetches all markets for each vault and checks the following metrics:
+Market monitoring is configured through [config.py](./config.py), while shared market and liquidity policy lives in [risk.py](./risk.py). Vaults with TVL below `MIN_VAULT_ASSETS_USD` ($10k) are skipped. The script fetches all markets for each vault from the [Morpho Read API](#morpho-read-api) and checks the following metrics:
 
 - **Bad Debt Ratio:** If the bad debt ratio exceeds 0.5% of total borrowed assets, a Telegram message is sent.
 - **Vault Risk Level:** If the computed risk level of a vault exceeds its maximum threshold, a Telegram message is sent.
@@ -39,7 +39,7 @@ The overall risk level of a Morpho Vault is determined by the risk levels of its
 
 ### Oracle validation
 
-When adding or checking market rows in [risk.py](./risk.py), use [morpho-oracle-validation.md](./morpho-oracle-validation.md): resolve `marketId` and `oracle.address` via the Morpho GraphQL API, validate feeds on-chain (typically `MorphoChainlinkOracleV2` getters and `description()`), then classify feeds (Chainlink, RedStone, Chronicle, API3, or unknown) using on-chain hints plus official listings — [Chainlink](https://docs.chain.link/data-feeds/price-feeds/addresses) / [data.chain.link](https://data.chain.link), [RedStone](https://docs.redstone.finance/), [Chronicle Oracles](https://chroniclelabs.org/dashboard/oracles), [Api3 Market](https://market.api3.org/) (see §4 in that doc).
+When adding or checking market rows in [risk.py](./risk.py), use [morpho-oracle-validation.md](./morpho-oracle-validation.md): resolve the market's oracle address via the Morpho Read API, validate feeds on-chain (typically `MorphoChainlinkOracleV2` getters and `description()`), then classify feeds (Chainlink, RedStone, Chronicle, API3, or unknown) using on-chain hints plus official listings — [Chainlink](https://docs.chain.link/data-feeds/price-feeds/addresses) / [data.chain.link](https://data.chain.link), [RedStone](https://docs.redstone.finance/), [Chronicle Oracles](https://chroniclelabs.org/dashboard/oracles), [Api3 Market](https://market.api3.org/) (see §4 in that doc).
 
 ### How to Add a New Vault
 
@@ -49,7 +49,18 @@ To monitor a new Morpho vault, add a `VaultConfig` to `VAULTS_V1_BY_CHAIN` or `V
 
 ### Bad Debt
 
-Bad debt is fetched from the Morpho GraphQL API. Each market is checked for bad debt; if any market exhibits bad debt, a Telegram message is sent. The script runs hourly via the [monitoring runner](../../automation/jobs.yaml). The monitoring logic is implemented in [markets.py](./markets.py).
+The API does not report bad debt, so [`_positions.py`](./_positions.py) calculates it for both vault generations from every borrower's debt and collateral, at the price the market's oracle returns on-chain now:
+
+```math
+\text{Bad debt} = \sum_{\text{borrowers}} \max\left(0,\ \text{borrow} - \frac{\text{collateral} \times \text{price()}}{10^{36}}\right)
+```
+
+An alert is sent when it exceeds 0.5% of the market's borrowed assets (`BAD_DEBT_RATIO`). The check runs hourly.
+
+- **Oracle prices only.** Collateral is worth what the oracle says. A depeg that the oracle does not reflect does not show up as bad debt.
+- **Early stop.** Positions come largest first. Reading stops once the bad debt found plus all debt not read yet cannot exceed 0.5%. When the threshold is crossed every position is read, so an alert shows the full amount. If a read fails after that, the alert still goes out with what was found, as "at least".
+- **Dust.** Markets where the vault's own position is below `MIN_BAD_DEBT_POSITION_USD` ($100) are skipped for bad debt only; their allocation and risk are still checked.
+- **Unknown is not zero.** An oracle that reverts, positions that do not add up to the market's debt, or a failed request is recorded for that market, and the run fails after the other checks.
 
 ### Liquidity
 
@@ -57,11 +68,11 @@ The standard check alerts when immediately withdrawable vault liquidity falls be
 
 **V2 liquidity adapter check.** A Vault V2 serves withdrawals only from idle assets plus its single **liquidity adapter**: `withdraw` deallocates from the adapter's market (`liquidityData`), not from every allocation. `markets_v2.py` therefore:
 
-1. Fetches the vault's active `liquidityAdapter` and its market (`liquidityData`).
+1. Fetches the vault's active `liquidity_adapter` and its market (`liquidity_data`).
 2. Takes the vault's position in that market from the adapter's positions and caps it by the market's free cash: `idle + min(adapter supply, market cash)`.
 3. Alerts when that is below 2% of vault total assets.
 
-This applies to every monitored V2 vault, including YV-collateral strategy vaults (which additionally get the coverage check below). The computed value matches the API's `liquidityUsd` and on-chain reads. Alerts show the idle/adapter split, the adapter, and the liquidity market's vault supply, cash and utilization. A vault with no liquidity adapter can only pay out idle assets. An adapter whose market or positions cannot be resolved fails the run instead of being treated as zero liquidity.
+This applies to every monitored V2 vault, including YV-collateral strategy vaults (which additionally get the coverage check below). Alerts show the idle/adapter split, the adapter, and the liquidity market's vault supply, cash and utilization. A vault with no liquidity adapter can only pay out idle assets. An adapter whose market or positions cannot be resolved fails the run instead of being treated as zero liquidity.
 
 V1 YV-collateral strategy vaults use the market-aware coverage check below instead of the standard percentage threshold.
 
@@ -81,11 +92,11 @@ Each watched collateral asset must have at least one configured V1 or V2 strateg
 **Logic:** For each Yearn collateral vault (e.g., `yvvbETH` on Katana), the system:
 
 1. Queries configured direct Yearn vault collateral markets such as `yvvbUSDC/vbUSDT` independently of vault allocations, so a v1 allocation removal cannot disable the check
-2. Fetches Morpho collateral-at-risk data at the configured adverse price shock and sums it per collateral vault
-3. Reads `maxRedeem(Morpho Blue)` on the collateral vault, which counts the vault's own idle plus what its strategies can release, and values the shares at the market's collateral price
+2. Reads every borrow position and the market's oracle price, and sums the collateral of positions that would exceed the LLTV after the configured adverse price shock, per collateral vault
+3. Reads `maxRedeem(Morpho Blue)` on the collateral vault, which counts the vault's own idle plus what its strategies can release, and values the shares at the market's oracle price
 4. Sends alerts only if redeemable collateral is below total collateral at risk plus buffer
 
-**Fallback:** if the on-chain read fails, the check uses the combined withdrawable liquidity of the configured v1 and v2 strategy vaults with the same underlying asset, and the alert says so. This misses the collateral vault's own idle and other strategies, so it can understate liquidity. Shared Morpho market liquidity is capped once per market. The V1 calculation reads the contributing vaults' withdrawal queues on-chain in one batch per chain, at the block reported by the API (capped at the RPC head). If that read fails, it counts every collateral allocation instead. V2 uses the API's `liquidityUsd` value (idle assets plus the selected liquidity adapter) and excludes force-deallocatable liquidity.
+**Fallback:** if the on-chain read fails, the check uses the combined withdrawable liquidity of the configured v1 and v2 strategy vaults with the same underlying asset, and the alert says so. This misses the collateral vault's own idle and other strategies, so it can understate liquidity. Shared Morpho market liquidity is capped once per market. A V1 vault counts only allocations in its withdrawal queue. A V2 vault counts idle assets plus its liquidity adapter, not force-deallocatable liquidity. If any of these vaults cannot be read the check fails instead of alerting on a partial sum.
 
 **Routing:** unwind liquidity alerts go to the internal curation chat (`TELEGRAM_CHAT_ID_CURATION`), not the public morpho group — the fix is a curation decision (rebalance the vaults, adjust market caps). If that chat id is unset they fall back to the morpho group. Every other morpho alert is unaffected.
 
@@ -156,9 +167,9 @@ If any market's allocation exceeds its adjusted threshold, an alert is triggered
 
 Morpho's [Vault V2](https://github.com/morpho-org/vault-v2) replaces the v1 single-vault timelock with a **per-function timelock** keyed by arbitrary calldata, plus a richer adapter system. Yearn-curated v2 vaults are monitored separately:
 
-- [`governance_v2.py`](./governance_v2.py) — daily, pulls vault roles, adapters, and pending submission hashes from Morpho GraphQL. It recovers the original calldata from the vault's `Submit` logs in batched transaction receipts and checks `executableAt(data)` on-chain before diffing. If that RPC read fails, the vault's pending-operation diff is skipped so cached operations are not reported as resolved, the other diffs still run, and the job then fails. Alerts on new, executed, or revoked operations and changes to owners, curators, sentinels, allocators, and adapters.
-- [`markets_v2.py`](./markets_v2.py) — hourly, GraphQL-only (no RPC): one `vaultV2s` query loads TVL, liquidity, and `MorphoMarketV1` adapter positions for every configured vault, then one `markets` query per chain loads state/bad debt. Applies the shared [risk.py](./risk.py) policy using each position's `supplyAssetsUsd`, and checks withdrawable liquidity (idle plus the vault's position in the liquidity adapter's market, capped by market cash) against the 2% V2 threshold for every vault, including YV-collateral ones, which `markets.py` also covers with the combined collateral-at-risk check. Non-`MorphoMarketV1` adapters fail the run (configured vaults are market-adapter only). An alert that Telegram does not accept does not stop the vault's other checks: the remaining alerts still go out, and the vault is then reported as failed so the run's crash notice names the undelivered alert.
-- [`adapter_timelocks_v2.py`](./adapter_timelocks_v2.py) — run by `governance_v2.py`, reads each `MorphoMarketV1AdapterV2`'s own timelock on-chain with batched `eth_call`s (no `eth_getLogs`), since the Morpho GraphQL API has no adapter-level timelock data. A pending `burnShares(marketId)` writes off the adapter's supply in that market (the V2 analogue of a V1 market removal): `executableAt(burnShares(marketId))` is read for every held market → HIGH with the amount at risk (stored shares at Morpho Blue market totals, never the IRM, which may revert); a burn on a market with no shares is LOW. A drop in `timelock(burnShares)` → MEDIUM. A failed RPC read still lets the GraphQL diff run, then fails the job.
+- [`governance_v2.py`](./governance_v2.py) — daily, pulls vault roles, adapters, and pending submission hashes from the Morpho Read API. It recovers the original calldata from the vault's `Submit` logs in batched transaction receipts and checks `executableAt(data)` on-chain before diffing. If that RPC read fails, the vault's pending-operation diff is skipped so cached operations are not reported as resolved, the other diffs still run, and the job then fails. Alerts on new, executed, or revoked operations and changes to owners, curators, sentinels, allocators, and adapters. A role or list that cannot be read is left out of the diff with its cached value kept, and pending operations are not diffed while adapter assets are unknown (the API returned none and `realAssets()` failed on-chain), because removing a funded adapter would look routine.
+- [`markets_v2.py`](./markets_v2.py) — hourly: loads TVL, idle assets, the liquidity adapter, and adapter positions of every configured vault, then the configuration, state, and [bad debt](#bad-debt) of each market once per run. Applies the shared [risk.py](./risk.py) policy using each position's accrued supply (`expected_supply_assets`), and checks withdrawable liquidity (idle plus the vault's position in the liquidity adapter's market, capped by market cash) against the 2% V2 threshold for every vault, including YV-collateral ones, which `markets.py` also covers with the combined collateral-at-risk check. Adapters other than `morpho_market_v1` and `morpho_market_v1_v2` fail the vault's checks (configured vaults are market-adapter only). An alert that Telegram does not accept does not stop the vault's other checks: the remaining alerts still go out, and the vault is then reported as failed so the run's crash notice names the undelivered alert.
+- [`adapter_timelocks_v2.py`](./adapter_timelocks_v2.py) — run by `governance_v2.py`, reads each `MorphoMarketV1AdapterV2`'s own timelock on-chain with batched `eth_call`s (no `eth_getLogs`), since the Morpho API has no adapter-level timelock data. A pending `burnShares(marketId)` writes off the adapter's supply in that market (the V2 analogue of a V1 market removal): `executableAt(burnShares(marketId))` is read for every held market → HIGH with the amount at risk (stored shares at Morpho Blue market totals, never the IRM, which may revert); a burn on a market with no shares is LOW. A drop in `timelock(burnShares)` → MEDIUM. A failed RPC read still lets the snapshot diff run, then fails the job.
   - **TODO:** a burn submitted with non-canonical calldata (canonical + trailing bytes; Solidity ignores them, but `executableAt` is keyed by the exact bytes) is not detected. It needs the adapter's `Submit` events, which the Morpho API does not expose.
 - [`v2_decoders.py`](./v2_decoders.py) — selector→signature map and decoders for every v2 timelocked function (and the three `idData` tag prefixes used by `increaseAbsoluteCap`/`increaseRelativeCap`). Absolute caps are denominated in the *vault's* asset whatever id they are keyed by, so the decoder takes the vault's asset decimals/symbol; `type(uint128).max` renders as `unlimited`.
 
@@ -187,7 +198,7 @@ To add a new v2 vault, append a row to the chain's list and pick a risk tier (1�
 
 A V2 vault that allocates only through a `MetaMorpho` adapter into a V1 vault (e.g. OUSD V2 on HyperEVM) sets `monitor_markets=False`: `governance_v2.py` still watches it, while `markets_v2.py` skips it because the wrapped V1 vault must be in `VAULTS_V1_BY_CHAIN`, where its markets are checked.
 
-V2 monitoring needs no RPC, so a new chain only needs a `Chain` entry with its explorer URL in [utils/chains.py](../../utils/chains.py) and, if Morpho's URL slug differs from the enum name (e.g. `robinhood-chain`), a case in `get_chain_name` in [_shared.py](./_shared.py).
+V2 monitoring reads market oracles, pending submissions, and adapter timelocks on-chain, so a new chain needs a `Chain` entry with its explorer URL in [utils/chains.py](../../utils/chains.py), an RPC (`PROVIDER_URL_*` or a public default), and, if Morpho's URL slug differs from the enum name (e.g. `robinhood-chain`), a case in `get_chain_name` in [_shared.py](./_shared.py).
 
 ### Cache
 
@@ -197,7 +208,7 @@ Both scripts share `MORPHO_FILENAME` (default `cache-id.txt`). New key types add
 | --- | --- | --- | --- |
 | `v2_pending` | `keccak(data)` | `validAt` ts, `-1`, or `0` | Pending timelock operation: pending / executed / revoked |
 | `v2_pending_function` | `keccak(data)` | function name | Human-readable operation name used when a pending operation later executes or is revoked |
-| `v2_pending_index` | `pending_keys` | comma-joined `keccak(data)` | Reverse index used to detect operations that disappeared from `pendingConfigs` |
+| `v2_pending_index` | `pending_keys` | comma-joined `keccak(data)` | Reverse index used to detect operations that are no longer pending |
 | `v2_role` | `owner` / `curator` | lowercase address | Last-known instant-role address |
 | `v2_set` | `sentinels` / `allocators` / `adapters` | comma-joined lowercase addresses | Last-known role set |
 
@@ -247,7 +258,7 @@ Before enabling the stream, run the deployment preflight against the monitoring 
 
 ### Limitations
 
-`MorphoMarketV1AdapterV2` has its own internal timelock system (`setSkimRecipient`, `burnShares`, `increaseTimelock`, etc.). The Morpho GraphQL API does **not** expose adapter-internal pending operations, and replaying `Submit` events on each adapter would reintroduce the RPC cost we're explicitly avoiding. Phase-2 candidate.
+`MorphoMarketV1AdapterV2` has its own internal timelock system (`setSkimRecipient`, `burnShares`, `increaseTimelock`, etc.). The Morpho API does **not** expose adapter-internal pending operations, and replaying `Submit` events on each adapter would reintroduce the RPC cost we're explicitly avoiding. Phase-2 candidate.
 
 ### How to run locally
 
@@ -260,8 +271,19 @@ python protocols/morpho/governance_v2.py
 
 Set `MORPHO_FILENAME=/tmp/morpho-cache.txt` to use an isolated cache while testing.
 
-## API Docs
+## Morpho Read API
 
-Use introspection at the [Morpho GraphQL endpoint](https://api.morpho.org/graphql) for the current schema. The checked-in [schema snapshot](./morpho_ql_schema.txt) predates the December 2, 2026 field removals. Morpho plans to retire GraphQL on January 29, 2027. See the [API changelog](https://docs.morpho.org/developers/api/changelog/).
+All monitors read [`https://api.morpho.org`](https://docs.morpho.org/api/) through [`_read_api.py`](./_read_api.py). It replaces the GraphQL API, which Morpho shuts down on January 31, 2027 ([#537](https://github.com/yearn/monitoring/issues/537), [API changelog](https://docs.morpho.org/developers/api/changelog/)).
+
+| Module | Reads |
+|---|---|
+| [`_read_api.py`](./_read_api.py) | Requests, pagination, retries, and the rate-limit guard |
+| [`_market_data.py`](./_market_data.py) | Tokens, prices, market configuration and state |
+| [`_vault_data.py`](./_vault_data.py) | V1 and V2 vault state, allocations, and adapters |
+| [`_positions.py`](./_positions.py) | Borrow positions and oracle prices: bad debt and collateral at risk |
+
+**Rate limit.** Morpho allows 750 requests per minute per IP, and blocks an IP for 7 days above 834 requests in 10 minutes. The two hourly jobs run back to back from one IP and used about 280 requests together in December 2026 (154 for `markets.py`, 126 for `markets_v2.py`); the daily jobs need about 100. Each process stops at 350 requests per 10 minutes. A 429 is never retried: all further requests are withheld until `Retry-After` has passed, and the run fails. Each job logs its request count, so check it when adding vaults or markets.
+
+**Unusable data raises.** A null, zero, or stale price, a missing field, an absent list, or an unknown adapter kind fails the check that needs it. Nothing is read as zero or as "no findings". The rest of the run continues, and the job fails at the end with every failure listed.
 
 For fetching a market oracle and validating it against RPC (including Chainlink, RedStone, Chronicle, and API3), see [morpho-oracle-validation.md](./morpho-oracle-validation.md).

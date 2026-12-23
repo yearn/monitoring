@@ -80,3 +80,9 @@ def _isolate_from_live_apis(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     from utils.proxy import clear_implementation_cache
 
     clear_implementation_cache()
+
+    # The Morpho Read API caches and its request budget last for one process.
+    from protocols.morpho import _market_data, _read_api
+
+    _market_data.reset_caches()
+    monkeypatch.setattr(_read_api, "guard", _read_api.RequestGuard())
