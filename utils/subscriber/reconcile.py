@@ -208,6 +208,8 @@ def _start_chain(
     span = config.max_block_span.get(chain_id, DEFAULT_MAX_BLOCK_SPAN)
     run.lower = result.from_block = max(-1, checkpoint.block_number - overlap)
     run.upper = min(head_block, checkpoint.block_number + span)
+    # A zero chunk budget fetches nothing and leaves the checkpoint where it is.
+    run.done = config.max_chunks_per_cycle <= 0
     return run
 
 

@@ -45,6 +45,29 @@ class ChainHead:
 # (query, variables) -> response payload. Injected so tests can stand in for Envio.
 GraphQLPost = Callable[[str, dict[str, Any]], dict[str, Any]]
 
+# 4xx statuses that reject the request whatever it asked for (credentials, throttling).
+# Their body is never read as an answer to the query.
+_REQUEST_REJECTED_STATUSES = frozenset({401, 403, 429})
+
+
+def graphql_error_answer(exc: BaseException | None) -> dict[str, Any] | None:
+    """Return the GraphQL error body of a 4xx response, or None when the request itself failed.
+
+    Some GraphQL servers report a rejected query with HTTP 400 and the usual
+    ``errors`` body. That is an answer to the query, not a failed request, so
+    callers get it as a payload and ``entity_rows`` raises ``EnvioResponseError``.
+    """
+    response = getattr(exc, "response", None)
+    if not isinstance(exc, requests.HTTPError) or response is None:
+        return None
+    if not 400 <= response.status_code < 500 or response.status_code in _REQUEST_REJECTED_STATUSES:
+        return None
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    return payload if isinstance(payload, dict) and payload.get("errors") else None
+
 
 def http_poster(url: str, timeout: int = 30) -> GraphQLPost:
     """Return a GraphQL POST function bound to ``url`` with retries on transient errors.
@@ -73,7 +96,22 @@ def http_poster(url: str, timeout: int = 30) -> GraphQLPost:
         except (requests.RequestException, ValueError) as exc:
             raise EnvioQueryError(f"GraphQL request failed: {exc}") from exc
 
-    return post
+    return _answering_graphql_errors(post)
+
+
+def _answering_graphql_errors(post: GraphQLPost) -> GraphQLPost:
+    """Wrap ``post`` so a 4xx answer that carries GraphQL errors comes back as a payload."""
+
+    def answering(query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return post(query, variables)
+        except EnvioQueryError as exc:
+            answer = graphql_error_answer(exc.__cause__)
+            if answer is None:
+                raise
+            return answer
+
+    return answering
 
 
 def entity_rows(payload: Any, field: str) -> list[dict[str, Any]]:

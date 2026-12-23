@@ -5,11 +5,14 @@ import sqlite3
 import threading
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
+import requests
 
 from protocols.timelock.event_stream import TIMELOCK_STREAM
 from tests.timelock_subscriber_fakes import OTHER_TIMELOCK, TIMELOCK, FakeEnvio, make_event
+from utils.subscriber import envio as envio_module
 from utils.subscriber.envio import (
     EnvioQueryError,
     EnvioResponseError,
@@ -18,6 +21,8 @@ from utils.subscriber.envio import (
     entity_rows,
     fetch_range,
     fetch_range_pages,
+    graphql_error_answer,
+    http_poster,
     range_query,
 )
 from utils.subscriber.inbox import SCHEMA_VERSION, SOURCE_HTTP, SOURCE_WS, EventInbox, event_fingerprint
@@ -319,6 +324,73 @@ def test_failed_chain_keeps_what_its_completed_chunks_found(inbox: EventInbox) -
     (mainnet,) = reconcile_all(post, inbox, {1: {TIMELOCK}}, config).chains
     assert mainnet.error is None and mainnet.caught_up
     assert len(_event_ids(inbox)) == 29
+
+
+def _http_error(status: int, body: object) -> requests.HTTPError:
+    """Return the error ``raise_for_status`` raises for a response with ``status`` and a JSON ``body``."""
+    response = requests.Response()
+    response.status_code = status
+    response._content = json.dumps(body).encode()
+    return requests.HTTPError(f"{status} Client Error", response=response)
+
+
+def test_http_400_with_graphql_errors_is_retried_chain_by_chain(inbox: EventInbox) -> None:
+    envio = FakeEnvio()
+    _seed(envio, inbox)
+    envio.add(make_event(1, 10), make_event(8453, 10))
+    envio.fail_chain[8453] = 1
+
+    def request(_method: str, _url: str, **kwargs: Any) -> Any:
+        # Envio's answer, with a GraphQL error sent as HTTP 400 the way some servers report it.
+        payload = envio.post(kwargs["json"]["query"], kwargs["json"]["variables"])
+        if payload.get("errors"):
+            raise _http_error(400, payload)
+        return type("Response", (), {"json": lambda self: payload})()
+
+    with patch.object(envio_module, "request_with_retry", side_effect=request):
+        report = reconcile_all(http_poster("https://envio.example/v1/graphql"), inbox, SCOPE, CONFIG)
+
+    errors = {c.chain_id: c.error for c in report.chains}
+    assert errors[1] is None and "chain 8453 down" in (errors[8453] or "")
+    assert _event_ids(inbox) == ["1_10_0"] and _checkpoint(inbox, 8453) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (429, {"errors": [{"message": "rate limited"}]}),
+        (401, {"errors": [{"message": "bad token"}]}),
+        (403, {"errors": [{"message": "forbidden"}]}),
+        (500, {"errors": [{"message": "server error"}]}),
+        (400, {"message": "bad request"}),
+        (400, "not an object"),
+    ],
+    ids=repr,
+)
+def test_other_http_errors_stay_failed_requests(status: int, body: object) -> None:
+    assert graphql_error_answer(_http_error(status, body)) is None
+    with patch.object(envio_module, "request_with_retry", side_effect=_http_error(status, body)):
+        with pytest.raises(EnvioQueryError, match="GraphQL request failed") as raised:
+            http_poster("https://envio.example/v1/graphql")("{ a }", {})
+    assert not isinstance(raised.value, EnvioResponseError)
+
+
+def test_connection_error_is_not_an_answer() -> None:
+    assert graphql_error_answer(requests.ConnectionError("down")) is None
+    assert graphql_error_answer(ValueError("not JSON")) is None
+
+
+def test_zero_chunk_budget_fetches_nothing(inbox: EventInbox) -> None:
+    envio = FakeEnvio()
+    _seed(envio, inbox)
+    envio.add(*(make_event(1, block) for block in range(2, 300)))
+    config = ReconcileConfig(page_size=500, max_chunks_per_cycle=0, overlap_blocks={1: 5}, max_block_span={1: 100})
+
+    (mainnet,) = reconcile_all(envio.post, inbox, {1: {TIMELOCK}}, config).chains
+
+    assert envio.range_requests == 0 and _event_ids(inbox) == []
+    assert _checkpoint(inbox, 1) == 1
+    assert mainnet.error is None and not mainnet.caught_up and mainnet.new == 0
 
 
 def test_metadata_outage_changes_nothing(inbox: EventInbox) -> None:
