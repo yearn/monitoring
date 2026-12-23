@@ -47,7 +47,7 @@ PROTOCOL = "infinifi"
 logger = get_logger(f"{PROTOCOL}.liquidity")
 
 COVERAGE_MIN = Decimal("0.08")
-TVL_CRITICAL_MIN = Decimal("0.03")
+COVERAGE_CRITICAL_MIN = Decimal("0.03")
 TVL_RATIO_MIN = Decimal("0.05")
 TVL_RATIO_DURATION_SECONDS = 7 * 24 * 60 * 60
 
@@ -218,19 +218,18 @@ def _coverage_message(snapshot: LiquidSnapshot, coverage: Decimal) -> str:
     )
 
 
-def _critical_message(snapshot: LiquidSnapshot) -> str:
-    ratio = snapshot.liquidity_usd / snapshot.tvl_usd if snapshot.tvl_usd > 0 else Decimal(0)
+def _critical_message(snapshot: LiquidSnapshot, coverage: Decimal) -> str:
     return (
         "🚨 *Infinifi Liquid Coverage Critical*\n\n"
-        f"Withdrawable liquidity is {usd(snapshot.liquidity_usd)} ({ratio:.2%} of TVL), "
-        f"below {TVL_CRITICAL_MIN:.0%} of TVL.\n"
+        f"Withdrawable liquidity is {coverage:.2%} of iUSD outside the locking and unwinding "
+        f"contracts, below {COVERAGE_CRITICAL_MIN:.0%}.\n"
+        f"Liquidity: {usd(snapshot.liquidity_usd)}\n"
         f"Free iUSD: {usd(snapshot.free_supply_usd)}\n"
         f"TVL: {usd(snapshot.tvl_usd)}\n"
         f"Block: {snapshot.block_number}\n"
         f"Farms: {address_link(FARM_REGISTRY)}"
         + _unreadable_line(snapshot)
-        + f"\n\nThe {COVERAGE_MIN:.0%} coverage alert has already fired or is firing with this one. "
-        "This is the collapse line."
+        + f"\n\nThis is the collapse line. It replaces the {COVERAGE_MIN:.0%} coverage alert while it lasts."
     )
 
 
@@ -293,7 +292,7 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
     """Alert when withdrawable liquidity fails either coverage line.
 
     The 8% free-iUSD line alerts once per breach and re-arms after recovery or
-    a monitoring gap. Liquidity below 3% of TVL sends a second CRITICAL alert,
+    a monitoring gap. Coverage below 3% of free iUSD sends a CRITICAL alert,
     including after the 8% alert has already latched. A skipped Telegram send
     leaves that latch open and retries with the same emergency id, so a failed
     delivery does not open a second withdrawal after the destination cooldown.
@@ -335,16 +334,13 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
             f"{snapshot.free_supply_usd:,.2f}",
         )
         breached = coverage < COVERAGE_MIN
-        critical = snapshot.tvl_usd > 0 and snapshot.liquidity_usd < snapshot.tvl_usd * TVL_CRITICAL_MIN
+        critical = coverage < COVERAGE_CRITICAL_MIN
         if critical:
-            if (
-                _raise_latched(
-                    _CRITICAL_KEY,
-                    _CRITICAL_DISPATCH_KEY,
-                    True,
-                    Alert(AlertSeverity.CRITICAL, _critical_message(snapshot), PROTOCOL),
-                )
-                and breached
+            if _raise_latched(
+                _CRITICAL_KEY,
+                _CRITICAL_DISPATCH_KEY,
+                True,
+                Alert(AlertSeverity.CRITICAL, _critical_message(snapshot, coverage), PROTOCOL),
             ):
                 write_last_value_with_timestamp_to_file(cache_filename, _COVERAGE_KEY, 1)
                 # The CRITICAL alert and its reminders cover this line too.

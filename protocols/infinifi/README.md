@@ -31,7 +31,7 @@ Live delivery begins at the Envio cutover. Scheduled state checks continue.
 | Area | What triggers an alert |
 | --- | --- |
 | Backing and price | iUSD backing below 0.999, iUSD oracle below $1, or any siUSD share-price drop. |
-| Liquidity and redemptions | Withdrawable liquidity falls below 8% of free iUSD (supply outside locks and unwinds), below 3% of TVL (CRITICAL), or below 5% of TVL for seven days. Unfunded redemptions exceed 80% of liquidity (any demand at zero liquidity), or the on-chain queue or funded claims are nonempty. A liquid farm whose asset is not USDC, USDT, DAI, or USDS and that still holds liquidity is excluded and named on the errors channel. Coverage and redemption pressure do not emergency-dispatch while that sum is only a lower bound. |
+| Liquidity and redemptions | Withdrawable liquidity falls below 8% (HIGH) or 3% (CRITICAL) of free iUSD (supply outside locks and unwinds), or below 5% of TVL for seven days. Unfunded redemptions exceed 80% of liquidity (any demand at zero liquidity), or the on-chain queue or funded claims are nonempty. A liquid farm whose asset is not USDC, USDT, DAI, or USDS and that still holds liquidity is excluded and named on the errors channel. Coverage and redemption pressure do not emergency-dispatch while that sum is only a lower bound. |
 | Junior cover | Four-week slashable junior falls below 20% of the RWA book (LOW, silent, no emergency dispatch). |
 | Supply and allocation | iUSD supply grows over 5%, an eligible farm's allocation moves over 30%, or a farm with zero previous allocation rises above 3% of TVL. |
 | Escrow and Outland | A funded escrow goes over 48 hours without an update, an Outland report is stale over 50 hours, or a watched escrow's book diverges from its issuer price. |
@@ -151,9 +151,9 @@ It compares cached `totalSupply` deltas and alerts when the increase is above:
 
 ## Cache Freshness
 
-Skipped share-price, 8% and 3%-of-TVL coverage, below-par oracle, backing, and redemption-pressure alerts retry with one emergency event ID, so a missed Telegram send does not open a second withdrawal after the destination cooldown. A skipped seven-day liquidity alert keeps its streak and retries on the next qualifying reading. It does not dispatch.
+Skipped share-price, 8% and 3% coverage, below-par oracle, backing, and redemption-pressure alerts retry with one emergency event ID, so a missed Telegram send does not open a second withdrawal after the destination cooldown. A skipped seven-day liquidity alert keeps its streak and retries on the next qualifying reading. It does not dispatch.
 
-Hourly delta baselines expire after 3 hours and initialize from the next valid observation. The 8% and 3%-of-TVL coverage breaches and the iUSD oracle breach re-arm after that same gap. The seven-day liquidity streak restarts when the latest reading is more than 3 hours old, so downtime does not count as time below 5% of TVL. The siUSD share-price baseline does not expire. A redemption-pressure breach clears after a successful on-chain reading within the limit.
+Hourly delta baselines expire after 3 hours and initialize from the next valid observation. The 8% and 3% coverage breaches and the iUSD oracle breach re-arm after that same gap. The seven-day liquidity streak restarts when the latest reading is more than 3 hours old, so downtime does not count as time below 5% of TVL. The siUSD share-price baseline does not expire. A redemption-pressure breach clears after a successful on-chain reading within the limit.
 
 While a breach lasts, HIGH alerts repeat every 24 hours and CRITICAL alerts every 6 hours. Reminders never trigger the emergency dispatch. Single unwinds and losses are one-time events and do not repeat.
 
@@ -164,7 +164,7 @@ HIGH and CRITICAL alerts trigger a signed webhook to
 for siUSD collateral, except where a check sets `dispatch=False`:
 
 - **8% liquid coverage** (HIGH) opens a PR with zeroed Morpho caps for review.
-- **Liquidity under 3% of TVL** (CRITICAL) dispatches as a CRITICAL alert, so it bypasses the HIGH cooldown. While it lasts, it replaces the 8% alert and its reminders.
+- **3% liquid coverage** (CRITICAL) dispatches as a CRITICAL alert, so it bypasses the HIGH cooldown. While it lasts, it replaces the 8% alert and its reminders.
 - **Backing per iUSD below 0.999** and **finalized iUSD oracle price below 1** (CRITICAL) dispatch cap reductions and reallocation.
 - **Loss-waterfall logs** and **live event notifications** reach Telegram without emergency dispatch.
 - **siUSD share price** (CRITICAL) dispatches only after a 1bp drawdown from the peak. A smaller decrease still alerts.
