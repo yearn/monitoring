@@ -37,7 +37,7 @@ def _multicall(contracts: dict[str, MagicMock]) -> MagicMock:
     """Multicall3 whose sub-calls run against ``contracts``; a raising call is a failed result.
 
     Calldata is the ``(address, function name)`` pair the contract fakes encode.
-    Only address results are supported.
+    An address result is ABI-encoded; ``bytes`` are returned as the raw return data.
     """
 
     def aggregate3(calls: list[tuple[str, bool, tuple[str, str]]]) -> MagicMock:
@@ -46,7 +46,8 @@ def _multicall(contracts: dict[str, MagicMock]) -> MagicMock:
             for target, _allow_failure, (_address, name) in calls:
                 try:
                     value = getattr(contracts[target].functions, name)().call(block_identifier=block_identifier)
-                    results.append((True, bytes(12) + bytes.fromhex(str(value)[2:])))
+                    raw = value if isinstance(value, bytes) else bytes(12) + bytes.fromhex(str(value)[2:])
+                    results.append((True, raw))
                 except Exception:  # noqa: BLE001 - a revert is a failed sub-call
                     results.append((False, b""))
             return results

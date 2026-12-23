@@ -17,6 +17,8 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
+from eth_abi import decode
+from eth_abi.exceptions import DecodingError
 from eth_utils import to_checksum_address
 from web3.exceptions import BadFunctionCallOutput, ContractLogicError
 
@@ -466,6 +468,25 @@ def read_balances(client: Web3Client, positions: dict[str, Position], block_numb
     return {key: int(value) for (key, _position), value in zip(items, raw, strict=True)}
 
 
+def _decode_escrow(data: bytes | None) -> str | None:
+    """Decode one ``escrow()`` result the way web3 decodes the single call.
+
+    Args:
+        data: Raw return data, or None when the call reverted.
+
+    Returns:
+        The escrow address. None when the call reverted or the data is not an
+        ABI-encoded address, which web3 reports as ``BadFunctionCallOutput``.
+    """
+    if data is None:
+        return None
+    try:
+        (escrow,) = decode(["address"], data)
+    except DecodingError:
+        return None
+    return to_checksum_address(escrow)
+
+
 def _escrow_addresses(client: Web3Client, contracts: list, block_number: int) -> list[str | None]:
     """Return each farm's escrow, or None when ``escrow()`` reverts.
 
@@ -476,8 +497,7 @@ def _escrow_addresses(client: Web3Client, contracts: list, block_number: int) ->
         raw = try_aggregate(
             client, [(contract.address, contract.encode_abi("escrow")) for contract in contracts], block_number
         )
-        # A farm without the function reverts, or returns nothing through a fallback.
-        return [to_checksum_address(data[-20:]) if data is not None and len(data) == 32 else None for data in raw]
+        return [_decode_escrow(data) for data in raw]
     except Exception as batch_error:
         logger.warning("Escrow multicall failed (%s); reading farms one by one", batch_error)
         found: list[str | None] = []

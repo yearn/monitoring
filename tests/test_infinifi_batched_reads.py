@@ -9,10 +9,16 @@ from eth_utils import to_checksum_address
 from web3.exceptions import ContractLogicError
 
 from protocols.infinifi import pendle
-from protocols.infinifi.common import FARM_REGISTRY, LOCKING_CONTROLLER, REDEEM_CONTROLLER, UNWINDING_MODULE
+from protocols.infinifi.common import (
+    FARM_REGISTRY,
+    LOCKING_CONTROLLER,
+    REDEEM_CONTROLLER,
+    UNWINDING_MODULE,
+    batch_call,
+)
 from protocols.infinifi.junior import EscrowBook, read_books, read_junior_total, read_junior_totals
 from protocols.infinifi.redemptions import RedemptionQueue, fetch_redemption_queue
-from tests.infinifi_fakes import contract_client
+from tests.infinifi_fakes import FakeBatch, contract_client
 from utils.multicall import MULTICALL3_ADDRESS
 
 BLOCK = 26_000_000
@@ -102,6 +108,65 @@ def test_escrow_failure_that_is_not_a_revert_surfaces_the_multicall_error() -> N
     # that then fails for a reason other than a revert must not read as "no escrow".
     with pytest.raises(KeyError):
         read_books(client, BLOCK)
+
+
+@pytest.mark.parametrize(
+    ("return_data", "has_escrow"),
+    [
+        (bytes(12) + bytes.fromhex(ESCROW_A[2:]), True),
+        # web3 decodes the first word and ignores what follows it.
+        (bytes(12) + bytes.fromhex(ESCROW_A[2:]) + bytes(32), True),
+        # Non-zero padding is not an address: web3 raises BadFunctionCallOutput.
+        (b"\x01" + bytes(11) + bytes.fromhex(ESCROW_A[2:]), False),
+        (bytes(11) + bytes.fromhex(ESCROW_A[2:]), False),
+        (b"", False),
+    ],
+)
+def test_escrow_return_data_is_abi_decoded(return_data: bytes, has_escrow: bool) -> None:
+    client = _books_client({FARM_A: _farm(return_data, USDC, 2_000_000 * 10**6)})
+
+    books, secondary = read_books(client, BLOCK)
+
+    if has_escrow:
+        assert books == [EscrowBook(FARM_A, ESCROW_A, Decimal(2_000_000))]
+        assert secondary == Decimal(0)
+    else:
+        assert books == []
+        assert secondary == Decimal(2_000_000)
+
+
+@pytest.mark.parametrize("short_batch", [1, 2])
+def test_short_batch_response_reads_each_farm_on_its_own(short_batch: int) -> None:
+    client = _books_client(
+        {
+            FARM_A: _farm(ESCROW_A, USDC, 2_000_000 * 10**6),
+            FARM_B: _farm(ESCROW_B, USDC, 500_000 * 10**6),
+        }
+    )
+    executed: list[int] = []
+
+    def drop_last_result(batch: FakeBatch) -> list[object]:
+        executed.append(len(batch.items))
+        return batch.items[:-1] if len(executed) == short_batch else list(batch.items)
+
+    client.execute_batch.side_effect = drop_last_result
+
+    books, secondary = read_books(client, BLOCK)
+
+    assert books == [
+        EscrowBook(FARM_A, ESCROW_A, Decimal(2_000_000)),
+        EscrowBook(FARM_B, ESCROW_B, Decimal(500_000)),
+    ]
+    assert secondary == Decimal(0)
+
+
+def test_batch_call_rejects_a_short_response() -> None:
+    client = contract_client({USDC: USDC_TOKEN})
+    client.execute_batch.side_effect = lambda batch: batch.items[:-1]
+    token = client.contracts[USDC].functions
+
+    with pytest.raises(RuntimeError, match="Expected 2 batch results at block 26000000, got 1"):
+        batch_call(client, [token.symbol(), token.decimals()], BLOCK)
 
 
 def test_escrow_farm_with_an_unknown_asset_fails_the_read() -> None:

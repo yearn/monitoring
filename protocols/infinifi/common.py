@@ -80,13 +80,19 @@ def batch_call(client: Web3Client, functions: list, block_number: int) -> list:
 
     Returns:
         One result per function, in order. Any failing call fails the whole batch.
+
+    Raises:
+        RuntimeError: The node answered with a different number of results.
     """
     if not functions:
         return []
     with client.batch_requests() as batch:
         for fn in functions:
             batch.add(fn.call(block_identifier=block_number))
-        return list(client.execute_batch(batch))
+        results = list(client.execute_batch(batch))
+    if len(results) != len(functions):
+        raise RuntimeError(f"Expected {len(functions)} batch results at block {block_number}, got {len(results)}")
+    return results
 
 
 def event(name: str, inputs: list[tuple[str, str, bool]]) -> dict:
