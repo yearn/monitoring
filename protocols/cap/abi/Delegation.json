@@ -1,0 +1,15 @@
+[
+  {
+    "inputs": [],
+    "name": "agents",
+    "outputs": [
+      {
+        "internalType": "address[]",
+        "name": "agentAddresses",
+        "type": "address[]"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  }
+]

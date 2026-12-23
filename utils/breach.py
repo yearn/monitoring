@@ -10,7 +10,7 @@ from utils.alert import Alert, AlertSeverity, send_alert
 from utils.alert_reminder import mark_alert_sent, remind_if_due
 from utils.cache import cache_filename, get_last_value_for_key_from_file, write_last_value_to_file
 
-_RANK = {None: 0, AlertSeverity.LOW: 1, AlertSeverity.HIGH: 2, AlertSeverity.CRITICAL: 3}
+_RANK = {None: 0, AlertSeverity.LOW: 1, AlertSeverity.MEDIUM: 2, AlertSeverity.HIGH: 3, AlertSeverity.CRITICAL: 4}
 
 
 def deliver(alert: Alert) -> None:
