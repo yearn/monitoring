@@ -4,7 +4,7 @@ import unittest
 
 from utils.solidity_text import (
     contract_functions,
-    declared_names,
+    declarations,
     declares_contract,
     find_contract_body,
     free_functions,
@@ -240,11 +240,11 @@ class TestInheritanceAndDeclarations(unittest.TestCase):
         self.assertEqual(parent_names(SOURCE, "Other"), [])
         self.assertEqual(parent_names(SOURCE, "Missing"), [])
 
-    def test_declared_names(self) -> None:
-        self.assertEqual(declared_names(SOURCE), ["IVault", "Base", "Vault", "Other"])
+    def test_declaration_names(self) -> None:
+        self.assertEqual([name for name, _ in declarations(SOURCE)], ["IVault", "Base", "Vault", "Other"])
 
     def test_commented_declaration_is_not_declared(self) -> None:
-        self.assertEqual(declared_names("// contract Ghost {}\ncontract Real {}"), ["Real"])
+        self.assertEqual(declarations("// contract Ghost {}\ncontract Real {}"), [("Real", "contract")])
 
 
 class TestNamespacedStructs(unittest.TestCase):

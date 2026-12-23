@@ -39,7 +39,13 @@ from decimal import Decimal
 
 from eth_utils import to_checksum_address
 
-from protocols.infinifi.common import INDEXED_OUTLAND_VAULTS, PORTAL_HUB, live_event_cutover_block, transaction_hash
+from protocols.infinifi.common import (
+    INDEXED_OUTLAND_VAULTS,
+    PORTAL_HUB,
+    batch_call,
+    live_event_cutover_block,
+    transaction_hash,
+)
 from protocols.infinifi.indexed import check_unindexed, indexed_logs
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.cache import (
@@ -148,16 +154,20 @@ def fetch_reports(client: Web3Client, block_number: int) -> list[VaultReport]:
         The mirrored value and update timestamp for every registered vault.
     """
     hub = client.get_contract(PORTAL_HUB, _HUB_ABI).functions
-    reports = []
-    for chain_id in hub.getVaultChainIds().call(block_identifier=block_number):
-        vault = to_checksum_address(hub.getVault(chain_id).call(block_identifier=block_number))
-        total_assets, _, _, last_update = (
-            client.get_contract(vault, _VAULT_ABI).functions.portalAssetsReport().call(block_identifier=block_number)
-        )
-        reports.append(
-            VaultReport(int(chain_id), vault, Decimal(int(total_assets)) / Decimal(10**18), int(last_update))
-        )
-    return reports
+    chain_ids = list(hub.getVaultChainIds().call(block_identifier=block_number))
+    vaults = [
+        to_checksum_address(vault)
+        for vault in batch_call(client, [hub.getVault(chain_id) for chain_id in chain_ids], block_number)
+    ]
+    rows = batch_call(
+        client,
+        [client.get_contract(vault, _VAULT_ABI).functions.portalAssetsReport() for vault in vaults],
+        block_number,
+    )
+    return [
+        VaultReport(int(chain_id), vault, Decimal(int(total_assets)) / Decimal(10**18), int(last_update))
+        for chain_id, vault, (total_assets, _, _, last_update) in zip(chain_ids, vaults, rows, strict=True)
+    ]
 
 
 def _vault_update(log: dict) -> VaultUpdate:

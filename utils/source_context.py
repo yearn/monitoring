@@ -853,12 +853,6 @@ def _function_bodies(source: str, function_name: str) -> list[tuple[str, str]]:
     return found
 
 
-def _extract_function_body(source: str, function_name: str) -> str:
-    """Return the body of the first `function <name>(...) { ... }` definition, or "" if not found."""
-    bodies = _function_bodies(source, function_name)
-    return bodies[0][1] if bodies else ""
-
-
 def _strip_vyper_docstring(body: str) -> str:
     """Drop a Vyper body's leading docstring; the function snippet already shows it."""
     return re.sub(r'^\s*"""[\s\S]*?"""[ \t]*\n?', "", body, count=1)
