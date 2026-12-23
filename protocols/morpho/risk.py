@@ -134,6 +134,7 @@ MARKETS_RISK_2 = {
         "0x0b2df036bb06b49d893a8f5578cb5a31619f46d7a79cbf11783838204cfdf9e3",  # YFI/USDC -> lltv 77%, oracle: Chainlink YFI/USD and Chainlink USDC/USD.
         "0x0ca10126f6c94cbd9cf0a48cc9516ae5e3dec5aa68303e6d988ee37c5149bf0d",  # cbETH/USDC -> lltv 77%, oracle: MorphoChainlinkOracleV2 Chainlink cbETH/USD; no quote feed (USDC = $1).
         "0x7d3f751bf7006ac705a32784935410ccd661f1c92a96b67df51107fc4ca56755",  # VVV/USDC -> lltv 62.5%, oracle: MorphoChainlinkOracleV2 — Chainlink VVV/USD and Chainlink USDC/USD.
+        "0x76629002c9fdb20fb2092053a4f22c5c65e04a81887218b9546f2a2d82b4c0a8",  # cbHYPE/USDC -> lltv 62.5%, oracle: MorphoChainlinkOracleV2 — Chainlink HYPE/USD; no quote feed (USDC = $1), 1 cbHYPE = 1 HYPE.
     ],
     Chain.KATANA: [
         "0xfe6cb1b88d8830a884f2459962f4b96ae6e38416af086b8ae49f5d0f7f9fc0cd",  # POL/vbUSDC -> lltv 77%, oracle: Chainlink POL/USD and Chainlink USDC/USD
