@@ -25,7 +25,7 @@ from utils.chains import Chain
 from utils.config import Config
 from utils.formatting import address_link
 from utils.logger import get_logger
-from utils.multicall import Call, aggregate3, block_timestamp_call
+from utils.multicall import Call, aggregate3, block_number_call, block_timestamp_call
 from utils.runner import run_checks
 from utils.web3_wrapper import ChainManager
 
@@ -485,7 +485,8 @@ def _oracle_feed(config: tuple[str, bytes] | None, result: Any) -> OracleFeed:
 def load_directory(client: Any) -> ReserveDirectory:
     """Read the asset list, vault addresses and oracle adapter config at one block.
 
-    Costs three RPC calls: the block number, ``cUSD.assets()``, and one multicall.
+    Costs two RPC calls: one multicall for the block number and ``cUSD.assets()``,
+    and one at that block for the vaults and oracle config.
     The asset list is available before that multicall so a list change can alert
     even when a later vault read fails. The oracle reads may fail without
     stopping the liquidity check; a failed one is None in the directory.
@@ -496,10 +497,10 @@ def load_directory(client: Any) -> ReserveDirectory:
     Returns:
         The directory used to build the per-asset calls.
     """
-    block_number = int(client.eth.block_number)
     ctoken = client.eth.contract(address=CUSD, abi=load_abi("protocols/cap/abi/CToken.json"))
     oracle = client.eth.contract(address=ORACLE, abi=load_abi("protocols/cap/abi/Oracle.json"))
-    assets = list(ctoken.functions.assets().call(block_identifier=block_number))
+    block_number, assets = aggregate3(client, [block_number_call(client), Call(ctoken, "assets")], "latest")
+    block_number, assets = int(block_number), list(assets)
     calls = []
     for asset in assets:
         calls += [

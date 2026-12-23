@@ -13,7 +13,7 @@ from utils.multicall import Call, MulticallError
 from utils.runner import CheckFailuresError
 from utils.telegram import TelegramError
 
-type RpcCall = tuple[str, tuple[object, ...], int]
+type RpcCall = tuple[str, tuple[object, ...], int | str]
 
 BLOCK = 23_456_789
 NOW = 1_800_000_000
@@ -125,6 +125,10 @@ def run_monitor(
             spec = by_asset[arg]
             index = assets.index(arg)
             return "0x" + "0" * 40 if not spec.has_vault else f"0x{(300 + index):040x}"
+        if name == "getBlockNumber":
+            return BLOCK
+        if name == "assets":
+            return assets
         if name == "getCurrentBlockTimestamp":
             return harness.now
         if name == "paused()":
@@ -165,20 +169,16 @@ def run_monitor(
             return spec.staleness
         raise AssertionError(f"unexpected call {name}")
 
-    def fake_aggregate3(_client: object, calls: list[Call], block: int) -> list[object]:
+    def fake_aggregate3(_client: object, calls: list[Call], block: int | str) -> list[object]:
         harness.multicalls += 1
         harness.calls += [(call.function, call.args, block) for call in calls]
         return [answer(call) for call in calls]
 
-    class AssetsCall:
-        def call(self, *, block_identifier: int) -> list[str]:
-            harness.calls.append(("assets", (), block_identifier))
-            return assets
-
     def contract(*, address: str, abi: object) -> SimpleNamespace:
-        return SimpleNamespace(address=address, functions=SimpleNamespace(assets=AssetsCall))
+        return SimpleNamespace(address=address)
 
-    client = SimpleNamespace(eth=SimpleNamespace(block_number=BLOCK, contract=contract))
+    # No eth.block_number: the block comes from the first multicall, not a separate request.
+    client = SimpleNamespace(eth=SimpleNamespace(contract=contract))
     monkeypatch.setattr(liquidity.ChainManager, "get_client", lambda _chain: client)
     monkeypatch.setattr(liquidity, "aggregate3", fake_aggregate3)
     monkeypatch.setattr(liquidity, "block_timestamp_call", lambda _client: Call(multicall3, "getCurrentBlockTimestamp"))
@@ -244,8 +244,13 @@ def test_liquidity_aggregates_assets_with_different_decimals_at_one_block(
     assert "Total withdrawable: 6.000000" in message
     assert "Total TVL: 100.000000" in message
     assert "Withdrawable / TVL: 6.00%" in message
-    assert {call[2] for call in harness.calls} == {BLOCK}
-    assert harness.multicalls == 2
+    # The block number and asset list are read at latest; everything else is pinned to that block.
+    assert [call for call in harness.calls if call[2] == "latest"] == [
+        ("getBlockNumber", (), "latest"),
+        ("assets", (), "latest"),
+    ]
+    assert {call[2] for call in harness.calls} == {"latest", BLOCK}
+    assert harness.multicalls == 3
     assert [call[1] for call in harness.calls if call[0] == "totalSupplies"] == [
         ("0x0000000000000000000000000000000000000001",),
         ("0x0000000000000000000000000000000000000002",),

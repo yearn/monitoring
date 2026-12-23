@@ -297,26 +297,25 @@ def test_one_failed_delivery_does_not_skip_the_other_agents(
     assert f"{agents.CACHE_KEY_AGENT_PREFIX}{AGENT_A.lower()}" not in cache
 
 
-def test_load_agents_reads_everything_in_one_multicall(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_load_agents_reads_everything_in_two_multicalls(monkeypatch: pytest.MonkeyPatch) -> None:
     positions = {
         AGENT_A: (9 * USD, 11 * USD, 6 * USD, RAY // 2, 8 * RAY // 10, 12 * RAY // 10),
         AGENT_B: (0, 0, 0, 0, 8 * RAY // 10, 2**256 - 1),
     }
-    multicalls: list[tuple[list[Call], int]] = []
-    direct_calls: list[int] = []
+    multicalls: list[tuple[list[Call], int | str]] = []
 
-    def fake_aggregate3(_client: object, calls: list[Call], block: int) -> list[Any]:
+    def fake_aggregate3(_client: object, calls: list[Call], block: int | str) -> list[Any]:
         multicalls.append((calls, block))
-        values = {"targetHealth": PARAMS.target_health, "grace": PARAMS.grace}
+        values = {
+            "getBlockNumber": BLOCK,
+            "agents": [AGENT_A, AGENT_B],
+            "targetHealth": PARAMS.target_health,
+            "grace": PARAMS.grace,
+        }
         return [positions[str(c.args[0])] if c.function == "agent" else values[c.function] for c in calls]
 
-    class AgentsCall:
-        def call(self, *, block_identifier: int) -> list[str]:
-            direct_calls.append(block_identifier)
-            return [AGENT_A, AGENT_B]
-
-    contract = SimpleNamespace(functions=SimpleNamespace(agents=AgentsCall))
-    client = SimpleNamespace(eth=SimpleNamespace(block_number=BLOCK, contract=lambda **_kwargs: contract))
+    # No eth.block_number: the block comes from the first multicall, not a separate request.
+    client = SimpleNamespace(eth=SimpleNamespace(contract=lambda **_kwargs: SimpleNamespace()))
     monkeypatch.setattr(agents, "aggregate3", fake_aggregate3)
 
     params, states, failed = agents.load_agents(client)
@@ -327,9 +326,11 @@ def test_load_agents_reads_everything_in_one_multicall(monkeypatch: pytest.Monke
     assert states[0].total_debt == 6 * USD and states[0].health == 12 * RAY // 10
     assert states[0].total_delegation == 9 * USD and states[0].total_slashable_collateral == 11 * USD
     assert states[1].health == 2**256 - 1
-    assert direct_calls == [BLOCK]
-    assert len(multicalls) == 1
-    calls, block = multicalls[0]
+    assert len(multicalls) == 2
+    first, first_block = multicalls[0]
+    assert first_block == "latest"
+    assert [(c.function, c.args) for c in first] == [("getBlockNumber", ()), ("agents", ())]
+    calls, block = multicalls[1]
     assert block == BLOCK
     assert [(c.function, c.args) for c in calls] == [
         ("targetHealth", ()),
@@ -346,16 +347,16 @@ def test_load_agents_keeps_the_agents_whose_read_succeeds(monkeypatch: pytest.Mo
         AGENT_B: None,
     }
 
-    def fake_aggregate3(_client: object, calls: list[Call], _block: int) -> list[Any]:
-        values = {"targetHealth": PARAMS.target_health, "grace": PARAMS.grace}
+    def fake_aggregate3(_client: object, calls: list[Call], _block: int | str) -> list[Any]:
+        values = {
+            "getBlockNumber": BLOCK,
+            "agents": [AGENT_A, AGENT_B],
+            "targetHealth": PARAMS.target_health,
+            "grace": PARAMS.grace,
+        }
         return [positions[str(c.args[0])] if c.function == "agent" else values[c.function] for c in calls]
 
-    class AgentsCall:
-        def call(self, *, block_identifier: int) -> list[str]:
-            return [AGENT_A, AGENT_B]
-
-    contract = SimpleNamespace(functions=SimpleNamespace(agents=AgentsCall))
-    client = SimpleNamespace(eth=SimpleNamespace(block_number=BLOCK, contract=lambda **_kwargs: contract))
+    client = SimpleNamespace(eth=SimpleNamespace(contract=lambda **_kwargs: SimpleNamespace()))
     monkeypatch.setattr(agents, "aggregate3", fake_aggregate3)
 
     _params, states, failed = agents.load_agents(client)

@@ -28,7 +28,7 @@ from utils.breach import band_severity, latched, update_breach
 from utils.chains import Chain
 from utils.formatting import address_link
 from utils.logger import get_logger
-from utils.multicall import Call, aggregate3
+from utils.multicall import Call, aggregate3, block_number_call
 from utils.runner import run_checks
 from utils.web3_wrapper import ChainManager
 
@@ -273,8 +273,8 @@ def check_agent_reads(failed: list[str]) -> None:
 def load_agents(client: Any) -> tuple[LenderParams, list[AgentState], list[str]]:
     """Read Lender settings and every agent's position at one Mainnet block.
 
-    Costs three RPC calls whatever the number of agents: the block number,
-    ``Delegation.agents()``, and one Multicall3 call for everything else.
+    Costs two RPC calls whatever the number of agents: one multicall for the
+    block number and ``Delegation.agents()``, and one at that block for everything else.
     A reverting ``agent()`` is returned in the failed list and does not drop the others.
     ``ViewLogic.agent`` calls ``Oracle.getPrice`` for the borrowed reserve and, through
     the network middleware, for the collateral, and that call reverts when the feed is stale.
@@ -285,10 +285,10 @@ def load_agents(client: Any) -> tuple[LenderParams, list[AgentState], list[str]]
     Returns:
         Lender settings, one state per agent whose read succeeded, and the agents whose read reverted.
     """
-    block_number = int(client.eth.block_number)
     lender = client.eth.contract(address=LENDER, abi=load_abi("protocols/cap/abi/Lender.json"))
     delegation = client.eth.contract(address=DELEGATION, abi=load_abi("protocols/cap/abi/Delegation.json"))
-    agents = list(delegation.functions.agents().call(block_identifier=block_number))
+    block_number, agents = aggregate3(client, [block_number_call(client), Call(delegation, "agents")], "latest")
+    block_number, agents = int(block_number), list(agents)
     logger.info("Loading %s CAP agents at block=%s", len(agents), block_number)
 
     calls = [Call(lender, "targetHealth"), Call(lender, "grace")]

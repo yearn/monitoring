@@ -45,6 +45,13 @@ ABI_MULTICALL3 = [
     },
     {
         "type": "function",
+        "name": "getBlockNumber",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"name": "blockNumber", "type": "uint256"}],
+    },
+    {
+        "type": "function",
         "name": "getCurrentBlockTimestamp",
         "stateMutability": "view",
         "inputs": [],
@@ -81,6 +88,15 @@ class Call:
 def multicall3_contract(client: Any) -> Any:
     """Return the Multicall3 contract on the client's chain."""
     return client.eth.contract(address=MULTICALL3_ADDRESS, abi=ABI_MULTICALL3)
+
+
+def block_number_call(client: Any) -> Call:
+    """Return a call that reads the block number inside the same multicall.
+
+    Put it first in a multicall at ``"latest"`` to learn which block was read
+    without a separate ``eth_blockNumber`` request, then pin later calls to it.
+    """
+    return Call(multicall3_contract(client), "getBlockNumber")
 
 
 def block_timestamp_call(client: Any) -> Call:

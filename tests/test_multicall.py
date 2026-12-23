@@ -111,3 +111,11 @@ def test_aggregate3_sends_raw_calldata_and_decodes_output_types(ctoken: Any) -> 
     assert multicall.aggregate3(client, [raw], BLOCK) == [(9, 8)]
     assert sent[0][0][1] is True
     assert sent[0][0][2] == "0x01020304"
+
+
+def test_block_number_call_reads_the_block_inside_the_multicall() -> None:
+    call = multicall.block_number_call(SimpleNamespace(eth=Web3().eth))
+
+    assert call.contract.address == multicall.MULTICALL3_ADDRESS
+    assert multicall._calldata(call) == "0x" + Web3.keccak(text="getBlockNumber()")[:4].hex()
+    assert multicall._decode(call, encode(["uint256"], [BLOCK])) == BLOCK

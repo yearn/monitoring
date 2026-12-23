@@ -68,7 +68,7 @@ Total debt over total coverage and the lowest health are logged each run. Agent 
 
 Both hourly scripts read through [Multicall3](../../utils/multicall.py), so the number of calls does not grow with agents or assets and no events are scanned:
 
-- `agents.py`: 3 calls per run (block number, `Delegation.agents()`, one multicall).
-- `liquidity.py`: 4 calls per run (block number, `cUSD.assets()`, one multicall for vault addresses and oracle adapter config, one for balances, pauses, supply and the adapter reads).
+- `agents.py`: 2 calls per run (one multicall for the block number and `Delegation.agents()`, one at that block for every agent's position).
+- `liquidity.py`: 3 calls per run (one multicall for the block number and `cUSD.assets()`, one for vault addresses and oracle adapter config, one for balances, pauses, supply and the adapter reads).
 
 A failed Telegram send does not skip the remaining checks in either script. The alert is not latched, so it is sent again on the next run, and the run reports the failed check.
