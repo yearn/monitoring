@@ -65,6 +65,15 @@ def test_breach_alerts_once_then_on_escalation_and_after_recovery(telegram: Tele
     assert telegram.severities() == [HIGH]
 
 
+def test_medium_ranks_between_low_and_high(telegram: Telegram) -> None:
+    breach.update_breach(KEY, alert(AlertSeverity.MEDIUM))
+    breach.update_breach(KEY, alert(LOW))  # easing off is not a new alert
+    breach.update_breach(KEY, alert(AlertSeverity.MEDIUM))
+    breach.update_breach(KEY, alert(HIGH))
+
+    assert telegram.severities() == [AlertSeverity.MEDIUM, AlertSeverity.MEDIUM, HIGH]
+
+
 def test_changed_detail_alerts_again_at_the_same_severity(telegram: Telegram) -> None:
     breach.update_breach(KEY, alert(HIGH), "a")
     breach.update_breach(KEY, alert(HIGH), "a")
