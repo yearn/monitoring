@@ -96,9 +96,14 @@ class FakeEnvio:
         self.rows: dict[str, dict[str, Any]] = {}
         self.heads: dict[int, int] = {}
         self.lock = threading.Lock()
+        # One entry per range field served, and the number of range requests that carried them.
         self.queries: list[dict[str, Any]] = []
-        # chain_id -> remaining failures for range queries on that chain
+        self.range_requests = 0
+        # chain_id -> remaining single-chain range queries Envio answers with a GraphQL
+        # error. A batch that includes such a chain is rejected too, without using one up.
         self.fail_chain: dict[int, int] = {}
+        # Remaining range requests that fail outright, as an unreachable or throttling Envio does.
+        self.fail_requests = 0
         self.fail_metadata = 0
         self.metadata_reads = 0
         # Rebound to the WebSocket server's event loop by FakeWSServer.start().
@@ -142,35 +147,55 @@ class FakeEnvio:
                     }
                 }
             entity = next(e for e in ADDRESS_FIELDS if f"{e}(" in query)
-            address_field = ADDRESS_FIELDS[entity]
-            chain_id = _int(r"chainId: \{ _eq: (\d+) \}", query)
-            assert chain_id is not None
-            if self.fail_chain.get(chain_id):
-                self.fail_chain[chain_id] -= 1
-                raise EnvioQueryError(f"chain {chain_id} down")
-            lo = _int(r"_gt: (-?\d+), _lte", query)
-            hi = _int(r"_lte: (\d+)", query)
-            since = _int(r"blockTimestamp: \{ _gte: (\d+) \}", query)
-            limit = _int(r"limit: (\d+)", query)
-            offset = _int(r"offset: (\d+)", query)
-            assert lo is not None and hi is not None and limit is not None and offset is not None
-            self.queries.append(
-                {"entity": entity, "chain_id": chain_id, "from": lo, "to": hi, "offset": offset, "since": since}
-            )
-            addresses = set(variables["addresses"])
-            matched = sorted(
-                (
-                    r
-                    for r in self.rows.values()
-                    if entity_of(r) == entity
-                    and r["chainId"] == chain_id
-                    and r[address_field] in addresses
-                    and lo < r["blockNumber"] <= hi
-                    and (since is None or r["blockTimestamp"] >= since)
-                ),
-                key=lambda r: (r["blockNumber"], r["logIndex"], r["id"]),
-            )
-            return {"data": {entity: [dict(r) for r in matched[offset : offset + limit]]}}
+            self.range_requests += 1
+            if self.fail_requests:
+                self.fail_requests -= 1
+                raise EnvioQueryError("GraphQL request failed: Envio down")
+            # One root field per chain: "chain_1: Entity(...)" in a batch, a bare "Entity(...)" alone.
+            fields = list(re.finditer(rf"(?:(\w+): )?{entity}\(", query))
+            parts = [
+                (match.group(1), query[match.start() : following.start() if following else len(query)])
+                for match, following in zip(fields, [*fields[1:], None])
+            ]
+            chain_ids = [_int(r"chainId: \{ _eq: (\d+) \}", text) for _, text in parts]
+            failing = next((c for c in chain_ids if c is not None and self.fail_chain.get(c)), None)
+            if failing is not None:
+                if len(parts) == 1:
+                    self.fail_chain[failing] -= 1
+                return {"errors": [{"message": f"chain {failing} down"}]}
+            data = {}
+            for alias, text in parts:
+                variable = re.search(r"_in: \$(\w+)", text)
+                assert variable is not None
+                data[alias or entity] = self._range_page(entity, text, set(variables[variable.group(1)]))
+            return {"data": data}
+
+    def _range_page(self, entity: str, text: str, addresses: set[str]) -> list[dict[str, Any]]:
+        """Serve one range field and record it in ``queries``."""
+        address_field = ADDRESS_FIELDS[entity]
+        chain_id = _int(r"chainId: \{ _eq: (\d+) \}", text)
+        lo = _int(r"_gt: (-?\d+), _lte", text)
+        hi = _int(r"_lte: (\d+)", text)
+        since = _int(r"blockTimestamp: \{ _gte: (\d+) \}", text)
+        limit = _int(r"limit: (\d+)", text)
+        offset = _int(r"offset: (\d+)", text)
+        assert chain_id is not None and lo is not None and hi is not None and limit is not None and offset is not None
+        self.queries.append(
+            {"entity": entity, "chain_id": chain_id, "from": lo, "to": hi, "offset": offset, "since": since}
+        )
+        matched = sorted(
+            (
+                r
+                for r in self.rows.values()
+                if entity_of(r) == entity
+                and r["chainId"] == chain_id
+                and r[address_field] in addresses
+                and lo < r["blockNumber"] <= hi
+                and (since is None or r["blockTimestamp"] >= since)
+            ),
+            key=lambda r: (r["blockNumber"], r["logIndex"], r["id"]),
+        )
+        return [dict(r) for r in matched[offset : offset + limit]]
 
     def snapshot(self, limit: int, entity: str = "TimelockEvent") -> list[dict[str, Any]]:
         with self.lock:
