@@ -1,3 +1,4 @@
+import time
 from dataclasses import dataclass, field
 from decimal import localcontext
 from types import SimpleNamespace
@@ -5,9 +6,11 @@ from types import SimpleNamespace
 import pytest
 
 import protocols.cap.liquidity as liquidity
-import utils.alert_latch as latch
+from protocols.cap import common
+from utils import alert_reminder, breach
 from utils.alert import Alert, AlertSeverity
 from utils.multicall import Call, MulticallError
+from utils.runner import CheckFailuresError
 from utils.telegram import TelegramError
 
 type RpcCall = tuple[str, tuple[object, ...], int]
@@ -30,6 +33,8 @@ class AssetSpec:
     lender_paused: bool = False
     price_age: int = 60
     backup_age: int | None = 60
+    price: int = 10**8
+    backup_price: int = 10**8
     staleness: int = 86_400
     has_vault: bool = True
     primary_fails: bool = False
@@ -47,18 +52,28 @@ class Harness:
     supply: dict[str, tuple[int, int]] = field(default_factory=dict)
     now: int = NOW
     multicalls: int = 0
+    # Severities whose Telegram send raises, to exercise retries.
+    failing: set[AlertSeverity] = field(default_factory=set)
 
 
 @pytest.fixture
 def harness(monkeypatch: pytest.MonkeyPatch) -> Harness:
     """Back latches and the supply baseline with in-memory caches and capture alerts."""
     state = Harness()
-    monkeypatch.setattr(latch, "get_last_value_for_key_from_file", lambda _f, key: state.cache.get(key, 0))
-    monkeypatch.setattr(
-        latch, "write_last_value_to_file", lambda _f, key, value: state.cache.__setitem__(key, str(value))
-    )
-    monkeypatch.setattr(latch, "send_alert", state.alerts.append)
-    monkeypatch.setattr(liquidity, "send_alert", state.alerts.append)
+
+    def send(alert: Alert) -> bool:
+        state.alerts.append(alert)
+        if alert.severity in state.failing:
+            raise TelegramError("telegram down")
+        return True
+
+    for module in (breach, alert_reminder, common, liquidity):
+        monkeypatch.setattr(module, "get_last_value_for_key_from_file", lambda _f, key: state.cache.get(key, 0))
+        monkeypatch.setattr(
+            module, "write_last_value_to_file", lambda _f, key, value: state.cache.__setitem__(key, str(value))
+        )
+    for module in (breach, alert_reminder, liquidity):
+        monkeypatch.setattr(module, "send_alert", send)
 
     def fresh(_f: str, key: str, max_age: int) -> int:
         value, ts = state.supply.get(key, (0, 0))
@@ -118,7 +133,7 @@ def run_monitor(
             age = spec.price_age if label == "primary" else spec.backup_age
             if oracle_reverts or fails or age is None:
                 return None
-            return (10**8, harness.now - age)
+            return (spec.price if label == "primary" else spec.backup_price, harness.now - age)
         spec = by_asset[arg]
         if name == "totalSupplies":
             if spec.tvl is None:
@@ -192,7 +207,8 @@ def test_liquidity_severity_boundaries(
     assert all(alert.protocol == "cap" for alert in harness.alerts)
     if expected_severity is not None:
         threshold = "3%" if expected_severity == AlertSeverity.CRITICAL else "10%"
-        assert f"Threshold: {threshold} of supplied, breached by total" in harness.alerts[0].message
+        assert f"Threshold: {threshold} of TVL (" in harness.alerts[0].message
+        assert harness.alerts[0].dispatch is True
 
 
 def test_liquidity_aggregates_assets_with_different_decimals_at_one_block(
@@ -207,7 +223,9 @@ def test_liquidity_aggregates_assets_with_different_decimals_at_one_block(
         ],
     )
 
-    assert severities(harness) == [AlertSeverity.HIGH]
+    # The total alert, then one notification per breached asset.
+    assert severities(harness) == [AlertSeverity.HIGH] * 3
+    assert [alert.dispatch for alert in harness.alerts] == [True, False, False]
     message = harness.alerts[0].message
     assert "USDC: 3.000000 of 40.000000 (7.50%) ⚠️" in message
     assert "wWTGXX: 3.000000 of 60.000000 (5.00%) ⚠️" in message
@@ -222,20 +240,45 @@ def test_liquidity_aggregates_assets_with_different_decimals_at_one_block(
     ]
 
 
-def test_single_asset_breach_alerts_even_when_total_is_healthy(
+def test_single_asset_breach_notifies_without_dispatch_when_total_is_healthy(
     monkeypatch: pytest.MonkeyPatch, harness: Harness
 ) -> None:
-    run_monitor(
-        monkeypatch,
-        harness,
-        [AssetSpec(50 * 10**18, 100 * 10**18, symbol="USDC"), AssetSpec(10**18, 100 * 10**18, symbol="USDT")],
-    )
+    specs = [AssetSpec(50 * 10**18, 100 * 10**18, symbol="USDC"), AssetSpec(10**18, 100 * 10**18, symbol="USDT")]
+    run_monitor(monkeypatch, harness, specs)
+    run_monitor(monkeypatch, harness, specs)
 
     assert severities(harness) == [AlertSeverity.CRITICAL]
     message = harness.alerts[0].message
-    assert "USDT: 1.000000 of 100.000000 (1.00%) ⚠️" in message
-    assert "USDC: 50.000000 of 100.000000 (50.00%)\n" in message
-    assert "breached by a single asset" in message
+    assert "CAP Reserve Asset Liquidity" in message
+    assert "USDT [0x0000000000000000000000000000000000000002](https://etherscan.io/address/" in message
+    assert "Withdrawable: 1.000000 of 100.000000 (1.00%)" in message
+    assert "Share of reserves: 50.00%" in message
+    assert harness.alerts[0].dispatch is False
+
+
+def test_small_asset_is_not_alerted_on_its_own(monkeypatch: pytest.MonkeyPatch, harness: Harness) -> None:
+    run_monitor(
+        monkeypatch,
+        harness,
+        [AssetSpec(500 * 10**18, 1000 * 10**18, symbol="USDC"), AssetSpec(0, 5 * 10**18, symbol="DUST")],
+    )
+
+    assert harness.alerts == []
+
+
+def test_milder_breach_of_another_asset_does_not_resend_the_latched_critical(
+    monkeypatch: pytest.MonkeyPatch, harness: Harness
+) -> None:
+    big = AssetSpec(500 * 10**18, 1000 * 10**18, symbol="DAI")
+    first = [AssetSpec(10**18, 100 * 10**18, symbol="USDC"), AssetSpec(50 * 10**18, 100 * 10**18, symbol="USDT"), big]
+    second = [AssetSpec(10**18, 100 * 10**18, symbol="USDC"), AssetSpec(9 * 10**18, 100 * 10**18, symbol="USDT"), big]
+
+    run_monitor(monkeypatch, harness, first)
+    run_monitor(monkeypatch, harness, second)
+
+    assert severities(harness) == [AlertSeverity.CRITICAL, AlertSeverity.HIGH]
+    assert "USDT [" in harness.alerts[1].message
+    assert all(alert.dispatch is False for alert in harness.alerts)
 
 
 def test_liquidity_alert_latches_until_it_worsens_or_recovers(
@@ -245,6 +288,54 @@ def test_liquidity_alert_latches_until_it_worsens_or_recovers(
         run_monitor(monkeypatch, harness, [AssetSpec(withdrawable * 10**18, 100 * 10**18)])
 
     assert severities(harness) == [AlertSeverity.HIGH, AlertSeverity.CRITICAL, AlertSeverity.HIGH]
+    dispatch_ids = [alert.dispatch_id for alert in harness.alerts]
+    assert all(dispatch_ids) and len(set(dispatch_ids)) == 3
+
+
+def test_liquidity_hovering_at_a_threshold_alerts_once(monkeypatch: pytest.MonkeyPatch, harness: Harness) -> None:
+    for withdrawable in [99, 101, 99, 104, 99]:
+        run_monitor(monkeypatch, harness, [AssetSpec(withdrawable * 10**17, 100 * 10**18)])
+    assert severities(harness) == [AlertSeverity.HIGH]
+
+    # Recovering past the limit by the margin re-arms the alert.
+    for withdrawable in [105, 99]:
+        run_monitor(monkeypatch, harness, [AssetSpec(withdrawable * 10**17, 100 * 10**18)])
+    assert severities(harness) == [AlertSeverity.HIGH, AlertSeverity.HIGH]
+
+
+def test_lasting_liquidity_breach_is_repeated_without_dispatch(
+    monkeypatch: pytest.MonkeyPatch, harness: Harness
+) -> None:
+    specs = [AssetSpec(5 * 10**18, 100 * 10**18)]
+    run_monitor(monkeypatch, harness, specs)
+    run_monitor(monkeypatch, harness, specs)
+    assert severities(harness) == [AlertSeverity.HIGH]
+
+    sent_at_key = f"{liquidity.CACHE_KEY_LIQUIDITY}_alert_sent_at"
+    harness.cache[sent_at_key] = str(int(time.time()) - 25 * 60 * 60)
+    run_monitor(monkeypatch, harness, specs)
+
+    assert severities(harness) == [AlertSeverity.HIGH, AlertSeverity.HIGH]
+    assert harness.alerts[1].message.startswith(alert_reminder.REMINDER_PREFIX)
+    assert harness.alerts[1].dispatch is False
+
+
+def test_failed_liquidity_alert_retries_with_the_same_dispatch_id(
+    monkeypatch: pytest.MonkeyPatch, harness: Harness
+) -> None:
+    specs = [AssetSpec(5 * 10**18, 100 * 10**18)]
+    harness.failing = {AlertSeverity.HIGH}
+    for _ in range(2):
+        with pytest.raises(CheckFailuresError, match="total liquidity"):
+            run_monitor(monkeypatch, harness, specs)
+    harness.failing = set()
+    run_monitor(monkeypatch, harness, specs)
+    run_monitor(monkeypatch, harness, specs)
+
+    assert severities(harness) == [AlertSeverity.HIGH] * 3
+    assert harness.alerts[0].dispatch_id
+    assert len({alert.dispatch_id for alert in harness.alerts}) == 1
+    assert harness.cache[f"{liquidity.CACHE_KEY_LIQUIDITY}_dispatch_id"] == ""
 
 
 @pytest.mark.parametrize(
@@ -334,6 +425,14 @@ def test_oracle_staleness(
         assert "USDC primary: price 100000000, updated 86,401s ago (limit 86,400s)" in harness.alerts[0].message
 
 
+def test_zero_price_alerts_like_the_oracle_rejects_it(monkeypatch: pytest.MonkeyPatch, harness: Harness) -> None:
+    run_monitor(monkeypatch, harness, [AssetSpec(50 * 10**18, 100 * 10**18, price=0)])
+
+    assert severities(harness) == [AlertSeverity.HIGH]
+    assert "USDC primary: price is zero" in harness.alerts[0].message
+    assert "backup" not in harness.alerts[0].message
+
+
 def test_stale_primary_alerts_while_backup_is_fresh(monkeypatch: pytest.MonkeyPatch, harness: Harness) -> None:
     spec = AssetSpec(50 * 10**18, 100 * 10**18, price_age=86_401, backup_age=60)
     run_monitor(monkeypatch, harness, [spec])
@@ -411,17 +510,18 @@ def test_large_mint_monitoring_still_runs_with_zero_tvl(monkeypatch: pytest.Monk
     assert harness.supply[liquidity.CACHE_KEY_LAST_SUPPLY] == (105 * 10**18, NOW)
 
 
-def test_second_asset_breach_alerts_while_the_first_stays_high(
-    monkeypatch: pytest.MonkeyPatch, harness: Harness
-) -> None:
+def test_second_asset_breach_alerts_on_its_own_latch(monkeypatch: pytest.MonkeyPatch, harness: Harness) -> None:
     first = [AssetSpec(5 * 10**18, 100 * 10**18, symbol="USDC"), AssetSpec(50 * 10**18, 100 * 10**18, symbol="USDT")]
     second = [AssetSpec(5 * 10**18, 100 * 10**18, symbol="USDC"), AssetSpec(5 * 10**18, 100 * 10**18, symbol="USDT")]
 
     run_monitor(monkeypatch, harness, first)
     run_monitor(monkeypatch, harness, second)
 
-    assert severities(harness) == [AlertSeverity.HIGH, AlertSeverity.HIGH]
+    # USDC alone, then the total (which dispatches) and USDT. USDC is not sent again.
+    assert severities(harness) == [AlertSeverity.HIGH] * 3
+    assert [alert.dispatch for alert in harness.alerts] == [False, True, False]
     assert "USDT: 5.000000 of 100.000000 (5.00%)" in harness.alerts[1].message
+    assert "USDT [" in harness.alerts[2].message
 
 
 def test_asset_without_a_vault_counts_only_the_direct_balance(
@@ -437,23 +537,20 @@ def test_asset_without_a_vault_counts_only_the_direct_balance(
     assert not any(call[0] == "maxWithdraw(address)" for call in harness.calls)
 
 
-def test_failed_asset_alert_does_not_block_the_liquidity_alert(
+def test_failed_asset_list_alert_does_not_block_the_other_checks(
     monkeypatch: pytest.MonkeyPatch, harness: Harness
 ) -> None:
-    healthy = [AssetSpec(50 * 10**18, 100 * 10**18)]
-    run_monitor(monkeypatch, harness, healthy)
+    run_monitor(monkeypatch, harness, [AssetSpec(50 * 10**18, 100 * 10**18)])
+    baseline = harness.cache[liquidity.CACHE_KEY_ASSET_SET]
 
-    def send(alert: Alert) -> None:
-        harness.alerts.append(alert)
-        if alert.severity == AlertSeverity.MEDIUM:
-            raise TelegramError("telegram down")
-
-    monkeypatch.setattr(latch, "send_alert", send)
-    monkeypatch.setattr(liquidity, "send_alert", send)
-    run_monitor(
-        monkeypatch,
-        harness,
-        [AssetSpec(1 * 10**18, 100 * 10**18), AssetSpec(50 * 10**18, 100 * 10**18, symbol="USDT")],
-    )
+    harness.failing = {AlertSeverity.MEDIUM}
+    with pytest.raises(CheckFailuresError, match="asset list"):
+        run_monitor(
+            monkeypatch,
+            harness,
+            [AssetSpec(1 * 10**18, 100 * 10**18), AssetSpec(50 * 10**18, 100 * 10**18, symbol="USDT")],
+        )
 
     assert severities(harness) == [AlertSeverity.MEDIUM, AlertSeverity.CRITICAL]
+    # The list is stored only after delivery, so the change alerts again next run.
+    assert harness.cache[liquidity.CACHE_KEY_ASSET_SET] == baseline

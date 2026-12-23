@@ -23,13 +23,18 @@ The script [liquidity.py](./liquidity.py) runs hourly via the [monitoring runner
 
 It monitors the reserves of the cUSD contract [`0xcCcc62962d17b8914c62D74FfB843d73B2a3cccC`](https://etherscan.io/address/0xcCcc62962d17b8914c62D74FfB843d73B2a3cccC#code):
 
-1. **Withdrawable liquidity.** For each reserve asset, withdrawable liquidity is the fractional reserve vault's `maxWithdraw` for cUSD plus cUSD's direct token balance. An asset with no vault counts only the direct balance. Supplied is cUSD's `totalSupplies(asset)`, which includes funds borrowed by agents. Both are normalized for token decimals and valued at par. An alert fires when the total **or any single asset** has withdrawable liquidity **below 10% of supplied** (HIGH) or **below 3%** (CRITICAL). Exactly 10% does not alert; exactly 3% sends HIGH. Each asset and the total have their own latch, so a second asset crossing the same threshold still alerts. A zero TVL skips the check.
-2. **Reserve asset list.** A change to `cUSD.assets()` sends a MEDIUM alert. The first run stores the list silently. This check runs before the vault reads, so a new asset without a vault still alerts.
-3. **Pauses.** `cUSD.paused()` or `cUSD.paused(asset)` blocks mints and redemptions (HIGH). A paused [Lender](https://etherscan.io/address/0x15622c3dbbc5614E6DFa9446603c1779647f01FC) reserve only blocks new borrowing (MEDIUM). The alert repeats when the set of paused items changes.
-4. **Oracle staleness.** For each reserve asset, the [Cap Oracle](https://etherscan.io/address/0xcD7f45566bc0E7303fB92A93969BB4D3f6e662bb) primary adapter and, when one is configured, the backup adapter are read directly. `getPrice` is not used: it returns the backup timestamp once the primary is stale, and reverts when both are. A feed older than `staleness(asset)`, or a failed read, sends a HIGH alert naming the asset and the feed. A limit of zero is stale for any earlier block, matching the contract. An unconfigured backup is not an alert.
+1. **Withdrawable liquidity.** For each reserve asset, withdrawable liquidity is the fractional reserve vault's `maxWithdraw` for cUSD plus cUSD's direct token balance. An asset with no vault counts only the direct balance. Supplied is cUSD's `totalSupplies(asset)`, which includes funds borrowed by agents. Both are normalized for token decimals and valued at par. An alert fires when withdrawable liquidity is **below 10% of supplied** (HIGH) or **below 3%** (CRITICAL). Exactly 10% does not alert; exactly 3% sends HIGH. A zero TVL skips the check.
+   - **Total.** This is the alert that triggers emergency withdrawal. It alerts once per level, and a retry after a failed Telegram send reuses the same emergency ID, so the webhook is not sent twice.
+   - **Single asset.** Each asset has its own latch and only notifies: one asset alone does not trigger emergency withdrawal. An asset that is the only funded one is already covered by the total, and an asset below 1% of reserves is not alerted on its own.
+   - **Recovery margin.** A level that has alerted holds until the share recovers past its limit by 0.5 percentage points (10.5% or 3.5%), so a share hovering at a limit does not alert on every dip.
+2. **Reserve asset list.** A change to `cUSD.assets()` sends a MEDIUM alert naming each added and removed asset. The first run stores the list silently. This check runs before the vault reads, so a new asset without a vault still alerts.
+3. **Pauses.** `cUSD.paused()` or `cUSD.paused(asset)` blocks mints and redemptions (HIGH). A paused [Lender](https://etherscan.io/address/0x15622c3dbbc5614E6DFa9446603c1779647f01FC) reserve only blocks new borrowing (MEDIUM). The alert is sent again when the set of paused items changes.
+4. **Oracle prices.** For each reserve asset, the [Cap Oracle](https://etherscan.io/address/0xcD7f45566bc0E7303fB92A93969BB4D3f6e662bb) primary adapter and, when one is configured, the backup adapter are read directly. `getPrice` is not used: it returns the backup timestamp once the primary is stale, and reverts when both are. A feed older than `staleness(asset)`, a zero price, or a failed read sends a HIGH alert naming the asset and the feed. These match what `getPrice` rejects: a zero price, and an age above the limit, including a limit of zero. An unconfigured backup is not an alert.
 5. **RedStone Price Feed for cUSD_FUNDAMENTAL** if the value falls below 99980000, telegram alert is sent. [Tenderly alert](https://dashboard.tenderly.co/yearn/sam/alerts/rules/316f440e-457b-4cfa-a69e-f7f54230bf44)
 
-Pause, asset-list and oracle alerts do not trigger emergency withdrawal.
+Pause, asset-list, single-asset and oracle alerts do not trigger emergency withdrawal.
+
+HIGH and CRITICAL alerts that last are repeated while the condition holds: CRITICAL every 6 hours and HIGH every 24 (see [alert_reminder.py](../../utils/alert_reminder.py)). Reminders never trigger emergency withdrawal.
 
 ## Large Mint Monitoring (No Event Scanning)
 
@@ -45,16 +50,19 @@ The baseline is refreshed once it is 24 hours old, or right after an alert, so h
 
 The hourly [agents.py](./agents.py) monitor reads every agent listed by the [Delegation contract](https://etherscan.io/address/0xF3E3Eae671000612CE3Fd15e1019154C1a4d693F) and its position from the [Lender](https://etherscan.io/address/0x15622c3dbbc5614E6DFa9446603c1779647f01FC) `agent()` view: restaker coverage, debt, LTV, liquidation threshold and health. Health is the liquidation threshold times coverage over debt. Coverage is priced by the Cap oracle, so health moves with the delegated collateral's price.
 
-1. **Health.** An agent with debt and health **below 1.25** sends a LOW alert, **below 1.10** a HIGH alert, and **below 1.0** a CRITICAL one. Each agent alerts once per level and re-arms after recovery. Debt below **$10,000** stays LOW at every health level, so the ~$521 residual is watched until it is closed without a liquidation page.
+1. **Health.** An agent with debt and health **below 1.25** sends a LOW alert, **below 1.10** a HIGH alert, and **below 1.0** a CRITICAL one. Each agent alerts once per level; HIGH and CRITICAL are repeated while they last. A level holds until health recovers past its limit by 0.02, so an agent hovering at a limit does not alert on every dip. Debt below **$10,000** stays LOW at every health level, so a residual position is watched without a liquidation page.
 2. **Liquidations.** The Lender only lets anyone open or execute a liquidation while health is below 1.0 (`ValidationLogic.validateOpenLiquidation` and `validateLiquidation`), so the CRITICAL alert is the liquidation alert. It notes that a liquidation becomes executable after the Lender's `grace` period (12 hours), or at once in an emergency liquidation. `liquidationStart` is not read: it can only be set while health is below 1.0, and it stays set after a liquidation expires or is repaid.
-3. **Failed reads.** `Lender.agent()` reverts when the collateral or reserve `getPrice` reverts. That agent is named in a HIGH alert and the other agents are still checked.
-4. **Agent list.** A change to `Delegation.agents()` sends a LOW alert naming each added and removed address. The first run stores the list silently.
+3. **Coverage below debt.** Once an agent's coverage is below its debt, a full liquidation cannot repay the loan and cUSD reserves carry the rest. This sends a second CRITICAL alert after the liquidation alert, with the shortfall in USD. It holds until coverage exceeds debt by 2%. It does not trigger emergency withdrawal unless `DISPATCH_ON_COVERAGE_SHORTFALL` in [agents.py](./agents.py) is turned on.
+4. **Failed reads.** `Lender.agent()` reverts when the collateral or reserve `getPrice` reverts. That agent is named in a HIGH alert and the other agents are still checked.
+5. **Agent list.** A change to `Delegation.agents()` sends a LOW alert naming each added and removed address. The first run stores the list silently.
 
-Total debt over total coverage and the lowest health are logged each run. Agent alerts do not trigger emergency withdrawal: restaker collateral absorbs an agent default before cUSD holders do.
+Total debt over total coverage and the lowest health are logged each run. Agent alerts do not trigger emergency withdrawal: restaker collateral absorbs an agent default before cUSD holders do, until coverage falls below debt (item 3).
 
 ## RPC Cost
 
 Both hourly scripts read through [Multicall3](../../utils/multicall.py), so the number of calls does not grow with agents or assets and no events are scanned:
 
 - `agents.py`: 3 calls per run (block number, `Delegation.agents()`, one multicall).
-- `liquidity.py`: 4 calls per run (block number, `cUSD.assets()`, one multicall for vault addresses and oracle adapter config, one for balances, pauses, supply and the adapter reads). A failed Telegram send does not skip the remaining checks.
+- `liquidity.py`: 4 calls per run (block number, `cUSD.assets()`, one multicall for vault addresses and oracle adapter config, one for balances, pauses, supply and the adapter reads).
+
+A failed Telegram send does not skip the remaining checks in either script. The alert is not latched, so it is sent again on the next run, and the run reports the failed check.

@@ -5,20 +5,26 @@ them. The Lender reports each agent's debt, coverage and health (liquidation
 threshold times coverage over debt, in ray). The Lender only lets anyone open or
 execute a liquidation while health is below 1.0, so the CRITICAL health alert is
 also the liquidation alert; reading ``liquidationStart`` would add nothing earlier.
+Once coverage falls below debt, a full liquidation can no longer repay the loan,
+and that is alerted as its own state.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
 from web3 import Web3
 
-from utils import alert_latch
+from protocols.cap.common import alert_on_list_change
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity
+from utils.breach import band_severity, latched, update_breach
 from utils.chains import Chain
+from utils.formatting import address_link
 from utils.logger import get_logger
 from utils.multicall import Call, aggregate3
+from utils.runner import run_checks
 from utils.web3_wrapper import ChainManager
 
 PROTOCOL = "cap"
@@ -29,19 +35,32 @@ RAY = 10**27
 # Lender.agent() values are USD with the oracle's 8 decimals.
 USD_DECIMALS = 8
 # The risk report asks for a watch below Cap's target health. This tier is LOW
-# because live agents sit near 1.25 and the rank latch alerts once per level.
+# because live agents sit near 1.25.
 HEALTH_WATCH_THRESHOLD = Decimal("1.25")
 # Health below this sends a HIGH alert, leaving room under target health.
 HEALTH_HIGH_THRESHOLD = Decimal("1.10")
 # Below 1.0 anyone can open a liquidation against the agent.
 HEALTH_CRITICAL_THRESHOLD = Decimal("1.0")
-# The October 2026 residual was $521 and too small to page as a liquidation.
-# Debt under this floor stays LOW even when health is below 1.
+# A level already alerted holds until health recovers past its limit by this
+# much, so an agent hovering at a limit does not alert on every dip.
+HEALTH_RECOVERY_MARGIN = Decimal("0.02")
+# A coverage shortfall holds until coverage exceeds debt by this share.
+COVERAGE_RECOVERY_MARGIN = Decimal("0.02")
+# Whether a coverage shortfall on a non-dust position triggers emergency
+# withdrawal. Off: every other agent alert only notifies, and coverage is priced
+# by the Cap oracle. A shortfall is the one agent state where restaker collateral
+# no longer absorbs the whole loss, so turn this on to exit on it.
+DISPATCH_ON_COVERAGE_SHORTFALL = False
+# Debt under this floor stays LOW at any health: a residual position is watched
+# without a liquidation page.
 DUST_DEBT = 10_000 * 10**USD_DECIMALS
 
-CACHE_KEY_AGENT_HEALTH_PREFIX = "CAP_AGENT_HEALTH_"
+DETAIL_DUST = "dust"
+DETAIL_SHORTFALL = "shortfall"
+
+CACHE_KEY_AGENT_PREFIX = "CAP_AGENT_"
 CACHE_KEY_AGENT_SET = "CAP_AGENT_SET"
-CACHE_KEY_AGENT_READS = "CAP_AGENT_READS"
+CACHE_KEY_AGENT_READ = "CAP_AGENT_READ"
 
 logger = get_logger("cap_agents")
 
@@ -76,132 +95,127 @@ def _usd(raw_value: int) -> str:
     return f"${Decimal(raw_value) / Decimal(10**USD_DECIMALS):,.0f}"
 
 
-def _link(address: str) -> str:
-    """Return a Markdown Etherscan link showing the full address."""
-    return f"[{address}](https://etherscan.io/address/{address})"
+def health_level(
+    agent: AgentState, previous: AlertSeverity | None = None, previous_detail: str = ""
+) -> tuple[AlertSeverity | None, str]:
+    """Return the severity and state of an agent's position.
 
-
-def health_rank(agent: AgentState) -> int:
-    """Return 3 when liquidatable, 2 below 1.10, 1 below 1.25, else 0.
-
-    Agents without debt are 0. Debt below ``DUST_DEBT`` is at most 1, so a
-    residual position is watched without a liquidation page.
+    Agents without debt are healthy. Debt below ``DUST_DEBT`` is at most LOW. A
+    liquidatable agent whose coverage is below its debt is CRITICAL with the
+    ``DETAIL_SHORTFALL`` state, so it alerts again after the liquidation alert.
 
     Args:
         agent: Current agent position.
+        previous: Severity currently latched for this agent.
+        previous_detail: State currently latched for this agent.
 
     Returns:
-        The severity rank.
+        The severity, or None when healthy, and ``""``, ``DETAIL_DUST`` or ``DETAIL_SHORTFALL``.
     """
     if agent.total_debt == 0:
-        return 0
+        return None, ""
     health = _ray(agent.health)
     if agent.total_debt < DUST_DEBT:
-        return 1 if health < HEALTH_WATCH_THRESHOLD else 0
-    if health < HEALTH_CRITICAL_THRESHOLD:
-        return 3
-    if health < HEALTH_HIGH_THRESHOLD:
-        return 2
-    if health < HEALTH_WATCH_THRESHOLD:
-        return 1
-    return 0
+        limit = HEALTH_WATCH_THRESHOLD + (HEALTH_RECOVERY_MARGIN if previous is not None else Decimal(0))
+        return (AlertSeverity.LOW, DETAIL_DUST) if health < limit else (None, "")
+    severity = band_severity(
+        health,
+        previous,
+        high=HEALTH_HIGH_THRESHOLD,
+        critical=HEALTH_CRITICAL_THRESHOLD,
+        low=HEALTH_WATCH_THRESHOLD,
+        margin=HEALTH_RECOVERY_MARGIN,
+    )
+    if severity is AlertSeverity.CRITICAL:
+        margin = COVERAGE_RECOVERY_MARGIN if previous_detail == DETAIL_SHORTFALL else Decimal(0)
+        if Decimal(agent.total_delegation) < Decimal(agent.total_debt) * (1 + margin):
+            return severity, DETAIL_SHORTFALL
+    return severity, ""
+
+
+def _health_alert(agent: AgentState, params: LenderParams, severity: AlertSeverity, detail: str) -> Alert:
+    """Build the alert for an agent at ``severity`` in state ``detail``."""
+    dispatch = False
+    if detail == DETAIL_DUST:
+        title = "CAP agent dust debt"
+        floor = HEALTH_WATCH_THRESHOLD
+        note = f"Debt is below the {_usd(DUST_DEBT)} floor, so this stays LOW until the position is closed or grows.\n"
+    elif detail == DETAIL_SHORTFALL:
+        title = "CAP AGENT COVERAGE BELOW DEBT"
+        floor = HEALTH_CRITICAL_THRESHOLD
+        shortfall = max(agent.total_debt - agent.total_delegation, 0)
+        note = (
+            f"Coverage is {_usd(shortfall)} short of debt. A full liquidation cannot repay this loan, "
+            "so cUSD reserves carry the rest.\n"
+        )
+        dispatch = DISPATCH_ON_COVERAGE_SHORTFALL
+    elif severity is AlertSeverity.CRITICAL:
+        title = "CAP AGENT LIQUIDATABLE"
+        floor = HEALTH_CRITICAL_THRESHOLD
+        note = (
+            f"Anyone can now open a liquidation. It becomes executable {params.grace / 3600:g}h after opening, "
+            "or at once in an emergency liquidation.\n"
+        )
+    elif severity is AlertSeverity.HIGH:
+        title = "CAP agent health low"
+        floor = HEALTH_HIGH_THRESHOLD
+        note = ""
+    else:
+        title = "CAP agent health below target"
+        floor = HEALTH_WATCH_THRESHOLD
+        note = ""
+    message = (
+        f"*{title}*\n"
+        f"Agent: {address_link(agent.address)}\n"
+        f"Health: {_ray(agent.health):.3f}\n"
+        f"Debt: {_usd(agent.total_debt)}\n"
+        f"Coverage: {_usd(agent.total_delegation)}\n"
+        f"LTV: {_ray(agent.ltv):.2%} (liquidation threshold {_ray(agent.liquidation_threshold):.0%})\n"
+        f"{note}"
+        f"Alert floor: {floor}; Cap target health: {_ray(params.target_health):.2f}\n"
+        f"🔗 Lender {address_link(LENDER)}"
+    )
+    # Restaker collateral absorbs an agent default before cUSD holders do, so
+    # these notify without triggering emergency withdrawal. A coverage shortfall
+    # follows DISPATCH_ON_COVERAGE_SHORTFALL.
+    return Alert(severity, message, PROTOCOL, dispatch=dispatch)
 
 
 def check_agent_health(agent: AgentState, params: LenderParams) -> None:
-    """Alert once per agent when its health falls through a watch, HIGH, or CRITICAL floor.
+    """Alert when an agent's health falls through a floor or its coverage falls below debt.
+
+    Each agent alerts once per level and again when its state changes. HIGH and
+    CRITICAL repeat while they last (see ``utils.alert_reminder``).
 
     Args:
         agent: Current agent position.
         params: Lender liquidation settings.
     """
-    rank = health_rank(agent)
-    alert = None
-    if rank:
-        dust = agent.total_debt < DUST_DEBT
-        if dust:
-            severity = AlertSeverity.LOW
-            title = "CAP agent dust debt"
-            floor = HEALTH_WATCH_THRESHOLD
-            note = (
-                f"Debt is below the {_usd(DUST_DEBT)} floor, so this stays LOW until the position is closed or grows.\n"
-            )
-        elif rank == 3:
-            severity = AlertSeverity.CRITICAL
-            title = "CAP AGENT LIQUIDATABLE"
-            floor = HEALTH_CRITICAL_THRESHOLD
-            note = (
-                f"Anyone can now open a liquidation. It becomes executable {params.grace / 3600:g}h after opening, "
-                "or at once in an emergency liquidation.\n"
-            )
-        elif rank == 2:
-            severity = AlertSeverity.HIGH
-            title = "CAP agent health low"
-            floor = HEALTH_HIGH_THRESHOLD
-            note = ""
-        else:
-            severity = AlertSeverity.LOW
-            title = "CAP agent health below target"
-            floor = HEALTH_WATCH_THRESHOLD
-            note = ""
-        message = (
-            f"*{title}*\n"
-            f"Agent: {_link(agent.address)}\n"
-            f"Health: {_ray(agent.health):.3f}\n"
-            f"Debt: {_usd(agent.total_debt)}\n"
-            f"Coverage: {_usd(agent.total_delegation)}\n"
-            f"LTV: {_ray(agent.ltv):.2%} (liquidation threshold {_ray(agent.liquidation_threshold):.0%})\n"
-            f"{note}"
-            f"Alert floor: {floor}; Cap target health: {_ray(params.target_health):.2f}\n"
-            f"🔗 Lender {_link(LENDER)}"
-        )
-        # Restaker collateral absorbs an agent default before cUSD holders do, so
-        # this notifies without triggering emergency withdrawal.
-        alert = Alert(severity, message, PROTOCOL, dispatch=False)
-    alert_latch.alert_on_escalation(f"{CACHE_KEY_AGENT_HEALTH_PREFIX}{agent.address.lower()}", rank, alert)
-
-
-def _is_agent_list(value: str) -> bool:
-    """Return True when ``value`` is a comma-separated list of addresses."""
-    parts = value.split(",")
-    return all(len(part) == 42 and part.startswith("0x") for part in parts)
+    key = f"{CACHE_KEY_AGENT_PREFIX}{agent.address.lower()}"
+    severity, detail = health_level(agent, *latched(key))
+    alert = None if severity is None else _health_alert(agent, params, severity, detail)
+    update_breach(key, alert, detail)
 
 
 def check_agent_set(agents: list[str]) -> None:
     """Alert when Delegation's agent list changes, naming each added and removed address.
 
-    The first run stores the sorted list silently. A cached count-and-digest from
-    the previous format is replaced silently, because it cannot be diffed.
+    The first run stores the list silently.
 
     Args:
         agents: Agent addresses from ``Delegation.agents()``, including reads that reverted.
     """
-    display = {agent.lower(): agent for agent in agents}
-    fingerprint = ",".join(sorted(display))
-    previous = str(alert_latch.get_last_value_for_key_from_file(alert_latch.cache_filename, CACHE_KEY_AGENT_SET))
-    if previous in {"", "0"} or not _is_agent_list(previous):
-        if previous in {"", "0"}:
-            alert_latch.alert_on_change(CACHE_KEY_AGENT_SET, fingerprint, None, alert_on_first=False)
-        else:
-            alert_latch.write_last_value_to_file(alert_latch.cache_filename, CACHE_KEY_AGENT_SET, fingerprint)
-        return
 
-    previous_agents = set(previous.split(","))
-    added = sorted(set(display) - previous_agents)
-    removed = sorted(previous_agents - set(display))
-    lines = ["*CAP agent list changed*", f"Delegation now lists {len(agents)} agents."]
-    if added:
-        lines.append("Added:")
-        lines.extend(f"- {_link(display[agent])}" for agent in added)
-    if removed:
-        lines.append("Removed:")
-        lines.extend(f"- {_link(Web3.to_checksum_address(agent))}" for agent in removed)
-    lines.append(f"🔗 Delegation {_link(DELEGATION)}")
-    alert_latch.alert_on_change(
-        CACHE_KEY_AGENT_SET,
-        fingerprint,
-        Alert(AlertSeverity.LOW, "\n".join(lines), PROTOCOL),
-        alert_on_first=False,
-    )
+    def build_alert(added: list[str], removed: list[str]) -> Alert:
+        lines = ["*CAP agent list changed*", f"Delegation now lists {len(set(agents))} agents."]
+        for title, changed in ("Added:", added), ("Removed:", removed):
+            if changed:
+                lines.append(title)
+                lines.extend(f"- {address_link(Web3.to_checksum_address(agent))}" for agent in changed)
+        lines.append(f"🔗 Delegation {address_link(DELEGATION)}")
+        return Alert(AlertSeverity.LOW, "\n".join(lines), PROTOCOL)
+
+    alert_on_list_change(CACHE_KEY_AGENT_SET, agents, build_alert)
 
 
 def check_agent_reads(failed: list[str]) -> None:
@@ -216,14 +230,14 @@ def check_agent_reads(failed: list[str]) -> None:
     if names:
         message = (
             "*CAP agent read failed*\n"
-            + "\n".join(f"- {_link(display[agent])}" for agent in names)
+            + "\n".join(f"- {address_link(display[agent])}" for agent in names)
             + "\nLender.agent() reverted, so these agents were not health-checked. The others were still checked.\n"
-            f"🔗 Lender {_link(LENDER)}"
+            f"🔗 Lender {address_link(LENDER)}"
         )
         # A stale collateral or reserve price reverts the view. That is a signal,
         # not by itself a cUSD solvency event.
         alert = Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False)
-    alert_latch.alert_on_change(CACHE_KEY_AGENT_READS, ",".join(names), alert)
+    update_breach(CACHE_KEY_AGENT_READ, alert, ",".join(names))
 
 
 def load_agents(client: Any) -> tuple[LenderParams, list[AgentState], list[str]]:
@@ -277,9 +291,6 @@ def main() -> None:
     """Check every CAP agent's health on Mainnet."""
     client = ChainManager.get_client(Chain.MAINNET)
     params, agents, failed = load_agents(client)
-    # A failed read is still a listed agent. Dropping it here would look like removal.
-    alert_latch.run_alert_check(lambda: check_agent_reads(failed))
-    alert_latch.run_alert_check(lambda: check_agent_set([agent.address for agent in agents] + failed))
 
     borrowers = [agent for agent in agents if agent.total_debt > 0]
     total_debt = sum(agent.total_debt for agent in borrowers)
@@ -296,8 +307,13 @@ def main() -> None:
         lowest.address if lowest else "n/a",
     )
 
-    for agent in agents:
-        alert_latch.run_alert_check(lambda agent=agent: check_agent_health(agent, params))
+    checks: list[tuple[str, Callable[[], None]]] = [
+        ("agent reads", lambda: check_agent_reads(failed)),
+        # A failed read is still a listed agent. Dropping it here would look like removal.
+        ("agent list", lambda: check_agent_set([agent.address for agent in agents] + failed)),
+    ]
+    checks += [(f"health {agent.address}", lambda agent=agent: check_agent_health(agent, params)) for agent in agents]
+    run_checks(checks, "CAP agents")
 
 
 if __name__ == "__main__":

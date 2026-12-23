@@ -1,25 +1,32 @@
 """Monitor CAP cUSD reserve liquidity, pauses, oracle freshness and large mints."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from typing import Any
+from uuid import uuid4
 
 from web3 import Web3
 
-from utils import alert_latch
+from protocols.cap.common import alert_on_list_change
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity, send_alert
+from utils.breach import band_severity, latched, update_breach
 from utils.cache import (
     DAILY_CACHE_STALE_AFTER_SECONDS,
     cache_filename,
     cache_key_is_stale,
     get_fresh_last_value_for_key_from_file,
+    get_last_value_for_key_from_file,
+    write_last_value_to_file,
     write_last_value_with_timestamp_to_file,
 )
 from utils.chains import Chain
 from utils.config import Config
+from utils.formatting import address_link
 from utils.logger import get_logger
 from utils.multicall import Call, aggregate3, block_timestamp_call
+from utils.runner import run_checks
 from utils.web3_wrapper import ChainManager
 
 CUSD = "0xcCcc62962d17b8914c62D74FfB843d73B2a3cccC"
@@ -37,11 +44,18 @@ LARGE_MINT_BASELINE_SECONDS = 24 * 60 * 60
 
 HIGH_LIQUIDITY_THRESHOLD = Decimal("0.10")
 CRITICAL_LIQUIDITY_THRESHOLD = Decimal("0.03")
+# A level already alerted holds until the withdrawable share recovers past its
+# limit by this much, so a share hovering at a limit does not alert, and
+# dispatch, on every dip.
+LIQUIDITY_RECOVERY_MARGIN = Decimal("0.005")
+# An asset below this share of total reserves is not alerted on its own.
+MIN_ASSET_SHARE = Decimal("0.01")
 
-CACHE_KEY_LIQUIDITY_RANK = "CAP_LIQUIDITY_RANK"
+CACHE_KEY_LIQUIDITY = "CAP_LIQUIDITY"
+CACHE_KEY_LIQUIDITY_ASSET_PREFIX = "CAP_LIQUIDITY_ASSET_"
 CACHE_KEY_ASSET_SET = "CAP_ASSET_SET"
-CACHE_KEY_PAUSED = "CAP_PAUSED"
-CACHE_KEY_ORACLE_STALE = "CAP_ORACLE_STALE"
+CACHE_KEY_PAUSE = "CAP_PAUSE"
+CACHE_KEY_ORACLE = "CAP_ORACLE"
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 
 
@@ -123,93 +137,143 @@ def _format_units(raw_value: int) -> Decimal:
     return Decimal(raw_value) / (Decimal(10) ** CUSD_DECIMALS)
 
 
-def _link(address: str) -> str:
-    """Return a Markdown Etherscan link showing the full address."""
-    return f"[{address}](https://etherscan.io/address/{address})"
+def _dispatch_id(key: str, severity: AlertSeverity) -> str:
+    """Return the emergency id of this breach level, creating it before the send.
+
+    A retry after a failed Telegram send reuses the id, so the emergency webhook
+    is not sent a second time for the same breach.
+    """
+    cache_key = f"{key}_dispatch_id"
+    level, _, dispatch_id = str(get_last_value_for_key_from_file(cache_filename, cache_key) or "").partition("|")
+    if level == severity.value and dispatch_id:
+        return dispatch_id
+    dispatch_id = uuid4().hex
+    write_last_value_to_file(cache_filename, cache_key, f"{severity.value}|{dispatch_id}")
+    return dispatch_id
 
 
-def liquidity_rank(withdrawable: Decimal, supplied: Decimal) -> int:
-    """Return 2 below the CRITICAL share, 1 below the HIGH share, else 0. Zero supply is 0."""
-    if supplied <= 0:
-        return 0
-    if withdrawable < supplied * CRITICAL_LIQUIDITY_THRESHOLD:
-        return 2
-    if withdrawable < supplied * HIGH_LIQUIDITY_THRESHOLD:
-        return 1
-    return 0
+def _clear_dispatch_id(key: str) -> None:
+    """Drop a stored emergency id once the breach is delivered or has recovered."""
+    cache_key = f"{key}_dispatch_id"
+    if str(get_last_value_for_key_from_file(cache_filename, cache_key) or "") not in {"", "0"}:
+        write_last_value_to_file(cache_filename, cache_key, "")
 
 
-def _cached_rank(key: str) -> int:
-    """Return the latched rank for ``key``, or 0 when it has never been stored."""
-    value = str(alert_latch.get_last_value_for_key_from_file(alert_latch.cache_filename, key))
-    return int(value) if value.isdigit() else 0
+def _liquidity_severity(ratio: Decimal, previous: AlertSeverity | None) -> AlertSeverity | None:
+    """Return the severity of a withdrawable share, holding a latched level until it recovers by the margin."""
+    return band_severity(
+        ratio,
+        previous,
+        high=HIGH_LIQUIDITY_THRESHOLD,
+        critical=CRITICAL_LIQUIDITY_THRESHOLD,
+        margin=LIQUIDITY_RECOVERY_MARGIN,
+    )
 
 
-def _store_rank(key: str, rank: int) -> None:
-    """Store ``rank`` on the liquidity latch."""
-    alert_latch.write_last_value_to_file(alert_latch.cache_filename, key, rank)
+def _threshold(severity: AlertSeverity) -> Decimal:
+    """Return the withdrawable share that ``severity`` alerts below."""
+    return CRITICAL_LIQUIDITY_THRESHOLD if severity is AlertSeverity.CRITICAL else HIGH_LIQUIDITY_THRESHOLD
 
 
-def check_liquidity(reserves: list[AssetReserve]) -> None:
-    """Alert once when total or any single asset's withdrawable share breaches a threshold.
+def _summarize(reserves: list[AssetReserve]) -> tuple[list[str], Decimal, Decimal]:
+    """Return one line per asset, total withdrawable and total supplied, in whole tokens at par."""
+    lines = []
+    total_withdrawable = Decimal(0)
+    total_supplied = Decimal(0)
+    for reserve in reserves:
+        withdrawable, supplied = reserve.withdrawable_units, reserve.supplied_units
+        share = f"{withdrawable / supplied:.2%}" if supplied > 0 else "n/a"
+        flag = " ⚠️" if supplied > 0 and withdrawable < supplied * HIGH_LIQUIDITY_THRESHOLD else ""
+        lines.append(f"{reserve.symbol}: {withdrawable:,.6f} of {supplied:,.6f} ({share}){flag}")
+        total_withdrawable += withdrawable
+        total_supplied += supplied
+    return lines, total_withdrawable, total_supplied
 
-    Each asset has its own latch, so a second asset crossing the same threshold
-    alerts even while the first asset's rank is unchanged. A drop is stored
-    without alerting and re-arms that asset. Ranks are written only after a
-    successful send, so a failed delivery retries next run.
+
+def check_total_liquidity(reserves: list[AssetReserve]) -> None:
+    """Alert when total withdrawable liquidity falls below 10% (HIGH) or 3% (CRITICAL) of supplied.
+
+    This is the alert that triggers emergency withdrawal. It alerts once per
+    level, repeats while it lasts (see ``utils.alert_reminder``), and holds a
+    level until the share recovers past the limit by ``LIQUIDITY_RECOVERY_MARGIN``.
 
     Args:
         reserves: Every cUSD reserve asset read at one block.
     """
     # Keep uint256 amounts precise even when other monitors lower the global Decimal precision.
     with localcontext(prec=100):
-        lines = []
-        total_withdrawable = Decimal(0)
-        total_supplied = Decimal(0)
-        asset_ranks: list[tuple[str, int]] = []
-        worst_asset_rank = 0
-        for reserve in reserves:
-            withdrawable, supplied = reserve.withdrawable_units, reserve.supplied_units
-            rank = liquidity_rank(withdrawable, supplied)
-            asset_ranks.append((f"{CACHE_KEY_LIQUIDITY_RANK}_{reserve.address.lower()}", rank))
-            worst_asset_rank = max(worst_asset_rank, rank)
-            share = f"{withdrawable / supplied:.2%}" if supplied > 0 else "n/a"
-            flag = " ⚠️" if rank else ""
-            line = f"{reserve.symbol}: {withdrawable:,.6f} of {supplied:,.6f} ({share}){flag}"
+        lines, total_withdrawable, total_supplied = _summarize(reserves)
+        for line in lines:
             logger.info("%s", line)
-            lines.append(line)
-            total_withdrawable += withdrawable
-            total_supplied += supplied
-
         if total_supplied <= 0:
             logger.warning("CAP total TVL is zero; skipping withdrawable liquidity ratio check")
             return
 
-        total_rank = liquidity_rank(total_withdrawable, total_supplied)
-        rank = max(total_rank, worst_asset_rank)
-        ranks = asset_ranks + [(CACHE_KEY_LIQUIDITY_RANK, total_rank)]
-        escalated = any(current > _cached_rank(key) for key, current in ranks)
-        liquidity_percent = total_withdrawable / total_supplied * Decimal(100)
-        logger.info("CAP withdrawable liquidity: %.2f%% of total TVL %s", liquidity_percent, total_supplied)
-        if escalated and rank:
-            severity = AlertSeverity.CRITICAL if rank == 2 else AlertSeverity.HIGH
-            threshold = CRITICAL_LIQUIDITY_THRESHOLD if rank == 2 else HIGH_LIQUIDITY_THRESHOLD
-            scope = "total" if total_rank == rank else "a single asset"
-            message = (
-                "🔻 CAP Withdrawable Liquidity (Mainnet)\n"
-                "Withdrawable of supplied, per asset:\n"
-                + "\n".join(lines)
-                + f"\nTotal withdrawable: {total_withdrawable:,.6f}\n"
-                f"Total TVL: {total_supplied:,.6f}\n"
-                f"Withdrawable / TVL: {liquidity_percent:,.2f}%\n"
-                f"Threshold: {threshold:.0%} of supplied, breached by {scope}"
-                f" (total threshold {total_supplied * threshold:,.6f})\n"
-                f"🔗 cUSD {_link(CUSD)}"
-            )
-            send_alert(Alert(severity, message, PROTOCOL))
-        for key, current in ranks:
-            if current != _cached_rank(key):
-                _store_rank(key, current)
+        ratio = total_withdrawable / total_supplied
+        logger.info("CAP withdrawable liquidity: %.2f%% of total TVL %s", ratio * Decimal(100), total_supplied)
+        previous, _ = latched(CACHE_KEY_LIQUIDITY)
+        severity = _liquidity_severity(ratio, previous)
+        if severity is None:
+            update_breach(CACHE_KEY_LIQUIDITY, None)
+            _clear_dispatch_id(CACHE_KEY_LIQUIDITY)
+            return
+
+        threshold = _threshold(severity)
+        message = (
+            "🔻 CAP Withdrawable Liquidity (Mainnet)\n"
+            "Withdrawable of supplied, per asset:\n"
+            + "\n".join(lines)
+            + f"\nTotal withdrawable: {total_withdrawable:,.6f}\n"
+            f"Total TVL: {total_supplied:,.6f}\n"
+            f"Withdrawable / TVL: {ratio * Decimal(100):,.2f}%\n"
+            f"Threshold: {threshold:.0%} of TVL ({total_supplied * threshold:,.6f})\n"
+            f"🔗 cUSD {address_link(CUSD)}"
+        )
+        # update_breach sends, and so dispatches, only when the level rises. A later
+        # run at the same or a lower level sends a reminder, which never dispatches.
+        rising = previous is None or (severity is AlertSeverity.CRITICAL and previous is not AlertSeverity.CRITICAL)
+        dispatch_id = _dispatch_id(CACHE_KEY_LIQUIDITY, severity) if rising else None
+        update_breach(CACHE_KEY_LIQUIDITY, Alert(severity, message, PROTOCOL, dispatch_id=dispatch_id))
+        _clear_dispatch_id(CACHE_KEY_LIQUIDITY)
+
+
+def check_asset_liquidity(reserve: AssetReserve, reserves: list[AssetReserve]) -> None:
+    """Alert when one reserve asset's withdrawable share falls below a threshold.
+
+    This notifies without triggering emergency withdrawal: the total check
+    decides that. An asset that is the only funded one is the total, and an
+    asset below ``MIN_ASSET_SHARE`` of reserves is too small to page on.
+
+    Args:
+        reserve: The asset to check.
+        reserves: Every cUSD reserve asset read at one block.
+    """
+    key = f"{CACHE_KEY_LIQUIDITY_ASSET_PREFIX}{reserve.address.lower()}"
+    with localcontext(prec=100):
+        _lines, total_withdrawable, total_supplied = _summarize(reserves)
+        withdrawable, supplied = reserve.withdrawable_units, reserve.supplied_units
+        funded = sum(1 for other in reserves if other.supplied_units > 0)
+        if funded < 2 or supplied <= 0 or supplied < total_supplied * MIN_ASSET_SHARE:
+            update_breach(key, None)
+            return
+
+        ratio = withdrawable / supplied
+        severity = _liquidity_severity(ratio, latched(key)[0])
+        if severity is None:
+            update_breach(key, None)
+            return
+
+        message = (
+            "🔻 CAP Reserve Asset Liquidity (Mainnet)\n"
+            f"{reserve.symbol} {address_link(reserve.address)}\n"
+            f"Withdrawable: {withdrawable:,.6f} of {supplied:,.6f} ({ratio:.2%})\n"
+            f"Threshold: {_threshold(severity):.0%} of this asset's supplied amount\n"
+            f"Share of reserves: {supplied / total_supplied:.2%}\n"
+            f"Total withdrawable / TVL: {total_withdrawable / total_supplied:.2%}\n"
+            "One asset alone does not trigger emergency withdrawal; the total does.\n"
+            f"🔗 cUSD {address_link(CUSD)}"
+        )
+        update_breach(key, Alert(severity, message, PROTOCOL, dispatch=False))
 
 
 def check_asset_set(assets: list[str]) -> None:
@@ -218,25 +282,24 @@ def check_asset_set(assets: list[str]) -> None:
     Args:
         assets: Addresses from ``cUSD.assets()``.
     """
-    fingerprint = ",".join(sorted(asset.lower() for asset in assets))
-    message = (
-        "*CAP cUSD reserve assets changed*\n"
-        + "\n".join(f"- {_link(asset)}" for asset in assets)
-        + f"\n🔗 cUSD {_link(CUSD)}"
-    )
-    alert_latch.alert_on_change(
-        CACHE_KEY_ASSET_SET,
-        fingerprint,
-        Alert(AlertSeverity.MEDIUM, message, PROTOCOL),
-        alert_on_first=False,
-    )
+
+    def build_alert(added: list[str], removed: list[str]) -> Alert:
+        lines = ["*CAP cUSD reserve assets changed*"]
+        for title, changed in ("Added:", added), ("Removed:", removed), ("Now:", [a.lower() for a in assets]):
+            if changed:
+                lines.append(title)
+                lines.extend(f"- {address_link(Web3.to_checksum_address(asset))}" for asset in changed)
+        lines.append(f"🔗 cUSD {address_link(CUSD)}")
+        return Alert(AlertSeverity.MEDIUM, "\n".join(lines), PROTOCOL)
+
+    alert_on_list_change(CACHE_KEY_ASSET_SET, assets, build_alert)
 
 
 def check_paused(protocol_paused: bool, reserves: list[AssetReserve]) -> None:
     """Alert when cUSD or a Lender reserve is paused, and again when the paused set changes.
 
-    A cUSD pause blocks mints and redemptions (HIGH). A Lender reserve pause only
-    blocks new borrowing (MEDIUM).
+    A cUSD pause blocks mints and redemptions (HIGH, repeated daily while it
+    lasts). A Lender reserve pause only blocks new borrowing (MEDIUM).
 
     Args:
         protocol_paused: Result of ``cUSD.paused()``.
@@ -253,24 +316,26 @@ def check_paused(protocol_paused: bool, reserves: list[AssetReserve]) -> None:
         message = (
             "*CAP paused*\n"
             + "\n".join(f"- {item}" for item in items)
-            + f"\n🔗 cUSD {_link(CUSD)}\n🔗 Lender {_link(LENDER)}"
+            + f"\n🔗 cUSD {address_link(CUSD)}\n🔗 Lender {address_link(LENDER)}"
         )
         alert = Alert(severity, message, PROTOCOL, dispatch=False)
-    alert_latch.alert_on_change(CACHE_KEY_PAUSED, ",".join(items), alert)
+    update_breach(CACHE_KEY_PAUSE, alert, ", ".join(items))
 
 
 def _feed_problem(symbol: str, label: str, feed: OracleFeed, staleness: int, now: int) -> tuple[str, str] | None:
-    """Return a latch token and a detail line when ``feed`` is stale or unreadable.
+    """Return a latch token and a detail line when ``feed`` is stale, zero or unreadable.
 
-    ``PriceOracle.getPrice`` hides a stale primary behind a fresh backup and reverts
-    when both are stale, so each adapter is judged on its own. An unconfigured backup
-    is not a problem. The comparison matches ``_isStale``: age strictly above the limit,
-    including a limit of zero.
+    ``PriceOracle.getPrice`` hides a bad primary behind a good backup and reverts
+    when both are bad, so each adapter is judged on its own. An unconfigured backup
+    is not a problem. The checks match ``getPrice``: a zero price is rejected, and
+    so is an age strictly above the limit, including a limit of zero.
     """
     if not feed.configured:
         return None
     if feed.failed:
         return f"{symbol}:{label}:failed", f"{symbol} {label}: read failed"
+    if feed.price == 0:
+        return f"{symbol}:{label}:zero", f"{symbol} {label}: price is zero"
     age = now - feed.updated
     if age > staleness:
         detail = f"{symbol} {label}: price {feed.price}, updated {age:,}s ago (limit {staleness:,}s)"
@@ -279,27 +344,29 @@ def _feed_problem(symbol: str, label: str, feed: OracleFeed, staleness: int, now
 
 
 def check_oracle_staleness(oracles: list[AssetOracle], now: int) -> None:
-    """Alert when a reserve asset's primary feed, or a configured backup, is stale or unreadable.
+    """Alert when a reserve asset's primary feed, or a configured backup, is stale, zero or unreadable.
 
     Args:
         oracles: Per-asset primary and backup adapter results at the pinned block.
         now: Timestamp of the pinned block.
     """
-    stale, details = [], []
+    problems, details = [], []
     for oracle in oracles:
         for label, feed in ("primary", oracle.primary), ("backup", oracle.backup):
             problem = _feed_problem(oracle.symbol, label, feed, oracle.staleness, now)
             if problem is not None:
                 token, detail = problem
-                stale.append(token)
+                problems.append(token)
                 details.append(detail)
     alert = None
-    if stale:
+    if problems:
         message = (
-            "*CAP oracle price stale*\n" + "\n".join(f"- {line}" for line in details) + f"\n🔗 Oracle {_link(ORACLE)}"
+            "*CAP oracle price unusable*\n"
+            + "\n".join(f"- {line}" for line in details)
+            + f"\n🔗 Oracle {address_link(ORACLE)}"
         )
         alert = Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False)
-    alert_latch.alert_on_change(CACHE_KEY_ORACLE_STALE, ",".join(stale), alert)
+    update_breach(CACHE_KEY_ORACLE, alert, ",".join(problems))
 
 
 def check_large_mint(current_supply_raw: int) -> None:
@@ -502,14 +569,26 @@ def main() -> None:
     """Read cUSD reserves at one Mainnet block and run every liquidity check."""
     client = ChainManager.get_client(Chain.MAINNET)
     directory = load_directory(client)
-    # Before the vault and adapter reads, so a new asset with no vault still alerts
-    # and a failed send here does not skip the liquidity dispatch.
-    alert_latch.run_alert_check(lambda: check_asset_set(directory.assets))
-    snapshot = load_snapshot(client, directory)
-    alert_latch.run_alert_check(lambda: check_liquidity(snapshot.reserves))
-    alert_latch.run_alert_check(lambda: check_paused(snapshot.protocol_paused, snapshot.reserves))
-    alert_latch.run_alert_check(lambda: check_oracle_staleness(snapshot.oracles, snapshot.block_timestamp))
-    alert_latch.run_alert_check(lambda: check_large_mint(snapshot.total_supply))
+    label = f"CAP block {directory.block_number}"
+    checks: list[tuple[str, Callable[[], None]]] = [("asset list", lambda: check_asset_set(directory.assets))]
+    try:
+        snapshot = load_snapshot(client, directory)
+    except Exception:
+        # A new asset whose vault or token reads revert must still alert as a list change.
+        run_checks(checks, label)
+        raise
+    reserves = snapshot.reserves
+    checks.append(("total liquidity", lambda: check_total_liquidity(reserves)))
+    checks += [
+        (f"{reserve.symbol} liquidity", lambda reserve=reserve: check_asset_liquidity(reserve, reserves))
+        for reserve in reserves
+    ]
+    checks += [
+        ("pauses", lambda: check_paused(snapshot.protocol_paused, reserves)),
+        ("oracles", lambda: check_oracle_staleness(snapshot.oracles, snapshot.block_timestamp)),
+        ("large mint", lambda: check_large_mint(snapshot.total_supply)),
+    ]
+    run_checks(checks, label)
 
 
 if __name__ == "__main__":
