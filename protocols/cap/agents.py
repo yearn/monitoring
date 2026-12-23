@@ -5,8 +5,12 @@ them. The Lender reports each agent's debt, coverage and health (liquidation
 threshold times coverage over debt, in ray). The Lender only lets anyone open or
 execute a liquidation while health is below 1.0, so the CRITICAL health alert is
 also the liquidation alert; reading ``liquidationStart`` would add nothing earlier.
-Once coverage falls below debt, a full liquidation can no longer repay the loan,
-and that is alerted as its own state.
+
+Coverage is the smallest of several limits, one of which is the agent's
+slashable collateral, so it never exceeds it. A liquidation pays the liquidator
+out of slashable collateral, not coverage. Coverage below debt and slashable
+collateral below debt are therefore alerted as two states: only the second
+means a liquidation can no longer repay the loan.
 """
 
 from collections.abc import Callable
@@ -44,19 +48,22 @@ HEALTH_CRITICAL_THRESHOLD = Decimal("1.0")
 # A level already alerted holds until health recovers past its limit by this
 # much, so an agent hovering at a limit does not alert on every dip.
 HEALTH_RECOVERY_MARGIN = Decimal("0.02")
-# A coverage shortfall holds until coverage exceeds debt by this share.
+# A shortfall holds until coverage, or slashable collateral, exceeds debt by this share.
 COVERAGE_RECOVERY_MARGIN = Decimal("0.02")
-# Whether a coverage shortfall on a non-dust position triggers emergency
-# withdrawal. Off: every other agent alert only notifies, and coverage is priced
-# by the Cap oracle. A shortfall is the one agent state where restaker collateral
-# no longer absorbs the whole loss, so turn this on to exit on it.
-DISPATCH_ON_COVERAGE_SHORTFALL = False
+# Whether slashable collateral below debt on a non-dust position triggers
+# emergency withdrawal. Off: every other agent alert only notifies, and the
+# collateral is priced by the Cap oracle. This is the one agent state where
+# restaker collateral no longer absorbs the whole loss, so turn this on to exit on it.
+DISPATCH_ON_SLASHABLE_SHORTFALL = False
 # Debt under this floor stays LOW at any health: a residual position is watched
 # without a liquidation page.
 DUST_DEBT = 10_000 * 10**USD_DECIMALS
 
 DETAIL_DUST = "dust"
+# Coverage is below debt, but slashable collateral still covers a liquidation.
 DETAIL_SHORTFALL = "shortfall"
+# Slashable collateral is below debt: a liquidation cannot repay the loan.
+DETAIL_UNBACKED = "unbacked"
 
 CACHE_KEY_AGENT_PREFIX = "CAP_AGENT_"
 CACHE_KEY_AGENT_SET = "CAP_AGENT_SET"
@@ -71,6 +78,7 @@ class AgentState:
 
     address: str
     total_delegation: int
+    total_slashable_collateral: int
     total_debt: int
     ltv: int
     liquidation_threshold: int
@@ -101,8 +109,9 @@ def health_level(
     """Return the severity and state of an agent's position.
 
     Agents without debt are healthy. Debt below ``DUST_DEBT`` is at most LOW. A
-    liquidatable agent whose coverage is below its debt is CRITICAL with the
-    ``DETAIL_SHORTFALL`` state, so it alerts again after the liquidation alert.
+    liquidatable agent is CRITICAL with the ``DETAIL_UNBACKED`` state when its
+    slashable collateral is below its debt, or else ``DETAIL_SHORTFALL`` when its
+    coverage is, so each alerts again after the liquidation alert.
 
     Args:
         agent: Current agent position.
@@ -110,7 +119,8 @@ def health_level(
         previous_detail: State currently latched for this agent.
 
     Returns:
-        The severity, or None when healthy, and ``""``, ``DETAIL_DUST`` or ``DETAIL_SHORTFALL``.
+        The severity, or None when healthy, and ``""``, ``DETAIL_DUST``,
+        ``DETAIL_SHORTFALL`` or ``DETAIL_UNBACKED``.
     """
     if agent.total_debt == 0:
         return None, ""
@@ -127,8 +137,13 @@ def health_level(
         margin=HEALTH_RECOVERY_MARGIN,
     )
     if severity is AlertSeverity.CRITICAL:
-        margin = COVERAGE_RECOVERY_MARGIN if previous_detail == DETAIL_SHORTFALL else Decimal(0)
-        if Decimal(agent.total_delegation) < Decimal(agent.total_debt) * (1 + margin):
+        debt = Decimal(agent.total_debt)
+        margin = COVERAGE_RECOVERY_MARGIN if previous_detail == DETAIL_UNBACKED else Decimal(0)
+        if Decimal(agent.total_slashable_collateral) < debt * (1 + margin):
+            return severity, DETAIL_UNBACKED
+        # An unbacked agent was below debt on coverage too, so it holds this state as well.
+        margin = COVERAGE_RECOVERY_MARGIN if previous_detail in {DETAIL_SHORTFALL, DETAIL_UNBACKED} else Decimal(0)
+        if Decimal(agent.total_delegation) < debt * (1 + margin):
             return severity, DETAIL_SHORTFALL
     return severity, ""
 
@@ -140,15 +155,23 @@ def _health_alert(agent: AgentState, params: LenderParams, severity: AlertSeveri
         title = "CAP agent dust debt"
         floor = HEALTH_WATCH_THRESHOLD
         note = f"Debt is below the {_usd(DUST_DEBT)} floor, so this stays LOW until the position is closed or grows.\n"
+    elif detail == DETAIL_UNBACKED:
+        title = "CAP AGENT SLASHABLE COLLATERAL BELOW DEBT"
+        floor = HEALTH_CRITICAL_THRESHOLD
+        shortfall = max(agent.total_debt - agent.total_slashable_collateral, 0)
+        note = (
+            f"Slashable collateral is {_usd(shortfall)} short of debt. A liquidation recovers at most the "
+            "slashable collateral, so cUSD reserves carry the rest.\n"
+        )
+        dispatch = DISPATCH_ON_SLASHABLE_SHORTFALL
     elif detail == DETAIL_SHORTFALL:
         title = "CAP AGENT COVERAGE BELOW DEBT"
         floor = HEALTH_CRITICAL_THRESHOLD
         shortfall = max(agent.total_debt - agent.total_delegation, 0)
         note = (
-            f"Coverage is {_usd(shortfall)} short of debt. A full liquidation cannot repay this loan, "
-            "so cUSD reserves carry the rest.\n"
+            f"Coverage is {_usd(shortfall)} short of debt. Slashable collateral still exceeds debt, "
+            "so a liquidation can repay this loan.\n"
         )
-        dispatch = DISPATCH_ON_COVERAGE_SHORTFALL
     elif severity is AlertSeverity.CRITICAL:
         title = "CAP AGENT LIQUIDATABLE"
         floor = HEALTH_CRITICAL_THRESHOLD
@@ -170,19 +193,20 @@ def _health_alert(agent: AgentState, params: LenderParams, severity: AlertSeveri
         f"Health: {_ray(agent.health):.3f}\n"
         f"Debt: {_usd(agent.total_debt)}\n"
         f"Coverage: {_usd(agent.total_delegation)}\n"
+        f"Slashable collateral: {_usd(agent.total_slashable_collateral)}\n"
         f"LTV: {_ray(agent.ltv):.2%} (liquidation threshold {_ray(agent.liquidation_threshold):.0%})\n"
         f"{note}"
         f"Alert floor: {floor}; Cap target health: {_ray(params.target_health):.2f}\n"
         f"🔗 Lender {address_link(LENDER)}"
     )
     # Restaker collateral absorbs an agent default before cUSD holders do, so
-    # these notify without triggering emergency withdrawal. A coverage shortfall
-    # follows DISPATCH_ON_COVERAGE_SHORTFALL.
+    # these notify without triggering emergency withdrawal. Slashable collateral
+    # below debt follows DISPATCH_ON_SLASHABLE_SHORTFALL.
     return Alert(severity, message, PROTOCOL, dispatch=dispatch)
 
 
 def check_agent_health(agent: AgentState, params: LenderParams) -> None:
-    """Alert when an agent's health falls through a floor or its coverage falls below debt.
+    """Alert when an agent's health falls through a floor, or its coverage or slashable collateral falls below debt.
 
     Each agent alerts once per level and again when its state changes. HIGH and
     CRITICAL repeat while they last (see ``utils.alert_reminder``).
@@ -271,11 +295,12 @@ def load_agents(client: Any) -> tuple[LenderParams, list[AgentState], list[str]]
         if position is None:
             failed.append(agent)
             continue
-        delegation_value, _slashable, debt, ltv, liquidation_threshold, health = (int(value) for value in position)
+        delegation_value, slashable, debt, ltv, liquidation_threshold, health = (int(value) for value in position)
         states.append(
             AgentState(
                 address=agent,
                 total_delegation=delegation_value,
+                total_slashable_collateral=slashable,
                 total_debt=debt,
                 ltv=ltv,
                 liquidation_threshold=liquidation_threshold,

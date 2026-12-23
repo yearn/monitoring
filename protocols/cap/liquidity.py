@@ -59,6 +59,10 @@ CACHE_KEY_ORACLE = "CAP_ORACLE"
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 
 
+class CapReadError(RuntimeError):
+    """A read one check needs failed. The other checks still run."""
+
+
 @dataclass(frozen=True)
 class AssetReserve:
     """One cUSD reserve asset's liquidity and status at the pinned block."""
@@ -68,8 +72,9 @@ class AssetReserve:
     decimals: int
     withdrawable: int
     total_supplied: int
-    cusd_paused: bool
-    lender_paused: bool
+    # None when the pause read failed.
+    cusd_paused: bool | None
+    lender_paused: bool | None
 
     @property
     def withdrawable_units(self) -> Decimal:
@@ -100,30 +105,38 @@ class AssetOracle:
     staleness: int
     primary: OracleFeed
     backup: OracleFeed
+    # True when the adapter config or the staleness limit could not be read.
+    config_failed: bool = False
 
 
 @dataclass(frozen=True)
 class ReserveDirectory:
-    """Asset list, vaults and oracle adapter config, read before the per-asset calls."""
+    """Asset list, vaults and oracle adapter config, read before the per-asset calls.
+
+    An oracle entry is None when its read failed.
+    """
 
     block_number: int
     assets: list[str]
     vaults: list[str]
-    staleness: list[int]
-    primary: list[tuple[str, bytes]]
-    backup: list[tuple[str, bytes]]
+    staleness: list[int | None]
+    primary: list[tuple[str, bytes] | None]
+    backup: list[tuple[str, bytes] | None]
 
 
 @dataclass(frozen=True)
 class ReserveSnapshot:
-    """Everything the liquidity checks read, pinned to one block."""
+    """Everything the liquidity checks read, pinned to one block.
+
+    ``protocol_paused`` and ``total_supply`` are None when their read failed.
+    """
 
     assets: list[str]
-    protocol_paused: bool
+    protocol_paused: bool | None
     reserves: list[AssetReserve]
     oracles: list[AssetOracle]
     block_timestamp: int
-    total_supply: int
+    total_supply: int | None
 
 
 def _to_int(value: Any) -> int:
@@ -137,26 +150,30 @@ def _format_units(raw_value: int) -> Decimal:
     return Decimal(raw_value) / (Decimal(10) ** CUSD_DECIMALS)
 
 
-def _dispatch_id(key: str, severity: AlertSeverity) -> str:
-    """Return the emergency id of this breach level, creating it before the send.
+def _dispatch_state(key: str) -> tuple[AlertSeverity | None, str]:
+    """Return the level the current breach is held at and the emergency id sent for it.
 
-    A retry after a failed Telegram send reuses the id, so the emergency webhook
-    is not sent a second time for the same breach.
+    This is kept apart from the Telegram latch in ``utils.breach``, which moves
+    only after Telegram takes the alert. While Telegram is down that latch stays
+    empty, and a share crossing a limit back and forth would otherwise look like
+    a new breach, and dispatch, each time.
     """
-    cache_key = f"{key}_dispatch_id"
-    level, _, dispatch_id = str(get_last_value_for_key_from_file(cache_filename, cache_key) or "").partition("|")
-    if level == severity.value and dispatch_id:
-        return dispatch_id
-    dispatch_id = uuid4().hex
-    write_last_value_to_file(cache_filename, cache_key, f"{severity.value}|{dispatch_id}")
-    return dispatch_id
+    stored = str(get_last_value_for_key_from_file(cache_filename, f"{key}_dispatch") or "")
+    level, _, dispatch_id = stored.partition("|")
+    return (AlertSeverity(level) if level else None), dispatch_id
 
 
-def _clear_dispatch_id(key: str) -> None:
-    """Drop a stored emergency id once the breach is delivered or has recovered."""
-    cache_key = f"{key}_dispatch_id"
-    if str(get_last_value_for_key_from_file(cache_filename, cache_key) or "") not in {"", "0"}:
-        write_last_value_to_file(cache_filename, cache_key, "")
+def _set_dispatch_state(key: str, severity: AlertSeverity | None, dispatch_id: str = "") -> None:
+    """Store the level the breach is held at, or clear it once the breach is over."""
+    if (severity, dispatch_id) != _dispatch_state(key):
+        value = f"{severity.value}|{dispatch_id}" if severity is not None else ""
+        write_last_value_to_file(cache_filename, f"{key}_dispatch", value)
+
+
+def _rearm(key: str) -> None:
+    """End the current breach, so the next one alerts and dispatches as new."""
+    update_breach(key, None)
+    _set_dispatch_state(key, None)
 
 
 def _liquidity_severity(ratio: Decimal, previous: AlertSeverity | None) -> AlertSeverity | None:
@@ -196,6 +213,8 @@ def check_total_liquidity(reserves: list[AssetReserve]) -> None:
     This is the alert that triggers emergency withdrawal. It alerts once per
     level, repeats while it lasts (see ``utils.alert_reminder``), and holds a
     level until the share recovers past the limit by ``LIQUIDITY_RECOVERY_MARGIN``.
+    Emergency withdrawal is dispatched once each time the level rises, whether
+    or not Telegram takes the alert.
 
     Args:
         reserves: Every cUSD reserve asset read at one block.
@@ -207,15 +226,16 @@ def check_total_liquidity(reserves: list[AssetReserve]) -> None:
             logger.info("%s", line)
         if total_supplied <= 0:
             logger.warning("CAP total TVL is zero; skipping withdrawable liquidity ratio check")
+            # Nothing is left to withdraw, so a breach after reserves return is a new one.
+            _rearm(CACHE_KEY_LIQUIDITY)
             return
 
         ratio = total_withdrawable / total_supplied
         logger.info("CAP withdrawable liquidity: %.2f%% of total TVL %s", ratio * Decimal(100), total_supplied)
-        previous, _ = latched(CACHE_KEY_LIQUIDITY)
-        severity = _liquidity_severity(ratio, previous)
+        held, dispatch_id = _dispatch_state(CACHE_KEY_LIQUIDITY)
+        severity = _liquidity_severity(ratio, held)
         if severity is None:
-            update_breach(CACHE_KEY_LIQUIDITY, None)
-            _clear_dispatch_id(CACHE_KEY_LIQUIDITY)
+            _rearm(CACHE_KEY_LIQUIDITY)
             return
 
         threshold = _threshold(severity)
@@ -229,12 +249,17 @@ def check_total_liquidity(reserves: list[AssetReserve]) -> None:
             f"Threshold: {threshold:.0%} of TVL ({total_supplied * threshold:,.6f})\n"
             f"🔗 cUSD {address_link(CUSD)}"
         )
-        # update_breach sends, and so dispatches, only when the level rises. A later
-        # run at the same or a lower level sends a reminder, which never dispatches.
-        rising = previous is None or (severity is AlertSeverity.CRITICAL and previous is not AlertSeverity.CRITICAL)
-        dispatch_id = _dispatch_id(CACHE_KEY_LIQUIDITY, severity) if rising else None
-        update_breach(CACHE_KEY_LIQUIDITY, Alert(severity, message, PROTOCOL, dispatch_id=dispatch_id))
-        _clear_dispatch_id(CACHE_KEY_LIQUIDITY)
+        # A rise gets a new emergency id, stored before the send. A later run at the
+        # same level carries the same id, so a retry after a failed Telegram send is
+        # dropped by the dispatch queue. A fall to a lower level does not dispatch:
+        # the worse level already did.
+        if held is None or (severity is AlertSeverity.CRITICAL and held is not AlertSeverity.CRITICAL):
+            dispatch_id = uuid4().hex
+        elif severity is not held:
+            dispatch_id = ""
+        _set_dispatch_state(CACHE_KEY_LIQUIDITY, severity, dispatch_id)
+        alert = Alert(severity, message, PROTOCOL, dispatch=bool(dispatch_id), dispatch_id=dispatch_id or None)
+        update_breach(CACHE_KEY_LIQUIDITY, alert)
 
 
 def check_asset_liquidity(reserve: AssetReserve, reserves: list[AssetReserve]) -> None:
@@ -295,16 +320,26 @@ def check_asset_set(assets: list[str]) -> None:
     alert_on_list_change(CACHE_KEY_ASSET_SET, assets, build_alert)
 
 
-def check_paused(protocol_paused: bool, reserves: list[AssetReserve]) -> None:
+def check_paused(protocol_paused: bool | None, reserves: list[AssetReserve]) -> None:
     """Alert when cUSD or a Lender reserve is paused, and again when the paused set changes.
 
     A cUSD pause blocks mints and redemptions (HIGH, repeated daily while it
     lasts). A Lender reserve pause only blocks new borrowing (MEDIUM).
 
     Args:
-        protocol_paused: Result of ``cUSD.paused()``.
+        protocol_paused: Result of ``cUSD.paused()``, or None when the read failed.
         reserves: Every cUSD reserve asset read at one block.
+
+    Raises:
+        CapReadError: A pause read failed. The latch is left as it was.
     """
+    unread = (
+        (["cUSD.paused()"] if protocol_paused is None else [])
+        + [f"cUSD.paused({reserve.symbol})" for reserve in reserves if reserve.cusd_paused is None]
+        + [f"Lender.reservesData({reserve.symbol})" for reserve in reserves if reserve.lender_paused is None]
+    )
+    if unread:
+        raise CapReadError(f"CAP pause state was not checked, reads failed: {', '.join(unread)}")
     cusd_items = (["cUSD (all assets)"] if protocol_paused else []) + [
         f"cUSD {reserve.symbol}" for reserve in reserves if reserve.cusd_paused
     ]
@@ -323,19 +358,28 @@ def check_paused(protocol_paused: bool, reserves: list[AssetReserve]) -> None:
 
 
 def _feed_problem(symbol: str, label: str, feed: OracleFeed, staleness: int, now: int) -> tuple[str, str] | None:
-    """Return a latch token and a detail line when ``feed`` is stale, zero or unreadable.
+    """Return a latch token and a detail line when ``feed`` cannot give ``getPrice`` a usable price.
 
     ``PriceOracle.getPrice`` hides a bad primary behind a good backup and reverts
-    when both are bad, so each adapter is judged on its own. An unconfigured backup
-    is not a problem. The checks match ``getPrice``: a zero price is rejected, and
-    so is an age strictly above the limit, including a limit of zero.
+    when both are bad, so each adapter is judged on its own. The checks match
+    ``getPrice``: a zero price is rejected, and so is an age strictly above the
+    limit, including a limit of zero. Two cases make ``getPrice`` revert even
+    with a good backup: an unset primary adapter, whose empty answer cannot be
+    decoded, and a timestamp after the block, which underflows the age. An
+    unset backup is not a problem.
     """
     if not feed.configured:
+        if label == "primary":
+            return f"{symbol}:{label}:unset", f"{symbol} {label}: no adapter is set, so getPrice reverts"
         return None
     if feed.failed:
         return f"{symbol}:{label}:failed", f"{symbol} {label}: read failed"
     if feed.price == 0:
         return f"{symbol}:{label}:zero", f"{symbol} {label}: price is zero"
+    if feed.updated > now:
+        ahead = feed.updated - now
+        detail = f"{symbol} {label}: price {feed.price}, timestamp {ahead:,}s after the block, so getPrice reverts"
+        return f"{symbol}:{label}:future", detail
     age = now - feed.updated
     if age > staleness:
         detail = f"{symbol} {label}: price {feed.price}, updated {age:,}s ago (limit {staleness:,}s)"
@@ -344,7 +388,10 @@ def _feed_problem(symbol: str, label: str, feed: OracleFeed, staleness: int, now
 
 
 def check_oracle_staleness(oracles: list[AssetOracle], now: int) -> None:
-    """Alert when a reserve asset's primary feed, or a configured backup, is stale, zero or unreadable.
+    """Alert when a reserve asset's primary feed, or a configured backup, cannot give a usable price.
+
+    That is a feed that is stale, zero, unreadable or dated after the block, a
+    primary adapter that is not set, or oracle config that could not be read.
 
     Args:
         oracles: Per-asset primary and backup adapter results at the pinned block.
@@ -352,6 +399,10 @@ def check_oracle_staleness(oracles: list[AssetOracle], now: int) -> None:
     """
     problems, details = [], []
     for oracle in oracles:
+        if oracle.config_failed:
+            problems.append(f"{oracle.symbol}:config:failed")
+            details.append(f"{oracle.symbol}: oracle config read failed, so its prices were not checked")
+            continue
         for label, feed in ("primary", oracle.primary), ("backup", oracle.backup):
             problem = _feed_problem(oracle.symbol, label, feed, oracle.staleness, now)
             if problem is not None:
@@ -411,16 +462,19 @@ def _is_zero_address(address: str) -> bool:
     return int(address, 16) == 0
 
 
-def _oracle_config(value: Any) -> tuple[str, bytes]:
-    """Normalize ``priceOracleData`` into an adapter address and its calldata payload."""
+def _oracle_config(value: Any) -> tuple[str, bytes] | None:
+    """Normalize ``priceOracleData`` into an adapter address and its calldata payload, or None when the read failed."""
+    if value is None:
+        return None
     adapter, payload = value[0], value[1]
     if isinstance(payload, str):
         payload = bytes.fromhex(payload.removeprefix("0x"))
     return Web3.to_checksum_address(adapter), bytes(payload)
 
 
-def _oracle_feed(configured: bool, result: Any) -> OracleFeed:
-    """Build a feed from an adapter staticcall, which is None when it reverted."""
+def _oracle_feed(config: tuple[str, bytes] | None, result: Any) -> OracleFeed:
+    """Build a feed from its adapter config and staticcall result, which is None when it reverted."""
+    configured = config is not None and not _is_zero_address(config[0])
     if not configured:
         return OracleFeed(configured=False, failed=False, price=0, updated=0)
     if result is None:
@@ -433,7 +487,8 @@ def load_directory(client: Any) -> ReserveDirectory:
 
     Costs three RPC calls: the block number, ``cUSD.assets()``, and one multicall.
     The asset list is available before that multicall so a list change can alert
-    even when a later vault read fails.
+    even when a later vault read fails. The oracle reads may fail without
+    stopping the liquidity check; a failed one is None in the directory.
 
     Args:
         client: Mainnet Web3 client.
@@ -449,9 +504,9 @@ def load_directory(client: Any) -> ReserveDirectory:
     for asset in assets:
         calls += [
             Call(ctoken, "fractionalReserveVault", (asset,)),
-            Call(oracle, "priceOracleData", (asset,)),
-            Call(oracle, "priceBackupOracleData", (asset,)),
-            Call(oracle, "staleness", (asset,)),
+            Call(oracle, "priceOracleData", (asset,), allow_failure=True),
+            Call(oracle, "priceBackupOracleData", (asset,), allow_failure=True),
+            Call(oracle, "staleness", (asset,), allow_failure=True),
         ]
     rows = aggregate3(client, calls, block_number) if calls else []
     vaults, primary, backup, staleness = [], [], [], []
@@ -460,7 +515,9 @@ def load_directory(client: Any) -> ReserveDirectory:
         vaults.append(vault)
         primary.append(_oracle_config(primary_data))
         backup.append(_oracle_config(backup_data))
-        staleness.append(int(max_age))
+        staleness.append(int(max_age) if max_age is not None else None)
+        if primary[-1] is None or backup[-1] is None or max_age is None:
+            logger.warning("CAP oracle config read failed for %s", assets[index])
     return ReserveDirectory(block_number, assets, vaults, staleness, primary, backup)
 
 
@@ -468,7 +525,8 @@ def load_snapshot(client: Any, directory: ReserveDirectory) -> ReserveSnapshot:
     """Read balances, pauses, supply and each configured oracle adapter at ``directory``'s block.
 
     An asset whose fractional reserve vault is unset contributes only cUSD's direct
-    token balance. Adapter staticcalls may revert without hiding the other reads.
+    token balance. Only the balance reads the liquidity check needs are required:
+    a pause, supply or adapter read may fail without hiding the others.
     ``getPrice`` is not used: it returns the backup timestamp once the primary is stale.
 
     Args:
@@ -484,7 +542,11 @@ def load_snapshot(client: Any, directory: ReserveDirectory) -> ReserveSnapshot:
     vault_abi = load_abi("common-abi/YearnV3Vault.json")
     erc20_abi = load_abi("common-abi/ERC20.json")
 
-    calls = [block_timestamp_call(client), Call(ctoken, "paused()"), Call(ctoken, "totalSupply")]
+    calls = [
+        block_timestamp_call(client),
+        Call(ctoken, "paused()", allow_failure=True),
+        Call(ctoken, "totalSupply", allow_failure=True),
+    ]
     vault_assets = []
     for asset, vault_address in zip(directory.assets, directory.vaults, strict=True):
         token = client.eth.contract(address=asset, abi=erc20_abi)
@@ -497,14 +559,15 @@ def load_snapshot(client: Any, directory: ReserveDirectory) -> ReserveSnapshot:
             Call(token, "decimals", allow_failure=True),
             Call(token, "symbol", allow_failure=True),
             Call(ctoken, "totalSupplies", (asset,)),
-            Call(ctoken, "paused(address)", (asset,)),
-            Call(lender, "reservesData", (asset,)),
+            Call(ctoken, "paused(address)", (asset,), allow_failure=True),
+            Call(lender, "reservesData", (asset,), allow_failure=True),
         ]
     feed_slots: list[tuple[int, str]] = []
     for index, (primary, backup) in enumerate(zip(directory.primary, directory.backup, strict=True)):
-        for label, (adapter, payload) in ("primary", primary), ("backup", backup):
-            if _is_zero_address(adapter):
+        for label, config in ("primary", primary), ("backup", backup):
+            if config is None or _is_zero_address(config[0]):
                 continue
+            adapter, payload = config
             target = client.eth.contract(address=adapter, abi=[])
             calls.append(
                 Call(
@@ -540,9 +603,9 @@ def load_snapshot(client: Any, directory: ReserveDirectory) -> ReserveSnapshot:
                 decimals=int(decimals) if decimals is not None else 18,
                 withdrawable=withdrawable + int(balance),
                 total_supplied=int(supplied),
-                cusd_paused=bool(asset_paused),
+                cusd_paused=bool(asset_paused) if asset_paused is not None else None,
                 # reservesData: (id, vault, debtToken, interestReceiver, decimals, paused, minBorrow)
-                lender_paused=bool(reserve_data[5]),
+                lender_paused=bool(reserve_data[5]) if reserve_data is not None else None,
             )
         )
     feed_results: dict[tuple[int, str], Any] = {}
@@ -550,19 +613,28 @@ def load_snapshot(client: Any, directory: ReserveDirectory) -> ReserveSnapshot:
         feed_results[slot] = take()
     oracles = []
     for index, symbol in enumerate(symbols):
-        primary = _oracle_feed(not _is_zero_address(directory.primary[index][0]), feed_results.get((index, "primary")))
-        backup = _oracle_feed(not _is_zero_address(directory.backup[index][0]), feed_results.get((index, "backup")))
+        primary = _oracle_feed(directory.primary[index], feed_results.get((index, "primary")))
+        backup = _oracle_feed(directory.backup[index], feed_results.get((index, "backup")))
         if primary.failed or backup.failed:
             logger.warning("CAP oracle adapter read failed for %s", symbol)
-        oracles.append(AssetOracle(symbol, directory.staleness[index], primary, backup))
+        max_age = directory.staleness[index]
+        config_failed = max_age is None or directory.primary[index] is None or directory.backup[index] is None
+        oracles.append(AssetOracle(symbol, max_age or 0, primary, backup, config_failed))
     return ReserveSnapshot(
         assets=directory.assets,
-        protocol_paused=bool(protocol_paused),
+        protocol_paused=bool(protocol_paused) if protocol_paused is not None else None,
         reserves=reserves,
         oracles=oracles,
         block_timestamp=int(block_timestamp),
-        total_supply=int(total_supply),
+        total_supply=int(total_supply) if total_supply is not None else None,
     )
+
+
+def _check_large_mint(total_supply: int | None) -> None:
+    """Run the large-mint check, failing on its own when ``totalSupply`` could not be read."""
+    if total_supply is None:
+        raise CapReadError("CAP large mint was not checked: cUSD.totalSupply() read failed")
+    check_large_mint(total_supply)
 
 
 def main() -> None:
@@ -586,7 +658,7 @@ def main() -> None:
     checks += [
         ("pauses", lambda: check_paused(snapshot.protocol_paused, reserves)),
         ("oracles", lambda: check_oracle_staleness(snapshot.oracles, snapshot.block_timestamp)),
-        ("large mint", lambda: check_large_mint(snapshot.total_supply)),
+        ("large mint", lambda: _check_large_mint(snapshot.total_supply)),
     ]
     run_checks(checks, label)
 

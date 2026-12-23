@@ -37,6 +37,7 @@ class AssetSpec:
     backup_price: int = 10**8
     staleness: int = 86_400
     has_vault: bool = True
+    has_primary: bool = True
     primary_fails: bool = False
     backup_fails: bool = False
 
@@ -101,8 +102,13 @@ def run_monitor(
     current_supply: int = 1_000_000 * 10**18,
     protocol_paused: bool = False,
     oracle_reverts: bool = False,
+    failing_reads: frozenset[str] = frozenset(),
 ) -> None:
-    """Run the monitor once against mocked direct calls and multicalls."""
+    """Run the monitor once against mocked direct calls and multicalls.
+
+    A function named in ``failing_reads`` reverts: None when the call allows
+    failure, as Multicall3 reports it, and an error otherwise.
+    """
     assets = [f"0x{i:040x}" for i in range(1, len(specs) + 1)]
     by_asset = dict(zip(assets, specs, strict=True))
     by_vault = {f"0x{(300 + i):040x}": spec for i, spec in enumerate(specs)}
@@ -111,6 +117,10 @@ def run_monitor(
     def answer(call: Call) -> object:
         address, name = call.contract.address, call.function
         arg = str(call.args[0]) if call.args else ""
+        if name in failing_reads:
+            if not call.allow_failure:
+                raise MulticallError(f"Multicall subcall reverted: {name}({arg})")
+            return None
         if name == "fractionalReserveVault":
             spec = by_asset[arg]
             index = assets.index(arg)
@@ -144,6 +154,8 @@ def run_monitor(
         if name == "reservesData":
             return (0, "vault", "debt", "receiver", spec.decimals, spec.lender_paused, 0)
         if name == "priceOracleData":
+            if not spec.has_primary:
+                return ("0x" + "0" * 40, b"")
             return (f"0x{(100 + assets.index(arg)):040x}", b"\x01")
         if name == "priceBackupOracleData":
             if spec.backup_age is None:
@@ -335,7 +347,43 @@ def test_failed_liquidity_alert_retries_with_the_same_dispatch_id(
     assert severities(harness) == [AlertSeverity.HIGH] * 3
     assert harness.alerts[0].dispatch_id
     assert len({alert.dispatch_id for alert in harness.alerts}) == 1
-    assert harness.cache[f"{liquidity.CACHE_KEY_LIQUIDITY}_dispatch_id"] == ""
+
+
+def test_telegram_outage_dispatches_once_while_liquidity_hovers_at_the_critical_limit(
+    monkeypatch: pytest.MonkeyPatch, harness: Harness
+) -> None:
+    harness.failing = {AlertSeverity.HIGH, AlertSeverity.CRITICAL}
+    for withdrawable in [29, 31, 29]:
+        with pytest.raises(CheckFailuresError, match="total liquidity"):
+            run_monitor(monkeypatch, harness, [AssetSpec(withdrawable * 10**17, 100 * 10**18)])
+
+    # The level held 3.1% inside the recovery margin, and every retry carries the first id.
+    assert severities(harness) == [AlertSeverity.CRITICAL] * 3
+    assert all(alert.dispatch for alert in harness.alerts)
+    assert len({alert.dispatch_id for alert in harness.alerts}) == 1
+
+    # Leaving CRITICAL while Telegram is still down notifies at HIGH without a second dispatch.
+    with pytest.raises(CheckFailuresError, match="total liquidity"):
+        run_monitor(monkeypatch, harness, [AssetSpec(5 * 10**18, 100 * 10**18)])
+    assert harness.alerts[-1].severity is AlertSeverity.HIGH
+    assert harness.alerts[-1].dispatch is False
+
+    # Falling back into CRITICAL is a new rise and gets its own id.
+    with pytest.raises(CheckFailuresError, match="total liquidity"):
+        run_monitor(monkeypatch, harness, [AssetSpec(2 * 10**18, 100 * 10**18)])
+    assert harness.alerts[-1].severity is AlertSeverity.CRITICAL
+    assert harness.alerts[-1].dispatch_id not in {None, harness.alerts[0].dispatch_id}
+
+
+def test_zero_tvl_rearms_the_liquidity_breach(monkeypatch: pytest.MonkeyPatch, harness: Harness) -> None:
+    breached = [AssetSpec(2 * 10**18, 100 * 10**18)]
+    run_monitor(monkeypatch, harness, breached)
+    run_monitor(monkeypatch, harness, [AssetSpec(0, 0)])
+    run_monitor(monkeypatch, harness, breached)
+
+    assert severities(harness) == [AlertSeverity.CRITICAL, AlertSeverity.CRITICAL]
+    assert all(alert.dispatch for alert in harness.alerts)
+    assert len({alert.dispatch_id for alert in harness.alerts}) == 2
 
 
 @pytest.mark.parametrize(
@@ -431,6 +479,89 @@ def test_zero_price_alerts_like_the_oracle_rejects_it(monkeypatch: pytest.Monkey
     assert severities(harness) == [AlertSeverity.HIGH]
     assert "USDC primary: price is zero" in harness.alerts[0].message
     assert "backup" not in harness.alerts[0].message
+
+
+def test_unset_primary_adapter_alerts_even_with_a_fresh_backup(
+    monkeypatch: pytest.MonkeyPatch, harness: Harness
+) -> None:
+    run_monitor(monkeypatch, harness, [AssetSpec(50 * 10**18, 100 * 10**18, has_primary=False)])
+
+    assert severities(harness) == [AlertSeverity.HIGH]
+    assert "USDC primary: no adapter is set, so getPrice reverts" in harness.alerts[0].message
+    assert "backup" not in harness.alerts[0].message
+    assert not any(call[0] == "oracleAdapter" and call[1][1] == "primary" for call in harness.calls)
+
+
+@pytest.mark.parametrize(("price_age", "expect_alert"), [(0, False), (-1, True), (-600, True)])
+def test_price_dated_after_the_block_alerts(
+    monkeypatch: pytest.MonkeyPatch, harness: Harness, price_age: int, expect_alert: bool
+) -> None:
+    run_monitor(monkeypatch, harness, [AssetSpec(50 * 10**18, 100 * 10**18, price_age=price_age)])
+
+    assert severities(harness) == ([AlertSeverity.HIGH] if expect_alert else [])
+    if price_age == -600:
+        assert "USDC primary: price 100000000, timestamp 600s after the block" in harness.alerts[0].message
+
+
+def test_zero_price_dated_after_the_block_is_reported_as_zero(
+    monkeypatch: pytest.MonkeyPatch, harness: Harness
+) -> None:
+    # getPrice checks the price first and never reaches the age for a zero price.
+    run_monitor(monkeypatch, harness, [AssetSpec(50 * 10**18, 100 * 10**18, price=0, price_age=-600)])
+
+    assert "USDC primary: price is zero" in harness.alerts[0].message
+
+
+@pytest.mark.parametrize("failing", ["priceOracleData", "priceBackupOracleData", "staleness"])
+def test_failed_oracle_config_read_alerts_without_blocking_the_liquidity_check(
+    monkeypatch: pytest.MonkeyPatch, harness: Harness, failing: str
+) -> None:
+    specs = [AssetSpec(2 * 10**18, 100 * 10**18)]
+    run_monitor(monkeypatch, harness, specs, failing_reads=frozenset({failing}))
+    run_monitor(monkeypatch, harness, specs, failing_reads=frozenset({failing}))
+
+    assert severities(harness) == [AlertSeverity.CRITICAL, AlertSeverity.HIGH]
+    assert harness.alerts[0].dispatch is True
+    assert "USDC: oracle config read failed, so its prices were not checked" in harness.alerts[1].message
+    assert harness.alerts[1].dispatch is False
+
+
+@pytest.mark.parametrize(
+    ("failing", "named"),
+    [
+        ("paused()", "cUSD.paused()"),
+        ("paused(address)", "cUSD.paused(USDC)"),
+        ("reservesData", "Lender.reservesData(USDC)"),
+    ],
+)
+def test_failed_pause_read_fails_only_the_pause_check(
+    monkeypatch: pytest.MonkeyPatch, harness: Harness, failing: str, named: str
+) -> None:
+    paused = AssetSpec(2 * 10**18, 100 * 10**18, cusd_paused=True)
+    run_monitor(monkeypatch, harness, [paused])
+    latch = harness.cache[liquidity.CACHE_KEY_PAUSE]
+    harness.alerts.clear()
+
+    with pytest.raises(CheckFailuresError, match="pauses") as error:
+        run_monitor(monkeypatch, harness, [paused], failing_reads=frozenset({failing}))
+
+    assert f"reads failed: {named}" in str(error.value)
+    # The unknown pause state neither alerts nor clears what was latched.
+    assert harness.alerts == []
+    assert harness.cache[liquidity.CACHE_KEY_PAUSE] == latch
+    assert liquidity.CACHE_KEY_LAST_SUPPLY in harness.supply
+
+
+def test_failed_total_supply_read_fails_only_the_large_mint_check(
+    monkeypatch: pytest.MonkeyPatch, harness: Harness
+) -> None:
+    with pytest.raises(CheckFailuresError, match="large mint"):
+        run_monitor(
+            monkeypatch, harness, [AssetSpec(2 * 10**18, 100 * 10**18)], failing_reads=frozenset({"totalSupply"})
+        )
+
+    assert severities(harness) == [AlertSeverity.CRITICAL]
+    assert harness.supply == {}
 
 
 def test_stale_primary_alerts_while_backup_is_fresh(monkeypatch: pytest.MonkeyPatch, harness: Harness) -> None:

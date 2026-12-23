@@ -43,12 +43,18 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, str], list[Alert
 
 
 def state(
-    health: str, *, debt: int = 1_000_000, coverage: int = 2_000_000, address: str = AGENT_A
+    health: str,
+    *,
+    debt: int = 1_000_000,
+    coverage: int = 2_000_000,
+    slashable: int | None = None,
+    address: str = AGENT_A,
 ) -> agents.AgentState:
-    """Build an agent with ``health`` given as a decimal string and USD debt and coverage."""
+    """Build an agent with ``health`` as a decimal string and USD amounts; slashable defaults to coverage."""
     return agents.AgentState(
         address=address,
         total_delegation=coverage * USD,
+        total_slashable_collateral=(coverage if slashable is None else slashable) * USD,
         total_debt=debt * USD,
         ltv=RAY // 2,
         liquidation_threshold=8 * RAY // 10,
@@ -57,25 +63,29 @@ def state(
 
 
 @pytest.mark.parametrize(
-    ("health", "debt", "coverage", "expected"),
+    ("health", "debt", "coverage", "slashable", "expected"),
     [
-        ("0.999", 1_000_000, 2_000_000, (CRITICAL, "")),
-        ("1.0", 1_000_000, 2_000_000, (HIGH, "")),
-        ("1.099", 1_000_000, 2_000_000, (HIGH, "")),
-        ("1.10", 1_000_000, 2_000_000, (LOW, "")),
-        ("1.249", 1_000_000, 2_000_000, (LOW, "")),
-        ("1.25", 1_000_000, 2_000_000, (None, "")),
-        ("0.5", 0, 2_000_000, (None, "")),
-        ("0.087", 521, 57, (LOW, agents.DETAIL_DUST)),
-        ("0.087", 10_000, 2_000_000, (CRITICAL, "")),
-        ("0.8", 1_000_000, 1_000_000, (CRITICAL, "")),
-        ("0.72", 1_000_000, 900_000, (CRITICAL, agents.DETAIL_SHORTFALL)),
+        ("0.999", 1_000_000, 2_000_000, None, (CRITICAL, "")),
+        ("1.0", 1_000_000, 2_000_000, None, (HIGH, "")),
+        ("1.099", 1_000_000, 2_000_000, None, (HIGH, "")),
+        ("1.10", 1_000_000, 2_000_000, None, (LOW, "")),
+        ("1.249", 1_000_000, 2_000_000, None, (LOW, "")),
+        ("1.25", 1_000_000, 2_000_000, None, (None, "")),
+        ("0.5", 0, 2_000_000, None, (None, "")),
+        ("0.087", 521, 57, None, (LOW, agents.DETAIL_DUST)),
+        ("0.087", 10_000, 2_000_000, None, (CRITICAL, "")),
+        ("0.8", 1_000_000, 1_000_000, None, (CRITICAL, "")),
+        # Coverage is below debt, but a liquidation is paid from slashable collateral.
+        ("0.72", 1_000_000, 900_000, 1_500_000, (CRITICAL, agents.DETAIL_SHORTFALL)),
+        ("0.72", 1_000_000, 900_000, 1_000_000, (CRITICAL, agents.DETAIL_SHORTFALL)),
+        ("0.72", 1_000_000, 900_000, 999_999, (CRITICAL, agents.DETAIL_UNBACKED)),
+        ("0.72", 1_000_000, 900_000, None, (CRITICAL, agents.DETAIL_UNBACKED)),
     ],
 )
 def test_health_level_boundaries(
-    health: str, debt: int, coverage: int, expected: tuple[AlertSeverity | None, str]
+    health: str, debt: int, coverage: int, slashable: int | None, expected: tuple[AlertSeverity | None, str]
 ) -> None:
-    assert agents.health_level(state(health, debt=debt, coverage=coverage)) == expected
+    assert agents.health_level(state(health, debt=debt, coverage=coverage, slashable=slashable)) == expected
 
 
 def test_health_level_holds_until_it_recovers_by_the_margin() -> None:
@@ -83,11 +93,17 @@ def test_health_level_holds_until_it_recovers_by_the_margin() -> None:
     assert agents.health_level(state("1.27"), LOW) == (None, "")
     assert agents.health_level(state("1.26", debt=521), LOW, agents.DETAIL_DUST) == (LOW, agents.DETAIL_DUST)
     # A shortfall holds until coverage exceeds debt by the coverage margin.
-    held = state("0.808", coverage=1_010_000)
+    held = state("0.808", coverage=1_010_000, slashable=1_500_000)
     assert agents.health_level(held, CRITICAL, agents.DETAIL_SHORTFALL) == (CRITICAL, agents.DETAIL_SHORTFALL)
     assert agents.health_level(held, CRITICAL, "") == (CRITICAL, "")
-    recovered = state("0.824", coverage=1_030_000)
+    recovered = state("0.824", coverage=1_030_000, slashable=1_500_000)
     assert agents.health_level(recovered, CRITICAL, agents.DETAIL_SHORTFALL) == (CRITICAL, "")
+    # So does slashable collateral below debt, which then still holds the coverage state.
+    unbacked = state("0.72", coverage=900_000, slashable=1_010_000)
+    assert agents.health_level(unbacked, CRITICAL, agents.DETAIL_UNBACKED) == (CRITICAL, agents.DETAIL_UNBACKED)
+    assert agents.health_level(unbacked, CRITICAL, "") == (CRITICAL, agents.DETAIL_SHORTFALL)
+    backed = state("0.808", coverage=1_010_000, slashable=1_030_000)
+    assert agents.health_level(backed, CRITICAL, agents.DETAIL_UNBACKED) == (CRITICAL, agents.DETAIL_SHORTFALL)
 
 
 def test_health_alerts_once_per_level_without_dispatch(harness: tuple[dict[str, str], list[Alert]]) -> None:
@@ -121,16 +137,39 @@ def test_coverage_below_debt_alerts_again_after_the_liquidation_alert(
     _, alerts = harness
 
     agents.check_agent_health(state("0.98"), PARAMS)
-    agents.check_agent_health(state("0.72", coverage=900_000), PARAMS)
-    agents.check_agent_health(state("0.70", coverage=880_000), PARAMS)
+    agents.check_agent_health(state("0.72", coverage=900_000, slashable=1_500_000), PARAMS)
+    agents.check_agent_health(state("0.70", coverage=880_000, slashable=1_500_000), PARAMS)
 
     assert [a.severity for a in alerts] == [CRITICAL, CRITICAL]
     assert "*CAP AGENT COVERAGE BELOW DEBT*" in alerts[1].message
     assert "Coverage is $100,000 short of debt" in alerts[1].message
+    assert "Slashable collateral: $1,500,000" in alerts[1].message
+    assert "a liquidation can repay this loan" in alerts[1].message
     assert alerts[1].dispatch is False
 
-    monkeypatch.setattr(agents, "DISPATCH_ON_COVERAGE_SHORTFALL", True)
-    agents.check_agent_health(state("0.72", coverage=900_000, address=AGENT_B), PARAMS)
+    # Coverage below debt never dispatches: the liquidation is still fully paid.
+    monkeypatch.setattr(agents, "DISPATCH_ON_SLASHABLE_SHORTFALL", True)
+    agents.check_agent_health(state("0.72", coverage=900_000, slashable=1_500_000, address=AGENT_B), PARAMS)
+    assert alerts[2].dispatch is False
+
+
+def test_slashable_collateral_below_debt_alerts_as_its_own_state(
+    harness: tuple[dict[str, str], list[Alert]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, alerts = harness
+
+    agents.check_agent_health(state("0.72", coverage=900_000, slashable=1_500_000), PARAMS)
+    agents.check_agent_health(state("0.72", coverage=900_000, slashable=950_000), PARAMS)
+    agents.check_agent_health(state("0.72", coverage=900_000, slashable=940_000), PARAMS)
+
+    assert [a.severity for a in alerts] == [CRITICAL, CRITICAL]
+    assert "*CAP AGENT SLASHABLE COLLATERAL BELOW DEBT*" in alerts[1].message
+    assert "Slashable collateral is $50,000 short of debt" in alerts[1].message
+    assert "cUSD reserves carry the rest" in alerts[1].message
+    assert alerts[1].dispatch is False
+
+    monkeypatch.setattr(agents, "DISPATCH_ON_SLASHABLE_SHORTFALL", True)
+    agents.check_agent_health(state("0.72", coverage=900_000, slashable=950_000, address=AGENT_B), PARAMS)
     assert alerts[2].dispatch is True
 
 
@@ -231,7 +270,7 @@ def test_one_failed_delivery_does_not_skip_the_other_agents(
 
 def test_load_agents_reads_everything_in_one_multicall(monkeypatch: pytest.MonkeyPatch) -> None:
     positions = {
-        AGENT_A: (9 * USD, 9 * USD, 6 * USD, RAY // 2, 8 * RAY // 10, 12 * RAY // 10),
+        AGENT_A: (9 * USD, 11 * USD, 6 * USD, RAY // 2, 8 * RAY // 10, 12 * RAY // 10),
         AGENT_B: (0, 0, 0, 0, 8 * RAY // 10, 2**256 - 1),
     }
     multicalls: list[tuple[list[Call], int]] = []
@@ -257,6 +296,7 @@ def test_load_agents_reads_everything_in_one_multicall(monkeypatch: pytest.Monke
     assert failed == []
     assert [s.address for s in states] == [AGENT_A, AGENT_B]
     assert states[0].total_debt == 6 * USD and states[0].health == 12 * RAY // 10
+    assert states[0].total_delegation == 9 * USD and states[0].total_slashable_collateral == 11 * USD
     assert states[1].health == 2**256 - 1
     assert direct_calls == [BLOCK]
     assert len(multicalls) == 1
