@@ -364,9 +364,12 @@ def decode_state(raw: object) -> JuniorState:
         raise ValueError(f"InfiniFi junior cache is unreadable: {error}") from error
 
 
-def indexed_positions(from_block: int, to_block: int, since: int | None = None) -> list[dict]:
-    """Read unwinding history from Envio once it has indexed the requested block."""
-    return fetch_indexed_rows({UNWINDING_MODULE}, from_block, to_block, _UNWIND_STREAM, since)
+def indexed_positions(from_block: int, to_block: int, since: int | None = None, fail_fast: bool = False) -> list[dict]:
+    """Read unwinding history from Envio once it has indexed the requested block.
+
+    ``fail_fast`` is for the live delivery loop; see ``fetch_indexed_rows``.
+    """
+    return fetch_indexed_rows({UNWINDING_MODULE}, from_block, to_block, _UNWIND_STREAM, since, fail_fast)
 
 
 def indexed_unwind_log(row: dict) -> dict:
@@ -410,7 +413,7 @@ def live_unwind_message(client: Web3Client, event_row: dict, log: dict) -> str |
     index = int(event_row["logIndex"])
     cutoff = timestamp - WAVE_SECONDS
     index_start = indexed_event_start_block()
-    history = indexed_positions(index_start, block, cutoff)
+    history = indexed_positions(index_start, block, cutoff, fail_fast=True)
     previous = sum(
         int(row["amount"])
         for row in history

@@ -39,7 +39,11 @@ GraphQLPost = Callable[[str, dict[str, Any]], dict[str, Any]]
 
 
 def http_poster(
-    url: str, timeout: int = 30, retries: int | None = None, backoff_factor: float | None = None
+    url: str,
+    timeout: int = 30,
+    retries: int | None = None,
+    backoff_factor: float | None = None,
+    max_retry_after: float | None = None,
 ) -> GraphQLPost:
     """Return a GraphQL POST function bound to ``url`` with retries on transient errors.
 
@@ -55,6 +59,8 @@ def http_poster(
             the subscriber keeps the short default so a throttled reconcile cycle
             ends well inside its watchdog deadline and the next cycle retries.
         backoff_factor: Multiplier for exponential backoff. Defaults as ``retries``.
+        max_retry_after: Longest ``Retry-After`` wait honored, in seconds. Defaults
+            to the shared limit; live delivery loops pass ``envio_live_retry_options()``.
     """
     local = threading.local()
 
@@ -73,6 +79,7 @@ def http_poster(
                 json={"query": query, "variables": variables},
                 retries=retries,
                 backoff_factor=backoff_factor,
+                max_retry_after=max_retry_after,
             )
             return response.json()
         except (requests.RequestException, ValueError) as exc:

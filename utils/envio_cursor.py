@@ -73,6 +73,28 @@ def save_cursor(namespace: str, key: str, cursor: EventCursor) -> None:
     )
 
 
+def load_seen_ids(namespace: str, key: str) -> dict[str, int]:
+    """Return the event ids a stream already processed near its cursor, each with its block number.
+
+    A monitor that re-reads blocks below its cursor uses them to process an event once.
+
+    Raises:
+        RuntimeError: The stored value is not an id-to-block mapping.
+    """
+    raw = store.state_get(namespace, f"{key}:seen")
+    if raw is None:
+        return {}
+    try:
+        return {str(event_id): int(block) for event_id, block in json.loads(raw).items()}
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"Invalid Envio seen ids for {namespace} {key}: {raw[:200]}") from exc
+
+
+def save_seen_ids(namespace: str, key: str, seen: dict[str, int]) -> None:
+    """Persist the event ids a stream processed near its cursor."""
+    store.state_set(namespace, f"{key}:seen", json.dumps(seen))
+
+
 def load_or_init_start_ts(namespace: str, key: str, default_ts: int) -> int:
     """Return the persisted first-run lookback floor, storing ``default_ts`` if none exists.
 

@@ -4,9 +4,11 @@ import json
 import sys
 from decimal import Decimal
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import requests
+from eth_utils import to_checksum_address
 
 from protocols.yearn import alert_large_flows as monitor
 from utils.alert import Alert
@@ -362,3 +364,131 @@ def test_no_cache_reads_the_lookback_window_and_saves_nothing(harness: Harness, 
 
     assert harness.alerted_txs() == ["0xA", "0xA"]
     assert load_cursor(monitor.STATE_NAMESPACE, "1:deposit") is None
+
+
+def test_skipped_telegram_send_leaves_the_flow_for_the_next_run(
+    harness: Harness, envio: FakeEnvio, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    envio.events.append(make_event("0xA", block_number=100))
+    envio.events.append(make_event("0xB", block_number=101))
+    envio.events.append(make_event("0xC", block_number=102, flow_type="withdraw"))
+
+    def skipping_send(alert: Alert) -> bool:
+        # What send_alert does in debug mode or without credentials: no error, no delivery.
+        if "[0xB]" in alert.message:
+            return False
+        return harness._send_alert(alert)
+
+    monkeypatch.setattr(monitor, "send_alert", skipping_send)
+    with caplog.at_level("INFO", logger="alert_large_flows"):
+        harness.run()
+
+    # The deposit stream stops at the undelivered flow; the withdraw stream still completes.
+    assert harness.alerted_txs() == ["0xA", "0xC"]
+    assert load_cursor(monitor.STATE_NAMESPACE, "1:deposit") == EventCursor(100, 0)
+    assert len(harness.errors) == 1 and "Telegram skipped 1 alert" in harness.errors[0] and "0xB" in harness.errors[0]
+    assert "incomplete:" in caplog.text and "complete: processed" not in caplog.text.replace("incomplete:", "")
+
+    monkeypatch.setattr(monitor, "send_alert", harness._send_alert)
+    harness.now += HOUR
+    harness.run()
+
+    assert harness.alerted_txs() == ["0xA", "0xC", "0xB"]
+
+
+def test_flow_indexed_late_below_the_cursor_is_alerted_once(
+    harness: Harness, envio: FakeEnvio, caplog: pytest.LogCaptureFixture
+) -> None:
+    envio.events.append(make_event("0xA", block_number=1000, timestamp=NOW - 600))
+    envio.events.append(make_event("0xB", usd=10, block_number=1010, timestamp=NOW - 480))
+    harness.run()
+    assert harness.alerted_txs() == ["0xA"]
+    assert load_cursor(monitor.STATE_NAMESPACE, "1:deposit") == EventCursor(1010, 0)
+
+    # A large deposit shows up in an earlier block after the cursor passed it: a late
+    # commit by the indexer, or a reorg that replaced the block.
+    envio.events.append(make_event("0xC", block_number=1005, timestamp=NOW - 540))
+    harness.now += HOUR
+    with caplog.at_level("WARNING", logger="alert_large_flows"):
+        harness.run()
+
+    assert harness.alerted_txs() == ["0xA", "0xC"]
+    assert "appeared at or before the cursor" in caplog.text
+    # The cursor never moves back, and the re-read flows are not alerted again.
+    assert load_cursor(monitor.STATE_NAMESPACE, "1:deposit") == EventCursor(1010, 0)
+
+    harness.now += HOUR
+    harness.run()
+    assert harness.alerted_txs() == ["0xA", "0xC"]
+
+
+def test_rescan_covers_the_chain_overlap_and_forgets_older_ids() -> None:
+    cursor = EventCursor(10_000, 3, NOW)
+
+    assert monitor.rescan_start(1, cursor) == EventCursor(10_000 - 64, -1)
+    assert monitor.rescan_start(1, cursor).block_timestamp == NOW - monitor.OVERLAP_FLOOR_SECONDS
+    assert monitor.rescan_start(8453, cursor).block_number == 10_000 - 600
+    # A first run has no block cursor: its lookback floor is the start.
+    assert monitor.rescan_start(1, EventCursor(0, -1, NOW - 7200)) == EventCursor(0, -1)
+    assert monitor.rescan_start(1, EventCursor(0, -1, NOW - 7200)).block_timestamp == NOW - 7200
+
+    seen = {"old": 9_935, "edge": 9_936, "new": 10_000}
+    assert monitor.seen_in_window(1, seen, cursor) == {"edge": 9_936, "new": 10_000}
+
+
+def test_flow_older_than_the_overlap_is_not_read_again(harness: Harness, envio: FakeEnvio) -> None:
+    envio.events.append(make_event("0xA", usd=10, block_number=5000, timestamp=NOW - 600))
+    harness.run()
+
+    envio.calls.clear()
+    harness.now += HOUR
+    harness.run()
+
+    start = envio.calls[0][(1, "deposit")]
+    assert (start.block_number, start.log_index) == (5000 - 64, -1)
+    assert start.block_timestamp == NOW - 600 - monitor.OVERLAP_FLOOR_SECONDS
+
+
+def test_total_supply_is_read_with_a_checksummed_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: list[str] = []
+
+    class Client:
+        def get_contract(self, address: str, _abi: list) -> Any:
+            if address != to_checksum_address(address):
+                raise ValueError("web3 rejects a non-checksum address")
+            asked.append(address)
+            return MagicMock()
+
+        def execute(self, _call: Any) -> int:
+            return 5 * 10**18
+
+    monkeypatch.setattr(monitor.ChainManager, "get_client", lambda _chain: Client())
+    monkeypatch.setattr(monitor, "_total_supply_cache", {})
+
+    # Envio may return the vault address lowercased.
+    assert monitor.get_vault_total_supply(1, WETH_MAINNET.lower(), 18) == Decimal(5)
+    assert asked == [to_checksum_address(WETH_MAINNET)]
+
+
+def test_backlog_left_for_the_next_run_is_not_reported_complete(
+    harness: Harness, envio: FakeEnvio, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(monitor, "MAX_PAGES", 2)
+    for index, tx in enumerate(("0xA", "0xB", "0xC")):
+        envio.events.append(make_event(tx, block_number=100 + index))
+
+    with caplog.at_level("INFO", logger="alert_large_flows"):
+        harness.run("--page-size", "1")
+
+    assert harness.alerted_txs() == ["0xA", "0xB"]
+    assert "backlog_streams=1" in caplog.text and "incomplete:" in caplog.text
+    assert "complete: processed" not in caplog.text.replace("incomplete:", "")
+    assert harness.errors == []
+
+    caplog.clear()
+    harness.now += HOUR
+    with caplog.at_level("INFO", logger="alert_large_flows"):
+        harness.run("--page-size", "5")
+
+    assert harness.alerted_txs() == ["0xA", "0xB", "0xC"]
+    assert "complete: processed=1 alerted=1" in caplog.text

@@ -18,6 +18,9 @@ logger = get_logger("utils.http_client")
 # the request at once: retrying before the server allows it only adds load, and the
 # caller's next scheduled run or cycle is the better retry.
 MAX_RETRY_AFTER_SECONDS = 30.0
+# The same limit for a read on a live delivery loop, which has its own backoff
+# and must keep reporting progress.
+LIVE_MAX_RETRY_AFTER_SECONDS = 5.0
 # Each wait grows by up to this share, so clients throttled together do not retry together.
 RETRY_JITTER_RATIO = 0.25
 
@@ -36,6 +39,16 @@ def envio_retry_options() -> dict[str, Any]:
     the event subscriber keeps the default so its cycles stay short.
     """
     return {"retries": Config.get_envio_retry_count(), "backoff_factor": Config.get_envio_backoff_factor()}
+
+
+def envio_live_retry_options() -> dict[str, Any]:
+    """Return the ``request_with_retry`` retry budget for Envio reads on a live delivery loop.
+
+    The default short retries, and a throttling wait above
+    ``LIVE_MAX_RETRY_AFTER_SECONDS`` fails the read at once. A throttled read
+    then ends within seconds and the loop retries the event with its own backoff.
+    """
+    return {"max_retry_after": LIVE_MAX_RETRY_AFTER_SECONDS}
 
 
 def describe_request_error(exc: Exception) -> str:
@@ -85,6 +98,7 @@ def request_with_retry(
     timeout: float | None = None,
     log_errors: bool = True,
     session: requests.Session | None = None,
+    max_retry_after: float | None = None,
     **kwargs: Any,
 ) -> requests.Response:
     """Make an HTTP request with exponential backoff retry on transient errors.
@@ -93,7 +107,7 @@ def request_with_retry(
     timeouts. Raises immediately on other 4xx client errors.
 
     A valid ``Retry-After`` on a 429 or 503 replaces a shorter backoff wait, and one
-    above ``MAX_RETRY_AFTER_SECONDS`` raises at once. Every wait gets up to
+    above ``max_retry_after`` raises at once. Every wait gets up to
     ``RETRY_JITTER_RATIO`` of random jitter on top.
 
     Args:
@@ -105,6 +119,8 @@ def request_with_retry(
         log_errors: Log terminal failures. Disable when the caller reports its own failure.
         session: Send through this session to reuse its pooled connections. A session
             must not be shared across threads.
+        max_retry_after: Longest ``Retry-After`` wait honored, in seconds. Defaults to
+            ``MAX_RETRY_AFTER_SECONDS``.
         **kwargs: Additional arguments passed to requests.request().
 
     Returns:
@@ -119,6 +135,8 @@ def request_with_retry(
         backoff_factor = Config.get_backoff_factor()
     if timeout is None:
         timeout = Config.get_request_timeout()
+    if max_retry_after is None:
+        max_retry_after = MAX_RETRY_AFTER_SECONDS
 
     last_exception: Exception | None = None
     for attempt in range(retries + 1):
@@ -138,13 +156,13 @@ def request_with_retry(
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
             last_exception = e
 
-        if retry_after is not None and retry_after > MAX_RETRY_AFTER_SECONDS:
+        if retry_after is not None and retry_after > max_retry_after:
             if log_errors:
                 logger.error(
                     "Request to %s asked to retry after %.0fs, above the %.0fs limit: %s",
                     url,
                     retry_after,
-                    MAX_RETRY_AFTER_SECONDS,
+                    max_retry_after,
                     last_exception,
                 )
             raise last_exception

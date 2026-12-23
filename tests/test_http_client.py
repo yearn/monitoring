@@ -176,6 +176,27 @@ def test_retry_after_above_the_limit_fails_without_waiting(monkeypatch: pytest.M
     assert sleeps == []
 
 
+def test_live_budget_fails_on_a_wait_the_default_budget_honors(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(http_client.time, "sleep", lambda _seconds: None)
+    live = http_client.envio_live_retry_options()
+    assert live == {"max_retry_after": http_client.LIVE_MAX_RETRY_AFTER_SECONDS}
+
+    for options, expected_attempts in ((live, 1), ({}, 2)):
+        responses = [_throttled("10"), _response(200)]
+        attempts: list[str] = []
+
+        def request(method: str, _url: str, **_kwargs: object) -> requests.Response:
+            attempts.append(method)
+            return responses[len(attempts) - 1]
+
+        monkeypatch.setattr(http_client.requests, "request", request)
+        try:
+            http_client.request_with_retry("get", "https://example.com/data", retries=3, backoff_factor=1.0, **options)
+        except requests.HTTPError:
+            pass
+        assert len(attempts) == expected_attempts
+
+
 @pytest.mark.parametrize("header", [None, "", "soon", "-5", "1.5"])
 def test_invalid_retry_after_falls_back_to_backoff(monkeypatch: pytest.MonkeyPatch, header: str | None) -> None:
     sleeps, attempts = _run_with_sleeps(

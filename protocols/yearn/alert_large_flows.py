@@ -11,14 +11,24 @@ from decimal import Decimal, getcontext
 from typing import TypedDict
 
 from dotenv import load_dotenv
+from eth_utils import to_checksum_address
 
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.chains import EXPLORER_URLS, Chain
 from utils.defillama import fetch_prices
-from utils.envio_cursor import EventCursor, cursor_from_event, load_cursor, load_or_init_start_ts, save_cursor
+from utils.envio_cursor import (
+    EventCursor,
+    cursor_from_event,
+    load_cursor,
+    load_or_init_start_ts,
+    load_seen_ids,
+    save_cursor,
+    save_seen_ids,
+)
 from utils.http_client import envio_retry_options
 from utils.subscriber.envio import EnvioQueryError, GraphQLPost, address_variants, entity_rows, http_poster
+from utils.subscriber.reconcile import DEFAULT_REORG_OVERLAP_BLOCKS, REORG_OVERLAP_BLOCKS
 from utils.telegram import send_envio_error_message, send_error_message
 from utils.web3_wrapper import ChainManager
 
@@ -40,6 +50,11 @@ DEFAULT_LOOKBACK_SECONDS = 7200
 DEFAULT_PAGE_SIZE = 1000
 # Pages read per run. A longer backlog continues from the saved cursors on the next run.
 MAX_PAGES = 20
+# Every run re-reads the blocks just below a stream's cursor (the subscriber's reorg
+# overlap, 15 to 20 minutes per chain): a reorg, or a row Envio commits late, can add
+# a flow at or before a position the cursor already passed. The query's timestamp
+# floor moves back this far with it, well past the time those blocks span.
+OVERLAP_FLOOR_SECONDS = 3600
 
 # One ordered event stream: (chain ID, flow type).
 StreamKey = tuple[int, str]
@@ -210,13 +225,30 @@ class FlowValuationError(Exception):
     """A flow has no token price and no readable vault totalSupply, so it cannot be judged."""
 
 
+class FlowAlertSkippedError(Exception):
+    """Telegram skipped a flow's alert (debug mode or missing credentials), so nobody received it."""
+
+
 @dataclass
 class RunResult:
     """What one run read and alerted on."""
 
     processed: int = 0
     alerted: int = 0
+    # Flows first seen at or before a saved cursor: indexed late, or added by a reorg.
+    recovered: int = 0
     unvalued: list[str] = field(default_factory=list)
+    undelivered: list[str] = field(default_factory=list)
+    # Streams that still had events to read after MAX_PAGES.
+    backlog: int = 0
+
+
+@dataclass
+class RunState:
+    """What a run persists per stream, filled as events are processed so a failed run keeps it."""
+
+    cursors: dict[StreamKey, EventCursor] = field(default_factory=dict)
+    seen: dict[StreamKey, dict[str, int]] = field(default_factory=dict)
 
 
 def state_key(chain_id: int, flow_type: str) -> str:
@@ -254,6 +286,24 @@ def initial_cursor(chain_id: int, flow_type: str, floor_ts: int, use_state: bool
     if cursor is not None:
         return cursor
     return EventCursor(0, -1, load_or_init_start_ts(STATE_NAMESPACE, key, floor_ts))
+
+
+def rescan_start(chain_id: int, cursor: EventCursor) -> EventCursor:
+    """Return where a run starts reading: the stream's cursor moved back by the chain's overlap.
+
+    A stream on its first run has no block cursor and starts at its lookback floor.
+    """
+    if cursor.block_number <= 0:
+        return cursor
+    overlap = REORG_OVERLAP_BLOCKS.get(chain_id, DEFAULT_REORG_OVERLAP_BLOCKS)
+    floor = None if cursor.block_timestamp is None else max(0, cursor.block_timestamp - OVERLAP_FLOOR_SECONDS)
+    return EventCursor(max(0, cursor.block_number - overlap), -1, floor)
+
+
+def seen_in_window(chain_id: int, seen: dict[str, int], cursor: EventCursor) -> dict[str, int]:
+    """Keep the seen ids a later run can still re-read: those in the overlap below ``cursor``."""
+    lowest = rescan_start(chain_id, cursor).block_number
+    return {event_id: block for event_id, block in seen.items() if block >= lowest}
 
 
 def format_units(value: str, decimals: int) -> Decimal:
@@ -400,7 +450,8 @@ def get_vault_total_supply(chain_id: int, vault_address: str, decimals: int) -> 
     try:
         chain = Chain.from_chain_id(chain_id)
         client = ChainManager.get_client(chain)
-        contract = client.get_contract(vault_address, ERC20_ABI)
+        # Envio may store the address lowercased; web3 only accepts the checksummed form.
+        contract = client.get_contract(to_checksum_address(vault_address), ERC20_ABI)
         total_supply_raw = client.execute(contract.functions.totalSupply().call)
     except Exception as exc:
         _logger.warning("failed to fetch totalSupply for %s: %s", vault_address, exc)
@@ -417,7 +468,12 @@ def send_large_flow_alert(
     amount: Decimal,
     value: Decimal | None,
 ) -> None:
-    """Send the alert for one large flow."""
+    """Send the alert for one large flow.
+
+    Raises:
+        FlowAlertSkippedError: Telegram skipped the message. The caller must not
+            record the flow as handled.
+    """
     chain = Chain.from_chain_id(vault["chain_id"])
     explorer_base = EXPLORER_URLS.get(vault["chain_id"])
     tx_hash = event["transactionHash"]
@@ -440,7 +496,8 @@ def send_large_flow_alert(
         message_lines.append(f"👤 From: [{from_address}]({from_url})" if from_url else f"👤 From: {from_address}")
 
     message = "\n".join(message_lines)
-    send_alert(Alert(AlertSeverity.LOW, message, PROTOCOL))
+    if not send_alert(Alert(AlertSeverity.LOW, message, PROTOCOL)):
+        raise FlowAlertSkippedError(f"{vault['symbol']} {event['type']} in tx {tx_hash} on chain {vault['chain_id']}")
 
 
 def resolve_threshold_usd(event: dict, vault: VaultConfig, default_threshold_usd: Decimal) -> Decimal:
@@ -475,6 +532,8 @@ def evaluate_event(event: dict, threshold_usd: Decimal) -> bool:
     Raises:
         FlowValuationError: Neither a token price nor the vault totalSupply could
             be read. The caller must not move the cursor past this event.
+        FlowAlertSkippedError: The flow is large but Telegram skipped its alert.
+            The caller must not move the cursor past this event.
     """
     tx_from = (event.get("transactionFrom") or "").lower()
     if tx_from == IGNORED_FROM_ADDRESS:
@@ -523,12 +582,15 @@ def monitor_flows(
     floor_ts: int,
     page_size: int,
     use_state: bool,
-    pending: dict[StreamKey, EventCursor],
+    state: RunState,
 ) -> RunResult:
-    """Read every stream's new events in order and alert on the large ones.
+    """Read every stream's events in order and alert on the large ones.
 
-    A stream's cursor is staged in ``pending`` only after its event was judged
-    and any alert for it was sent, so a failure leaves the event for the next run.
+    A stream is read from its overlap below the saved cursor (``rescan_start``).
+    Events already processed there are skipped by id, so one that appears late is
+    judged once and nothing is alerted twice. A stream's cursor and seen ids are
+    staged in ``state`` only after an event was judged and any alert for it was
+    delivered, so a failure leaves the event for the next run.
 
     Args:
         post: GraphQL POST function for the Envio endpoint.
@@ -536,20 +598,25 @@ def monitor_flows(
         threshold_usd: Default USD threshold (mainnet).
         floor_ts: Unix time a stream without saved state starts from.
         page_size: Most events read per stream and request.
-        use_state: False ignores saved cursors.
-        pending: Filled with the last processed cursor of each stream that advanced.
+        use_state: False ignores saved cursors and seen ids.
+        state: Filled with the cursor and seen ids of each stream that progressed.
 
     Returns:
-        Counts of processed and alerted events, and the flows that could not be valued.
+        Counts of processed and alerted events, and the flows that were deferred.
 
     Raises:
-        EnvioQueryError: An Envio read failed. ``pending`` holds the progress made before it.
+        EnvioQueryError: An Envio read failed. ``state`` holds the progress made before it.
     """
-    cursors = {
+    saved = {
         (chain_id, flow_type): initial_cursor(chain_id, flow_type, floor_ts, use_state)
         for chain_id in chain_ids
         if vault_addresses(chain_id)
         for flow_type in FLOW_ENTITY
+    }
+    cursors = {key: rescan_start(key[0], cursor) for key, cursor in saved.items()}
+    seen = {
+        key: seen_in_window(key[0], load_seen_ids(STATE_NAMESPACE, state_key(*key)), cursor) if use_state else {}
+        for key, cursor in saved.items()
     }
     result = RunResult()
     for _ in range(MAX_PAGES):
@@ -565,22 +632,54 @@ def monitor_flows(
                     event_cursor = cursor_from_event(event)
                     if event_cursor <= cursor:
                         continue
-                    event["type"] = key[1]
-                    if evaluate_event(event, threshold_usd):
-                        result.alerted += 1
-                    pending[key] = cursor = event_cursor
-                    result.processed += 1
+                    event_id = str(event["id"])
+                    if event_id not in seen[key]:
+                        event["type"] = key[1]
+                        if evaluate_event(event, threshold_usd):
+                            result.alerted += 1
+                        seen[key][event_id] = event_cursor.block_number
+                        state.seen[key] = seen[key]
+                        result.processed += 1
+                        if event_cursor <= saved[key]:
+                            result.recovered += 1
+                            _logger.warning(
+                                "%s event %s in tx %s appeared at or before the cursor (indexed late or reorg)",
+                                stream_alias(key),
+                                event_id,
+                                event["transactionHash"],
+                            )
+                    cursor = event_cursor
+                    if event_cursor > saved[key]:
+                        state.cursors[key] = event_cursor
             except FlowValuationError as exc:
                 # The stream stops here and keeps its cursor, so the next run retries this flow.
                 _logger.error("cannot value %s; stream %s stops until the next run", exc, stream_alias(key))
                 result.unvalued.append(str(exc))
+                continue
+            except FlowAlertSkippedError as exc:
+                _logger.error("alert for %s was not delivered; stream %s stops until the next run", exc, key)
+                result.undelivered.append(str(exc))
                 continue
             if len(rows) >= page_size:
                 unfinished[key] = cursor
         cursors = unfinished
     if cursors:
         _logger.warning("backlog exceeds %d pages for %d stream(s); continuing next run", MAX_PAGES, len(cursors))
+        result.backlog = len(cursors)
     return result
+
+
+def save_state(state: RunState) -> None:
+    """Persist each stream's seen ids, then its cursor.
+
+    The ids go first: a run that stops in between re-reads flows it already
+    alerted on and skips them, where the other order could alert them again.
+    """
+    for key, seen in state.seen.items():
+        cursor = state.cursors.get(key) or load_cursor(STATE_NAMESPACE, state_key(*key)) or EventCursor(0, -1)
+        save_seen_ids(STATE_NAMESPACE, state_key(*key), seen_in_window(key[0], seen, cursor))
+    for key, cursor in state.cursors.items():
+        save_cursor(STATE_NAMESPACE, state_key(*key), cursor)
 
 
 def main() -> None:
@@ -632,7 +731,7 @@ def main() -> None:
 
     chain_ids = [int(x.strip()) for x in args.chain_ids.split(",") if x.strip()]
     use_state = not args.no_cache
-    pending: dict[StreamKey, EventCursor] = {}
+    state = RunState()
     post = http_poster(ENVIO_GRAPHQL_URL, timeout=ENVIO_REQUEST_TIMEOUT_SECONDS, **envio_retry_options())
     try:
         result = monitor_flows(
@@ -642,7 +741,7 @@ def main() -> None:
             int(time.time()) - args.since_seconds,
             args.page_size,
             use_state,
-            pending,
+            state,
         )
     except EnvioQueryError as exc:
         # Reported once here. The run ends cleanly and unread streams keep their cursors.
@@ -655,21 +754,35 @@ def main() -> None:
         return
     finally:
         if use_state:
-            for (chain_id, flow_type), cursor in pending.items():
-                save_cursor(STATE_NAMESPACE, state_key(chain_id, flow_type), cursor)
+            save_state(state)
 
+    if result.recovered:
+        _logger.warning("%d flow(s) appeared at or before a saved cursor and were processed", result.recovered)
+    if not (result.unvalued or result.undelivered or result.backlog):
+        _logger.info("complete: processed=%d alerted=%d", result.processed, result.alerted)
+        return
+    _logger.error(
+        "incomplete: processed=%d alerted=%d unvalued=%d undelivered=%d backlog_streams=%d",
+        result.processed,
+        result.alerted,
+        len(result.unvalued),
+        len(result.undelivered),
+        result.backlog,
+    )
     if result.unvalued:
-        _logger.error(
-            "incomplete: processed=%d alerted=%d unvalued=%d", result.processed, result.alerted, len(result.unvalued)
-        )
         send_error_message(
             f"⚠️ Large Flow Alert: {len(result.unvalued)} flow(s) had no token price and no readable "
             "totalSupply. They and later flows on the same chain are retried on the next run:\n"
             + "\n".join(result.unvalued),
             PROTOCOL,
         )
-        return
-    _logger.info("complete: processed=%d alerted=%d", result.processed, result.alerted)
+    if result.undelivered:
+        send_error_message(
+            f"⚠️ Large Flow Alert: Telegram skipped {len(result.undelivered)} alert(s) (debug mode or missing "
+            "credentials). They and later flows on the same chain are retried on the next run:\n"
+            + "\n".join(result.undelivered),
+            PROTOCOL,
+        )
 
 
 if __name__ == "__main__":

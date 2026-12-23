@@ -258,7 +258,7 @@ def test_live_wave_uses_event_order_within_the_block(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr("protocols.infinifi.junior.read_junior_total", lambda *_: 1_000_000 * unit)
     monkeypatch.setattr(
         "protocols.infinifi.junior.indexed_positions",
-        lambda *_: [
+        lambda *_, **__: [
             {"eventName": "UnwindingStarted", "blockNumber": 10, "logIndex": 0, "amount": str(90_000 * unit)},
             {"eventName": "UnwindingStarted", "blockNumber": 10, "logIndex": 2, "amount": str(15_000 * unit)},
         ],
@@ -282,7 +282,8 @@ def test_live_wave_counts_only_indexed_starts(monkeypatch: pytest.MonkeyPatch) -
     row = {"blockNumber": start_block + 1_000, "logIndex": 1, "transactionHash": "0xab"}
 
     assert live_unwind_message(client, row, log) is None
-    indexed.assert_called_once_with(start_block, row["blockNumber"], SUNDAY - 7 * 24 * 3600)
+    # The live delivery loop reads with the fail-fast budget.
+    indexed.assert_called_once_with(start_block, row["blockNumber"], SUNDAY - 7 * 24 * 3600, fail_fast=True)
     client.get_contract.return_value.events.UnwindingStarted.return_value.get_logs.assert_not_called()
 
 

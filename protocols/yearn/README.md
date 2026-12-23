@@ -101,13 +101,18 @@ An alert is emitted when a single deposit or withdrawal for a tracked vault is g
 
 Each chain and flow type is one stream with its own cursor (block number, log index, block timestamp), stored in the monitor state database under the `yearn.large_flows` namespace. Block numbers are only comparable within a chain, so cursors are never compared across chains. A cursor moves past an event only after the event was judged and any alert for it was sent. A stream that has never seen an event keeps the lookback floor of its first run (`--since-seconds`).
 
-A run ends in one of three ways, each named in its last log line:
+Every run also re-reads the blocks just below each cursor: 64 on Mainnet, 600 on Base, 4,800 on Arbitrum and 1,200 on Katana, the event subscriber's reorg overlap of 15 to 20 minutes. A reorg, or a row the indexer commits late, can add a flow at or before a position the cursor already passed, and a cursor alone would never read it. The ids of the events processed in that overlap are stored next to the cursor (`<chain>:<flow>:seen`), so a re-read event is skipped and only one that is new there is judged. If that id list is lost, flows in the overlap can alert once more. A reorg that moves a flow to another block gives it a new id, so it can also alert twice.
+
+A run ends in one of three ways, each named in its outcome log line:
 
 - `complete`: every stream was read to its end.
 - `skipped`: an Envio read failed after the retry budget, or the response carried GraphQL errors or lacked a stream. One error alert goes to the Envio chat, the process exits cleanly, and the streams keep their cursors, so the next successful run reads everything since the last completed one. Any number of failed runs in a row leaves no gap.
-- `incomplete`: a flow had no token price and no readable `totalSupply`. That stream stops at the flow and retries it next run, the other streams finish, and one error alert names the flows.
+- `incomplete`: some events are left for the next run. The line counts each cause:
+  - `unvalued`: a flow had no token price and no readable `totalSupply`. That stream stops at the flow and retries it next run, the other streams finish, and one error alert names the flows.
+  - `undelivered`: Telegram skipped a flow's alert, which it does without an error in debug mode (`LOG_LEVEL=DEBUG`) or without credentials. The stream stops at the flow, so the cursor does not move past an alert nobody received, and one error alert names the flows.
+  - `backlog_streams`: a stream still had events after 20 pages. It continues from its cursor next run.
 
-If an alert cannot be delivered, the run fails with a crash alert and the flow is retried on the next run.
+If Telegram rejects an alert, the run fails with a crash alert and the flow is retried on the next run.
 
 The first run after this cursor state is introduced has no cursors and reads the last two hours, so a flow alerted in that window by the previous version can alert once more.
 
@@ -123,7 +128,7 @@ Optional flags:
 - `--page-size` (default: `1000`; events read per stream and request)
 - `--since-seconds` (default: `7200`; lookback of a stream with no saved cursor)
 - `--chain-ids` (default: all vault chain IDs — `1,8453,42161,747474`)
-- `--no-cache` (ignore and do not save cursors; reads the `--since-seconds` window)
+- `--no-cache` (ignore and do not save cursors or seen ids; reads the `--since-seconds` window)
 
 ## Small Parent Vault Flows
 
