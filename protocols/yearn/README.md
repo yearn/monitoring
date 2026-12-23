@@ -101,7 +101,7 @@ An alert is emitted when a single deposit or withdrawal for a tracked vault is g
 
 Each chain and flow type is one stream with its own cursor (block number, log index, block timestamp), stored in the monitor state database under the `yearn.large_flows` namespace. Block numbers are only comparable within a chain, so cursors are never compared across chains. A cursor moves past an event only after the event was judged and any alert for it was sent. A stream that has never seen an event keeps the lookback floor of its first run (`--since-seconds`).
 
-Every run also re-reads the blocks just below each cursor: 64 on Mainnet, 600 on Base, 4,800 on Arbitrum and 1,200 on Katana, the event subscriber's reorg overlap of 15 to 20 minutes. A reorg, or a row the indexer commits late, can add a flow at or before a position the cursor already passed, and a cursor alone would never read it. The ids of the events processed in that overlap are stored next to the cursor (`<chain>:<flow>:seen`), so a re-read event is skipped and only one that is new there is judged. If that id list is lost, flows in the overlap can alert once more. A reorg that moves a flow to another block gives it a new id, so it can also alert twice.
+Every run also re-reads the blocks just below each cursor: 64 on Mainnet, 600 on Base, 4,800 on Arbitrum and 1,200 on Katana, the event subscriber's reorg overlap of 15 to 20 minutes. A reorg, or a row the indexer commits late, can add a flow at or before a position the cursor already passed, and a cursor alone would never read it. The flows processed in that overlap are stored next to the cursor (`<chain>:<flow>:seen`), each as its event id, transaction hash and amount, so a re-read flow is skipped and only one that is new there is judged. A reorg that puts another transaction at the same block and log index keeps the event id but changes the transaction, so that flow is judged too. Requests that only re-read processed flows do not count against the 20-page limit of a run. The stored flows are written before the cursor and trimmed only after it, so a run stopped between the writes repeats no alert. If the stored flows are lost, flows in the overlap can alert once more. A reorg that moves a flow to another block gives it a new id, so it can also alert twice.
 
 A run ends in one of three ways, each named in its outcome log line:
 
@@ -110,7 +110,7 @@ A run ends in one of three ways, each named in its outcome log line:
 - `incomplete`: some events are left for the next run. The line counts each cause:
   - `unvalued`: a flow had no token price and no readable `totalSupply`. That stream stops at the flow and retries it next run, the other streams finish, and one error alert names the flows.
   - `undelivered`: Telegram skipped a flow's alert, which it does without an error in debug mode (`LOG_LEVEL=DEBUG`) or without credentials. The stream stops at the flow, so the cursor does not move past an alert nobody received, and one error alert names the flows.
-  - `backlog_streams`: a stream still had events after 20 pages. It continues from its cursor next run.
+  - `backlog_streams`: a stream still had events after 20 pages of unprocessed events. It continues from its cursor next run.
 
 If Telegram rejects an alert, the run fails with a crash alert and the flow is retried on the next run.
 

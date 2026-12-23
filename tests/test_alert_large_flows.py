@@ -492,3 +492,71 @@ def test_backlog_left_for_the_next_run_is_not_reported_complete(
 
     assert harness.alerted_txs() == ["0xA", "0xB", "0xC"]
     assert "complete: processed=1 alerted=1" in caplog.text
+
+
+def test_rereading_the_overlap_does_not_use_up_the_page_budget(
+    harness: Harness, envio: FakeEnvio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for index in range(3):
+        envio.events.append(make_event(f"0xsmall{index}", usd=10, block_number=1000 + index))
+    harness.run()
+    assert load_cursor(monitor.STATE_NAMESPACE, "1:deposit") == EventCursor(1002, 0)
+
+    # More already-processed events sit in the overlap than the run has pages for.
+    monkeypatch.setattr(monitor, "MAX_PAGES", 2)
+    envio.events.append(make_event("0xA", block_number=1003))
+    harness.now += HOUR
+    harness.run("--page-size", "1")
+
+    assert harness.alerted_txs() == ["0xA"]
+    assert load_cursor(monitor.STATE_NAMESPACE, "1:deposit") == EventCursor(1003, 0)
+
+
+def test_reorg_replacement_with_the_same_event_id_is_judged(harness: Harness, envio: FakeEnvio) -> None:
+    original = make_event("0xA", block_number=1000, log_index=0)
+    envio.events.append(original)
+    harness.run()
+    assert harness.alerted_txs() == ["0xA"]
+
+    # A reorg puts another transaction at the same block and log index: same id, different flow.
+    envio.events.remove(original)
+    replacement = make_event("0xB", usd=700_000, block_number=1000, log_index=0)
+    assert replacement["id"] == original["id"]
+    envio.events.append(replacement)
+    harness.now += HOUR
+    harness.run()
+
+    assert harness.alerted_txs() == ["0xA", "0xB"]
+
+    harness.now += HOUR
+    harness.run()
+    assert harness.alerted_txs() == ["0xA", "0xB"]
+
+
+def test_run_stopped_between_state_writes_does_not_repeat_alerts(
+    harness: Harness, envio: FakeEnvio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    envio.events.append(make_event("0xA", block_number=1000))
+    harness.run()
+    assert harness.alerted_txs() == ["0xA"]
+
+    # 0xB is far past 0xA's overlap. The run dies after the seen ids are written, before the cursor is.
+    envio.events.append(make_event("0xB", block_number=5000))
+    save_cursor = monitor.save_cursor
+
+    def interrupted(*_args: object) -> None:
+        raise RuntimeError("process killed")
+
+    monkeypatch.setattr(monitor, "save_cursor", interrupted)
+    harness.now += HOUR
+    with pytest.raises(RuntimeError, match="process killed"):
+        harness.run()
+    assert load_cursor(monitor.STATE_NAMESPACE, "1:deposit") == EventCursor(1000, 0)
+
+    monkeypatch.setattr(monitor, "save_cursor", save_cursor)
+    harness.now += HOUR
+    harness.run()
+
+    # The next run reads from the old cursor again and must still know both flows.
+    assert harness.alerted_txs() == ["0xA", "0xB"]
+    assert load_cursor(monitor.STATE_NAMESPACE, "1:deposit") == EventCursor(5000, 0)

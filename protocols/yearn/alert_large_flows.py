@@ -48,7 +48,8 @@ EVENT_FIELDS = "id assets vaultAddress chainId blockNumber blockTimestamp logInd
 # Lookback of a stream's first run. Later runs resume from the stream's cursor.
 DEFAULT_LOOKBACK_SECONDS = 7200
 DEFAULT_PAGE_SIZE = 1000
-# Pages read per run. A longer backlog continues from the saved cursors on the next run.
+# Requests per run that may bring unprocessed events. A longer backlog continues from the
+# saved cursors on the next run. Requests that only re-read processed events are not counted.
 MAX_PAGES = 20
 # Every run re-reads the blocks just below a stream's cursor (the subscriber's reorg
 # overlap, 15 to 20 minutes per chain): a reorg, or a row Envio commits late, can add
@@ -300,10 +301,19 @@ def rescan_start(chain_id: int, cursor: EventCursor) -> EventCursor:
     return EventCursor(max(0, cursor.block_number - overlap), -1, floor)
 
 
+def seen_key(event: dict) -> str:
+    """Return what identifies a processed flow: its event id, transaction and amount.
+
+    The id alone is a position (chain, block, log index). After a reorg another
+    transaction can take the same position, and that flow has not been judged.
+    """
+    return f"{event['id']}|{str(event['transactionHash']).lower()}|{event['assets']}"
+
+
 def seen_in_window(chain_id: int, seen: dict[str, int], cursor: EventCursor) -> dict[str, int]:
-    """Keep the seen ids a later run can still re-read: those in the overlap below ``cursor``."""
+    """Keep the seen flows a run starting from ``cursor`` can still re-read: those in its overlap."""
     lowest = rescan_start(chain_id, cursor).block_number
-    return {event_id: block for event_id, block in seen.items() if block >= lowest}
+    return {key: block for key, block in seen.items() if block >= lowest}
 
 
 def format_units(value: str, decimals: int) -> Decimal:
@@ -587,8 +597,10 @@ def monitor_flows(
     """Read every stream's events in order and alert on the large ones.
 
     A stream is read from its overlap below the saved cursor (``rescan_start``).
-    Events already processed there are skipped by id, so one that appears late is
-    judged once and nothing is alerted twice. A stream's cursor and seen ids are
+    Flows already processed there are skipped (``seen_key``), so one that appears
+    late is judged once and nothing is alerted twice. Requests that bring only
+    such flows do not count against ``MAX_PAGES``, so re-reading the overlap never
+    keeps a run from reaching new events. A stream's cursor and seen flows are
     staged in ``state`` only after an event was judged and any alert for it was
     delivered, so a failure leaves the event for the next run.
 
@@ -619,9 +631,9 @@ def monitor_flows(
         for key, cursor in saved.items()
     }
     result = RunResult()
-    for _ in range(MAX_PAGES):
-        if not cursors:
-            break
+    budget = MAX_PAGES
+    while cursors and budget > 0:
+        processed_before = result.processed
         pages = load_flow_pages(post, cursors, page_size)
         prefetch_prices([event for rows in pages.values() for event in rows])
         unfinished: dict[StreamKey, EventCursor] = {}
@@ -632,7 +644,7 @@ def monitor_flows(
                     event_cursor = cursor_from_event(event)
                     if event_cursor <= cursor:
                         continue
-                    event_id = str(event["id"])
+                    event_id = seen_key(event)
                     if event_id not in seen[key]:
                         event["type"] = key[1]
                         if evaluate_event(event, threshold_usd):
@@ -663,6 +675,10 @@ def monitor_flows(
             if len(rows) >= page_size:
                 unfinished[key] = cursor
         cursors = unfinished
+        # A request that only re-read processed flows is free. Such requests are
+        # bounded by the stored seen flows, so the loop still ends.
+        if result.processed > processed_before:
+            budget -= 1
     if cursors:
         _logger.warning("backlog exceeds %d pages for %d stream(s); continuing next run", MAX_PAGES, len(cursors))
         result.backlog = len(cursors)
@@ -670,16 +686,21 @@ def monitor_flows(
 
 
 def save_state(state: RunState) -> None:
-    """Persist each stream's seen ids, then its cursor.
+    """Persist each stream's seen flows and cursor so that a stop between writes repeats no alert.
 
-    The ids go first: a run that stops in between re-reads flows it already
-    alerted on and skips them, where the other order could alert them again.
+    The seen flows are written whole before the cursor. Until the cursor is
+    stored the next run starts from the old one, and it needs every flow in the
+    old overlap to skip them. Only once the new cursor is stored are the flows
+    below its overlap dropped.
     """
     for key, seen in state.seen.items():
-        cursor = state.cursors.get(key) or load_cursor(STATE_NAMESPACE, state_key(*key)) or EventCursor(0, -1)
-        save_seen_ids(STATE_NAMESPACE, state_key(*key), seen_in_window(key[0], seen, cursor))
+        save_seen_ids(STATE_NAMESPACE, state_key(*key), seen)
     for key, cursor in state.cursors.items():
         save_cursor(STATE_NAMESPACE, state_key(*key), cursor)
+        seen = state.seen.get(key, {})
+        current = seen_in_window(key[0], seen, cursor)
+        if len(current) < len(seen):
+            save_seen_ids(STATE_NAMESPACE, state_key(*key), current)
 
 
 def main() -> None:
