@@ -13,7 +13,7 @@ them, and the monitors do not scan logs over RPC, so that check is not run.
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from protocols.infinifi.common import USD_STABLE_SYMBOLS, address_link, token_amount, usd, view
+from protocols.infinifi.common import USD_STABLE_SYMBOLS, address_link, batch_call, token_amount, usd, view
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.cache import (
     cache_filename,
@@ -77,21 +77,30 @@ def hold_message(assets: Decimal, pt_balance: Decimal, pt_symbol: str, maturity:
 def _read(client: Web3Client, block_number: int) -> tuple[int, Decimal, int, Decimal, str]:
     """Return maturity, booked assets, asset decimals, PT balance, and the PT symbol."""
     farm = client.get_contract(FARM, _FARM_ABI).functions
-    asset = farm.assetToken().call(block_identifier=block_number)
+    asset, pt, maturity, booked = batch_call(
+        client, [farm.assetToken(), farm.PT(), farm.maturity(), farm.assets()], block_number
+    )
     asset_token = client.get_contract(asset, _ERC20_ABI).functions
-    symbol = str(asset_token.symbol().call(block_identifier=block_number))
-    if symbol not in USD_STABLE_SYMBOLS:
-        raise ValueError(f"PT-reUSD farm asset {symbol} is not a known USD stable")
-    decimals = int(asset_token.decimals().call(block_identifier=block_number))
-    pt = farm.PT().call(block_identifier=block_number)
     pt_token = client.get_contract(pt, _ERC20_ABI).functions
-    pt_decimals = int(pt_token.decimals().call(block_identifier=block_number))
+    symbol, decimals, pt_decimals, pt_raw, pt_symbol = batch_call(
+        client,
+        [
+            asset_token.symbol(),
+            asset_token.decimals(),
+            pt_token.decimals(),
+            pt_token.balanceOf(FARM),
+            pt_token.symbol(),
+        ],
+        block_number,
+    )
+    if str(symbol) not in USD_STABLE_SYMBOLS:
+        raise ValueError(f"PT-reUSD farm asset {symbol} is not a known USD stable")
     return (
-        int(farm.maturity().call(block_identifier=block_number)),
-        token_amount(int(farm.assets().call(block_identifier=block_number)), decimals),
-        decimals,
-        token_amount(int(pt_token.balanceOf(FARM).call(block_identifier=block_number)), pt_decimals),
-        str(pt_token.symbol().call(block_identifier=block_number)),
+        int(maturity),
+        token_amount(int(booked), int(decimals)),
+        int(decimals),
+        token_amount(int(pt_raw), int(pt_decimals)),
+        str(pt_symbol),
     )
 
 

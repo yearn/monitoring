@@ -12,6 +12,7 @@ from decimal import Decimal
 from eth_utils import to_checksum_address
 
 from utils.alert import Alert, send_alert
+from utils.web3_wrapper import Web3Client
 
 EXPLORER = "https://etherscan.io"
 WAD = 10**18
@@ -67,6 +68,25 @@ def view(name: str, outputs: list[str], inputs: list[str] | None = None) -> dict
         "inputs": [{"name": "", "type": kind} for kind in inputs or []],
         "outputs": [{"name": "", "type": kind} for kind in outputs],
     }
+
+
+def batch_call(client: Web3Client, functions: list, block_number: int) -> list:
+    """Read contract calls at one block in a single JSON-RPC batch.
+
+    Args:
+        client: Ethereum RPC client.
+        functions: Bound contract functions, such as ``token.functions.symbol()``.
+        block_number: Block every call is read at.
+
+    Returns:
+        One result per function, in order. Any failing call fails the whole batch.
+    """
+    if not functions:
+        return []
+    with client.batch_requests() as batch:
+        for fn in functions:
+            batch.add(fn.call(block_identifier=block_number))
+        return list(client.execute_batch(batch))
 
 
 def event(name: str, inputs: list[tuple[str, str, bool]]) -> dict:
