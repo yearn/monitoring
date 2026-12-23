@@ -76,7 +76,7 @@ protocols:
 
   cap:
     display_name: "CAP"
-    description: "CAP cUSD liquidity, agent health and governance monitoring on Mainnet"
+    description: "CAP cUSD liquidity, borrower health and governance monitoring on Mainnet"
     cadence: "Hourly"
     tasks:
       - protocols/cap/status.py
@@ -93,8 +93,8 @@ protocols:
         description: "cUSD reserve asset list changes; cUSD (HIGH) or Lender reserve (MEDIUM) pauses"
       - name: "Oracle Prices"
         description: "Primary or configured backup oracle feed for a reserve asset older than its staleness limit, zero, unreadable or dated after the block; primary adapter not set"
-      - name: "Agent Health"
-        description: "Borrowing agent health <1.20 (LOW), <1.10 (HIGH) or <1.0 (CRITICAL), and again when coverage or slashable collateral falls below debt; debt under $10,000 stays LOW"
+      - name: "Borrower Health"
+        description: "Borrower health <1.20 (LOW), <1.10 (HIGH) or <1.0 (CRITICAL), and again when coverage or slashable collateral falls below debt; debt under $10,000 stays LOW"
       - name: "Large cUSD Mints"
         description: "totalSupply growth >5% vs a baseline refreshed daily"
       - name: "Timelock"

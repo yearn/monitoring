@@ -1,7 +1,13 @@
-"""Monitor the health of CAP borrowing agents and their restaker coverage.
+"""Monitor the health of CAP borrowers and the underwriter collateral behind them.
 
-Agents borrow cUSD reserve assets against collateral that restakers delegate to
-them. The Lender reports each agent's debt, coverage and health (liquidation
+Alerts and docs use the names of Cap's app: a borrower borrows cUSD reserve
+assets, and an underwriter delegates the collateral that is slashed if the
+borrower does not repay. Cap's contracts call a borrower address an agent
+(``Lender.agent()``, ``Delegation.agents()``) and an underwriter a delegator or
+restaker, and the code keeps "agent" where it reads those contracts. One
+borrower can have several agent addresses, each backed by one underwriter.
+
+The Lender reports each agent's debt, coverage and health (liquidation
 threshold times coverage over debt, in ray). The Lender only lets anyone open or
 execute a liquidation while health is below 1.0, so the CRITICAL health alert is
 also the liquidation alert; reading ``liquidationStart`` would add nothing earlier.
@@ -54,7 +60,7 @@ COVERAGE_RECOVERY_MARGIN = Decimal("0.02")
 # Whether slashable collateral below debt on a non-dust position triggers
 # emergency withdrawal. Off: every other agent alert only notifies, and the
 # collateral is priced by the Cap oracle. This is the one agent state where
-# restaker collateral no longer absorbs the whole loss, so turn this on to exit on it.
+# the underwriter's collateral no longer absorbs the whole loss, so turn this on to exit on it.
 DISPATCH_ON_SLASHABLE_SHORTFALL = False
 # Debt under this floor stays LOW at any health: a residual position is watched
 # without a liquidation page.
@@ -153,11 +159,11 @@ def _health_alert(agent: AgentState, params: LenderParams, severity: AlertSeveri
     """Build the alert for an agent at ``severity`` in state ``detail``."""
     dispatch = False
     if detail == DETAIL_DUST:
-        title = "CAP agent dust debt"
+        title = "CAP borrower dust debt"
         floor = HEALTH_WATCH_THRESHOLD
         note = f"Debt is below the {_usd(DUST_DEBT)} floor, so this stays LOW until the position is closed or grows.\n"
     elif detail == DETAIL_UNBACKED:
-        title = "CAP AGENT SLASHABLE COLLATERAL BELOW DEBT"
+        title = "CAP BORROWER SLASHABLE COLLATERAL BELOW DEBT"
         floor = HEALTH_CRITICAL_THRESHOLD
         shortfall = max(agent.total_debt - agent.total_slashable_collateral, 0)
         note = (
@@ -166,7 +172,7 @@ def _health_alert(agent: AgentState, params: LenderParams, severity: AlertSeveri
         )
         dispatch = DISPATCH_ON_SLASHABLE_SHORTFALL
     elif detail == DETAIL_SHORTFALL:
-        title = "CAP AGENT COVERAGE BELOW DEBT"
+        title = "CAP BORROWER COVERAGE BELOW DEBT"
         floor = HEALTH_CRITICAL_THRESHOLD
         shortfall = max(agent.total_debt - agent.total_delegation, 0)
         note = (
@@ -174,26 +180,26 @@ def _health_alert(agent: AgentState, params: LenderParams, severity: AlertSeveri
             "so a liquidation can repay this loan.\n"
         )
     elif severity is AlertSeverity.CRITICAL:
-        title = "CAP AGENT LIQUIDATABLE"
+        title = "CAP BORROWER LIQUIDATABLE"
         floor = HEALTH_CRITICAL_THRESHOLD
         note = (
             f"Anyone can now open a liquidation. It becomes executable {params.grace / 3600:g}h after opening, "
             "or at once in an emergency liquidation.\n"
         )
     elif severity is AlertSeverity.HIGH:
-        title = "CAP agent health low"
+        title = "CAP borrower health low"
         floor = HEALTH_HIGH_THRESHOLD
         note = ""
     else:
-        title = "CAP agent health below target"
+        title = "CAP borrower health below target"
         floor = HEALTH_WATCH_THRESHOLD
         note = ""
     info = agent_info(agent.address)
-    backing = f"Collateral: {info.collateral}, underwritten by {info.underwriter}\n" if info else ""
+    backing = f"Underwriter: {info.underwriter}\nCollateral: {info.collateral}\n" if info else ""
     cap_page = f"🔗 Cap [{info.name}]({info.page})\n" if info else ""
     message = (
         f"*{title}*\n"
-        f"Agent: {agent_label(agent.address)}\n"
+        f"Borrower: {agent_label(agent.address)}\n"
         f"{backing}"
         f"Health: {_ray(agent.health):.3f}\n"
         f"Debt: {_usd(agent.total_debt)}\n"
@@ -205,7 +211,7 @@ def _health_alert(agent: AgentState, params: LenderParams, severity: AlertSeveri
         f"{cap_page}"
         f"🔗 Lender {address_link(LENDER)}"
     )
-    # Restaker collateral absorbs an agent default before cUSD holders do, so
+    # The underwriter's collateral absorbs a borrower default before cUSD holders do, so
     # these notify without triggering emergency withdrawal. Slashable collateral
     # below debt follows DISPATCH_ON_SLASHABLE_SHORTFALL.
     return Alert(severity, message, PROTOCOL, dispatch=dispatch)
@@ -237,7 +243,7 @@ def check_agent_set(agents: list[str]) -> None:
     """
 
     def build_alert(added: list[str], removed: list[str]) -> Alert:
-        lines = ["*CAP agent list changed*", f"Delegation now lists {len(set(agents))} agents."]
+        lines = ["*CAP borrower list changed*", f"Delegation now lists {len(set(agents))} borrower addresses."]
         for title, changed in ("Added:", added), ("Removed:", removed):
             if changed:
                 lines.append(title)
@@ -259,9 +265,9 @@ def check_agent_reads(failed: list[str]) -> None:
     alert = None
     if names:
         message = (
-            "*CAP agent read failed*\n"
+            "*CAP borrower read failed*\n"
             + "\n".join(f"- {agent_label(display[agent])}" for agent in names)
-            + "\nLender.agent() reverted, so these agents were not health-checked. The others were still checked.\n"
+            + "\nLender.agent() reverted, so these borrowers were not health-checked. The others were still checked.\n"
             f"🔗 Lender {address_link(LENDER)}"
         )
         # A stale collateral or reserve price reverts the view. That is a signal,
@@ -289,7 +295,7 @@ def load_agents(client: Any) -> tuple[LenderParams, list[AgentState], list[str]]
     delegation = client.eth.contract(address=DELEGATION, abi=load_abi("protocols/cap/abi/Delegation.json"))
     block_number, agents = aggregate3(client, [block_number_call(client), Call(delegation, "agents")], "latest")
     block_number, agents = int(block_number), list(agents)
-    logger.info("Loading %s CAP agents at block=%s", len(agents), block_number)
+    logger.info("Loading %s CAP borrower addresses at block=%s", len(agents), block_number)
 
     calls = [Call(lender, "targetHealth"), Call(lender, "grace")]
     calls += [Call(lender, "agent", (agent,), allow_failure=True) for agent in agents]
@@ -314,7 +320,7 @@ def load_agents(client: Any) -> tuple[LenderParams, list[AgentState], list[str]]
             )
         )
     if failed:
-        logger.warning("CAP agent() reverted for %s", ", ".join(failed))
+        logger.warning("CAP Lender.agent() reverted for borrowers %s", ", ".join(failed))
     return LenderParams(target_health=int(target_health), grace=int(grace)), states, failed
 
 
@@ -328,7 +334,7 @@ def main() -> None:
     total_coverage = sum(agent.total_delegation for agent in borrowers)
     lowest = min(borrowers, key=lambda agent: agent.health, default=None)
     logger.info(
-        "CAP agents: %s listed, %s borrowing, debt=%s coverage=%s debt/coverage=%s lowest health=%s (%s)",
+        "CAP borrowers: %s addresses listed, %s borrowing, debt=%s coverage=%s debt/coverage=%s lowest health=%s (%s)",
         len(agents),
         len(borrowers),
         _usd(total_debt),
@@ -339,12 +345,12 @@ def main() -> None:
     )
 
     checks: list[tuple[str, Callable[[], None]]] = [
-        ("agent reads", lambda: check_agent_reads(failed)),
+        ("borrower reads", lambda: check_agent_reads(failed)),
         # A failed read is still a listed agent. Dropping it here would look like removal.
-        ("agent list", lambda: check_agent_set([agent.address for agent in agents] + failed)),
+        ("borrower list", lambda: check_agent_set([agent.address for agent in agents] + failed)),
     ]
     checks += [(f"health {agent.address}", lambda agent=agent: check_agent_health(agent, params)) for agent in agents]
-    run_checks(checks, "CAP agents")
+    run_checks(checks, "CAP borrowers")
 
 
 if __name__ == "__main__":

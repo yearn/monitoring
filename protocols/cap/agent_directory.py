@@ -1,6 +1,6 @@
-"""Names of CAP borrowing agents, as Cap's app lists them.
+"""Borrower and underwriter names of CAP agents, as Cap's app lists them.
 
-The chain only knows an agent by its address. Cap's API returns the borrower
+The chain only knows a borrower by its agent address. Cap's API returns the borrower
 behind it, one borrower at a time, at
 ``https://api.cap.app/v1/operators/1/metrics/<slug>``: the borrower name, and for
 each of its agent addresses the collateral token and the underwriter

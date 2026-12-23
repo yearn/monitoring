@@ -116,11 +116,11 @@ def test_health_alerts_once_per_level_without_dispatch(harness: tuple[dict[str, 
     assert all(a.dispatch is False and a.protocol == "cap" for a in alerts)
     assert f"[{AGENT_A}](https://etherscan.io/address/{AGENT_A})" in alerts[0].message
     assert "Health: 1.150" in alerts[0].message
-    assert "*CAP agent health below target*" in alerts[0].message
+    assert "*CAP borrower health below target*" in alerts[0].message
     assert "Alert floor: 1.20; Cap target health: 1.25" in alerts[0].message
     assert "Debt: $1,000,000" in alerts[0].message
     assert "open a liquidation" not in alerts[0].message
-    assert "*CAP AGENT LIQUIDATABLE*" in alerts[2].message
+    assert "*CAP BORROWER LIQUIDATABLE*" in alerts[2].message
     assert "Anyone can now open a liquidation. It becomes executable 12h after opening" in alerts[2].message
 
 
@@ -132,12 +132,12 @@ def test_alerts_name_the_borrower_when_cap_lists_the_agent(harness: tuple[dict[s
     agents.check_agent_health(state("1.05", address=unlisted), PARAMS)
     agents.check_agent_reads([AGENT_B, unlisted])
 
-    assert f"Agent: Odyssey [{AGENT_A}](https://etherscan.io/address/{AGENT_A})" in alerts[0].message
-    assert "Collateral: wstETH, underwritten by Vesper" in alerts[0].message
+    assert f"Borrower: Odyssey [{AGENT_A}](https://etherscan.io/address/{AGENT_A})" in alerts[0].message
+    assert "Underwriter: Vesper\nCollateral: wstETH\n" in alerts[0].message
     assert "🔗 Cap [Odyssey](https://cap.app/overview/borrowers/odyssey)" in alerts[0].message
     # An agent Cap does not list is shown by its full address alone.
-    assert f"Agent: [{unlisted}](https://etherscan.io/address/{unlisted})" in alerts[1].message
-    assert "Collateral:" not in alerts[1].message and "cap.app" not in alerts[1].message
+    assert f"Borrower: [{unlisted}](https://etherscan.io/address/{unlisted})" in alerts[1].message
+    assert "Underwriter:" not in alerts[1].message and "cap.app" not in alerts[1].message
     assert f"- Flow Traders [{AGENT_B}](" in alerts[2].message
     assert f"- [{unlisted}](" in alerts[2].message
 
@@ -170,7 +170,7 @@ def test_coverage_below_debt_alerts_again_after_the_liquidation_alert(
     agents.check_agent_health(state("0.70", coverage=880_000, slashable=1_500_000), PARAMS)
 
     assert [a.severity for a in alerts] == [CRITICAL, CRITICAL]
-    assert "*CAP AGENT COVERAGE BELOW DEBT*" in alerts[1].message
+    assert "*CAP BORROWER COVERAGE BELOW DEBT*" in alerts[1].message
     assert "Coverage is $100,000 short of debt" in alerts[1].message
     assert "Slashable collateral: $1,500,000" in alerts[1].message
     assert "a liquidation can repay this loan" in alerts[1].message
@@ -192,7 +192,7 @@ def test_slashable_collateral_below_debt_alerts_as_its_own_state(
     agents.check_agent_health(state("0.72", coverage=900_000, slashable=940_000), PARAMS)
 
     assert [a.severity for a in alerts] == [CRITICAL, CRITICAL]
-    assert "*CAP AGENT SLASHABLE COLLATERAL BELOW DEBT*" in alerts[1].message
+    assert "*CAP BORROWER SLASHABLE COLLATERAL BELOW DEBT*" in alerts[1].message
     assert "Slashable collateral is $50,000 short of debt" in alerts[1].message
     assert "cUSD reserves carry the rest" in alerts[1].message
     assert alerts[1].dispatch is False
@@ -237,7 +237,7 @@ def test_agent_set_baseline_is_silent_then_changes_alert(harness: tuple[dict[str
 
     assert len(alerts) == 1
     assert alerts[0].severity == LOW
-    assert "lists 1 agents" in alerts[0].message
+    assert "lists 1 borrower addresses" in alerts[0].message
     assert f"- Flow Traders [{AGENT_B}](https://etherscan.io/address/{AGENT_B})" in alerts[0].message
     assert "Removed:" in alerts[0].message
 
@@ -245,7 +245,7 @@ def test_agent_set_baseline_is_silent_then_changes_alert(harness: tuple[dict[str
     agents.check_agent_set([])
     agents.check_agent_set([AGENT_B])
     assert len(alerts) == 3
-    assert "lists 0 agents" in alerts[1].message
+    assert "lists 0 borrower addresses" in alerts[1].message
     assert "Added:" in alerts[2].message
 
 

@@ -23,7 +23,7 @@ The script [liquidity.py](./liquidity.py) runs hourly via the [monitoring runner
 
 It monitors the reserves of the cUSD contract [`0xcCcc62962d17b8914c62D74FfB843d73B2a3cccC`](https://etherscan.io/address/0xcCcc62962d17b8914c62D74FfB843d73B2a3cccC#code):
 
-1. **Withdrawable liquidity.** For each reserve asset, withdrawable liquidity is the fractional reserve vault's `maxWithdraw` for cUSD plus cUSD's direct token balance. An asset with no vault counts only the direct balance. Supplied is cUSD's `totalSupplies(asset)`, which includes funds borrowed by agents. Both are normalized for token decimals and valued at par. An alert fires when withdrawable liquidity is **below 10% of supplied** (HIGH) or **below 3%** (CRITICAL). Exactly 10% does not alert; exactly 3% sends HIGH. A zero TVL skips the check and ends any breach, so a breach after reserves return alerts as new.
+1. **Withdrawable liquidity.** For each reserve asset, withdrawable liquidity is the fractional reserve vault's `maxWithdraw` for cUSD plus cUSD's direct token balance. An asset with no vault counts only the direct balance. Supplied is cUSD's `totalSupplies(asset)`, which includes funds lent to borrowers. Both are normalized for token decimals and valued at par. An alert fires when withdrawable liquidity is **below 10% of supplied** (HIGH) or **below 3%** (CRITICAL). Exactly 10% does not alert; exactly 3% sends HIGH. A zero TVL skips the check and ends any breach, so a breach after reserves return alerts as new.
    - **Total.** This is the alert that triggers emergency withdrawal. It alerts once per level. Emergency withdrawal is dispatched once each time the level rises, and that state is stored apart from Telegram delivery: while Telegram is down, a retry reuses the same emergency ID and the recovery margin still applies, so the webhook is not sent twice for one breach.
    - **Single asset.** Each asset has its own latch and only notifies: one asset alone does not trigger emergency withdrawal. An asset that is the only funded one is already covered by the total, and an asset below 1% of reserves is not alerted on its own.
    - **Recovery margin.** A level that has alerted holds until the share recovers past its limit by 0.5 percentage points (10.5% or 3.5%), so a share hovering at a limit does not alert on every dip.
@@ -46,29 +46,31 @@ It intentionally does **not** scan events. Instead, it compares `totalSupply` wi
 
 The baseline is refreshed once it is 24 hours old, or right after an alert, so hourly runs compare against about a day of minting and one large mint alerts once. A baseline older than 36 hours is discarded and re-initialized from the next observation.
 
-## Agent Monitoring
+## Borrower Monitoring
 
-The hourly [agents.py](./agents.py) monitor reads every agent listed by the [Delegation contract](https://etherscan.io/address/0xF3E3Eae671000612CE3Fd15e1019154C1a4d693F) and its position from the [Lender](https://etherscan.io/address/0x15622c3dbbc5614E6DFa9446603c1779647f01FC) `agent()` view: restaker coverage, slashable collateral, debt, LTV, liquidation threshold and health. Health is the liquidation threshold times coverage over debt. Coverage is priced by the Cap oracle, so health moves with the delegated collateral's price. Coverage is the smallest of several limits, one of which is slashable collateral, so it never exceeds it.
+Naming follows Cap's app. A **borrower** borrows cUSD reserve assets, and an **underwriter** delegates the collateral that is slashed if the borrower does not repay. Cap's contracts call a borrower address an agent (`Lender.agent()`, `Delegation.agents()`) and an underwriter a delegator or restaker. One borrower can have several agent addresses, each backed by one underwriter and one collateral token, so the chain lists more addresses than the app lists borrowers.
 
-1. **Health.** An agent with debt and health **below 1.20** sends a LOW alert, **below 1.10** a HIGH alert, and **below 1.0** a CRITICAL one. Each agent alerts once per level; HIGH and CRITICAL are repeated while they last. A level holds until health recovers past its limit by 0.02, so an agent hovering at a limit does not alert on every dip. Debt below **$10,000** stays LOW at every health level, so a residual position is watched without a liquidation page.
+The hourly [agents.py](./agents.py) monitor reads every borrower address listed by the [Delegation contract](https://etherscan.io/address/0xF3E3Eae671000612CE3Fd15e1019154C1a4d693F) and its position from the [Lender](https://etherscan.io/address/0x15622c3dbbc5614E6DFa9446603c1779647f01FC) `agent()` view: underwriter coverage, slashable collateral, debt, LTV, liquidation threshold and health. Health is the liquidation threshold times coverage over debt. Coverage is priced by the Cap oracle, so health moves with the delegated collateral's price. Coverage is the smallest of several limits, one of which is slashable collateral, so it never exceeds it.
+
+1. **Health.** A borrower address with debt and health **below 1.20** sends a LOW alert, **below 1.10** a HIGH alert, and **below 1.0** a CRITICAL one. Each address alerts once per level; HIGH and CRITICAL are repeated while they last. A level holds until health recovers past its limit by 0.02, so a borrower hovering at a limit does not alert on every dip. Debt below **$10,000** stays LOW at every health level, so a residual position is watched without a liquidation page.
 2. **Liquidations.** The Lender only lets anyone open or execute a liquidation while health is below 1.0 (`ValidationLogic.validateOpenLiquidation` and `validateLiquidation`), so the CRITICAL alert is the liquidation alert. It notes that a liquidation becomes executable after the Lender's `grace` period (12 hours), or at once in an emergency liquidation. `liquidationStart` is not read: it can only be set while health is below 1.0, and it stays set after a liquidation expires or is repaid.
 3. **Coverage or slashable collateral below debt.** A liquidation pays the liquidator out of slashable collateral, capped at its total (`LiquidationLogic.liquidate`), so these are two states, each sending a further CRITICAL alert after the liquidation alert with the shortfall in USD:
    - **Coverage below debt.** Slashable collateral still exceeds debt, so a liquidation can repay the loan. This never triggers emergency withdrawal.
    - **Slashable collateral below debt.** A liquidation can no longer repay the loan and cUSD reserves carry the rest. It does not trigger emergency withdrawal unless `DISPATCH_ON_SLASHABLE_SHORTFALL` in [agents.py](./agents.py) is turned on.
 
    Each state holds until the amount exceeds debt by 2%.
-4. **Failed reads.** `Lender.agent()` reverts when the collateral or reserve `getPrice` reverts. That agent is named in a HIGH alert and the other agents are still checked.
-5. **Agent list.** A change to `Delegation.agents()` sends a LOW alert naming each added and removed address. The first run stores the list silently.
+4. **Failed reads.** `Lender.agent()` reverts when the collateral or reserve `getPrice` reverts. That borrower is named in a HIGH alert and the other borrowers are still checked.
+5. **Borrower list.** A change to `Delegation.agents()` sends a LOW alert naming each added and removed address. The first run stores the list silently.
 
-Alerts name the borrower behind an agent, its collateral token and its underwriter, and link the borrower's page on Cap's app. These come from [agent_directory.py](./agent_directory.py), a copy of what Cap's API (`api.cap.app/v1/operators/1/metrics/<slug>`) returned on 2026-12-23. The API is undocumented and cannot list borrowers or look one up by address, so the monitor does not call it. An agent missing from the table is shown by address only; add new agents when the agent list alert reports them.
+Alerts name the borrower behind an address, its underwriter and its collateral token, and link the borrower's page on Cap's app. These come from [agent_directory.py](./agent_directory.py), a copy of what Cap's API (`api.cap.app/v1/operators/1/metrics/<slug>`) returned on 2026-12-23. The API is undocumented and cannot list borrowers or look one up by address, so the monitor does not call it. A borrower address missing from the table is shown by address only; add new ones when the borrower list alert reports them.
 
-Total debt over total coverage and the lowest health are logged each run. Agent alerts do not trigger emergency withdrawal: restaker collateral absorbs an agent default before cUSD holders do, until slashable collateral falls below debt (item 3).
+Total debt over total coverage and the lowest health are logged each run. Borrower alerts do not trigger emergency withdrawal: the underwriter's collateral absorbs a borrower default before cUSD holders do, until slashable collateral falls below debt (item 3).
 
 ## RPC Cost
 
-Both hourly scripts read through [Multicall3](../../utils/multicall.py), so the number of calls does not grow with agents or assets and no events are scanned:
+Both hourly scripts read through [Multicall3](../../utils/multicall.py), so the number of calls does not grow with borrowers or assets and no events are scanned:
 
-- `agents.py`: 2 calls per run (one multicall for the block number and `Delegation.agents()`, one at that block for every agent's position).
+- `agents.py`: 2 calls per run (one multicall for the block number and `Delegation.agents()`, one at that block for every borrower's position).
 - `liquidity.py`: 3 calls per run (one multicall for the block number and `cUSD.assets()`, one for vault addresses and oracle adapter config, one for balances, pauses, supply and the adapter reads).
 
 A failed Telegram send does not skip the remaining checks in either script. The alert is not latched, so it is sent again on the next run, and the run reports the failed check.
