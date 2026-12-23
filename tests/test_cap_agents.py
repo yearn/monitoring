@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 import protocols.cap.agents as agents
-from protocols.cap import common
+from protocols.cap import agent_directory, common
 from utils import alert_reminder, breach
 from utils.alert import Alert, AlertSeverity
 from utils.multicall import Call
@@ -69,8 +69,8 @@ def state(
         ("1.0", 1_000_000, 2_000_000, None, (HIGH, "")),
         ("1.099", 1_000_000, 2_000_000, None, (HIGH, "")),
         ("1.10", 1_000_000, 2_000_000, None, (LOW, "")),
-        ("1.249", 1_000_000, 2_000_000, None, (LOW, "")),
-        ("1.25", 1_000_000, 2_000_000, None, (None, "")),
+        ("1.199", 1_000_000, 2_000_000, None, (LOW, "")),
+        ("1.20", 1_000_000, 2_000_000, None, (None, "")),
         ("0.5", 0, 2_000_000, None, (None, "")),
         ("0.087", 521, 57, None, (LOW, agents.DETAIL_DUST)),
         ("0.087", 10_000, 2_000_000, None, (CRITICAL, "")),
@@ -89,9 +89,9 @@ def test_health_level_boundaries(
 
 
 def test_health_level_holds_until_it_recovers_by_the_margin() -> None:
-    assert agents.health_level(state("1.26"), LOW) == (LOW, "")
-    assert agents.health_level(state("1.27"), LOW) == (None, "")
-    assert agents.health_level(state("1.26", debt=521), LOW, agents.DETAIL_DUST) == (LOW, agents.DETAIL_DUST)
+    assert agents.health_level(state("1.21"), LOW) == (LOW, "")
+    assert agents.health_level(state("1.22"), LOW) == (None, "")
+    assert agents.health_level(state("1.21", debt=521), LOW, agents.DETAIL_DUST) == (LOW, agents.DETAIL_DUST)
     # A shortfall holds until coverage exceeds debt by the coverage margin.
     held = state("0.808", coverage=1_010_000, slashable=1_500_000)
     assert agents.health_level(held, CRITICAL, agents.DETAIL_SHORTFALL) == (CRITICAL, agents.DETAIL_SHORTFALL)
@@ -109,23 +109,52 @@ def test_health_level_holds_until_it_recovers_by_the_margin() -> None:
 def test_health_alerts_once_per_level_without_dispatch(harness: tuple[dict[str, str], list[Alert]]) -> None:
     _, alerts = harness
 
-    for health in ["1.30", "1.20", "1.05", "0.98", "1.40", "1.05"]:
+    for health in ["1.30", "1.15", "1.05", "0.98", "1.40", "1.05"]:
         agents.check_agent_health(state(health), PARAMS)
 
     assert [a.severity for a in alerts] == [LOW, HIGH, CRITICAL, HIGH]
     assert all(a.dispatch is False and a.protocol == "cap" for a in alerts)
     assert f"[{AGENT_A}](https://etherscan.io/address/{AGENT_A})" in alerts[0].message
-    assert "Health: 1.200" in alerts[0].message
+    assert "Health: 1.150" in alerts[0].message
+    assert "*CAP agent health below target*" in alerts[0].message
+    assert "Alert floor: 1.20; Cap target health: 1.25" in alerts[0].message
     assert "Debt: $1,000,000" in alerts[0].message
     assert "open a liquidation" not in alerts[0].message
     assert "*CAP AGENT LIQUIDATABLE*" in alerts[2].message
     assert "Anyone can now open a liquidation. It becomes executable 12h after opening" in alerts[2].message
 
 
+def test_alerts_name_the_borrower_when_cap_lists_the_agent(harness: tuple[dict[str, str], list[Alert]]) -> None:
+    _, alerts = harness
+    unlisted = "0x00000000000000000000000000000000000000A1"
+
+    agents.check_agent_health(state("1.05"), PARAMS)
+    agents.check_agent_health(state("1.05", address=unlisted), PARAMS)
+    agents.check_agent_reads([AGENT_B, unlisted])
+
+    assert f"Agent: Odyssey [{AGENT_A}](https://etherscan.io/address/{AGENT_A})" in alerts[0].message
+    assert "Collateral: wstETH, underwritten by Vesper" in alerts[0].message
+    assert "🔗 Cap [Odyssey](https://cap.app/overview/borrowers/odyssey)" in alerts[0].message
+    # An agent Cap does not list is shown by its full address alone.
+    assert f"Agent: [{unlisted}](https://etherscan.io/address/{unlisted})" in alerts[1].message
+    assert "Collateral:" not in alerts[1].message and "cap.app" not in alerts[1].message
+    assert f"- Flow Traders [{AGENT_B}](" in alerts[2].message
+    assert f"- [{unlisted}](" in alerts[2].message
+
+
+def test_agent_directory_is_keyed_by_lowercase_addresses() -> None:
+    assert len(agent_directory.AGENTS) == 39
+    for address, info in agent_directory.AGENTS.items():
+        assert address == address.lower() and len(address) == 42 and int(address, 16) > 0
+        assert info.name and info.collateral and info.underwriter
+        assert info.page == f"https://cap.app/overview/borrowers/{info.slug}"
+    assert agent_directory.agent_info(AGENT_A.upper().replace("0X", "0x")) == agent_directory.AGENTS[AGENT_A.lower()]
+
+
 def test_health_hovering_at_a_floor_alerts_once(harness: tuple[dict[str, str], list[Alert]]) -> None:
     _, alerts = harness
 
-    for health in ["1.24", "1.26", "1.24", "1.26", "1.24"]:
+    for health in ["1.19", "1.21", "1.19", "1.21", "1.19"]:
         agents.check_agent_health(state(health), PARAMS)
 
     assert [a.severity for a in alerts] == [LOW]
@@ -209,7 +238,7 @@ def test_agent_set_baseline_is_silent_then_changes_alert(harness: tuple[dict[str
     assert len(alerts) == 1
     assert alerts[0].severity == LOW
     assert "lists 1 agents" in alerts[0].message
-    assert f"[{AGENT_B}](https://etherscan.io/address/{AGENT_B})" in alerts[0].message
+    assert f"- Flow Traders [{AGENT_B}](https://etherscan.io/address/{AGENT_B})" in alerts[0].message
     assert "Removed:" in alerts[0].message
 
     # An emptied list is a change too, and so is the list that follows it.

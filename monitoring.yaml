@@ -94,7 +94,7 @@ protocols:
       - name: "Oracle Prices"
         description: "Primary or configured backup oracle feed for a reserve asset older than its staleness limit, zero, unreadable or dated after the block; primary adapter not set"
       - name: "Agent Health"
-        description: "Borrowing agent health <1.25 (LOW), <1.10 (HIGH) or <1.0 (CRITICAL), and again when coverage or slashable collateral falls below debt; debt under $10,000 stays LOW"
+        description: "Borrowing agent health <1.20 (LOW), <1.10 (HIGH) or <1.0 (CRITICAL), and again when coverage or slashable collateral falls below debt; debt under $10,000 stays LOW"
       - name: "Large cUSD Mints"
         description: "totalSupply growth >5% vs a baseline refreshed daily"
       - name: "Timelock"

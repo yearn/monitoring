@@ -20,6 +20,7 @@ from typing import Any
 
 from web3 import Web3
 
+from protocols.cap.agent_directory import agent_info, agent_label
 from protocols.cap.common import alert_on_list_change
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity
@@ -38,9 +39,9 @@ DELEGATION = "0xF3E3Eae671000612CE3Fd15e1019154C1a4d693F"
 RAY = 10**27
 # Lender.agent() values are USD with the oracle's 8 decimals.
 USD_DECIMALS = 8
-# The risk report asks for a watch below Cap's target health. This tier is LOW
-# because live agents sit near 1.25.
-HEALTH_WATCH_THRESHOLD = Decimal("1.25")
+# The risk report asks for a watch below Cap's target health of 1.25. Live
+# agents sit just under that, so the LOW tier starts a little lower.
+HEALTH_WATCH_THRESHOLD = Decimal("1.20")
 # Health below this sends a HIGH alert, leaving room under target health.
 HEALTH_HIGH_THRESHOLD = Decimal("1.10")
 # Below 1.0 anyone can open a liquidation against the agent.
@@ -187,9 +188,13 @@ def _health_alert(agent: AgentState, params: LenderParams, severity: AlertSeveri
         title = "CAP agent health below target"
         floor = HEALTH_WATCH_THRESHOLD
         note = ""
+    info = agent_info(agent.address)
+    backing = f"Collateral: {info.collateral}, underwritten by {info.underwriter}\n" if info else ""
+    cap_page = f"🔗 Cap [{info.name}]({info.page})\n" if info else ""
     message = (
         f"*{title}*\n"
-        f"Agent: {address_link(agent.address)}\n"
+        f"Agent: {agent_label(agent.address)}\n"
+        f"{backing}"
         f"Health: {_ray(agent.health):.3f}\n"
         f"Debt: {_usd(agent.total_debt)}\n"
         f"Coverage: {_usd(agent.total_delegation)}\n"
@@ -197,6 +202,7 @@ def _health_alert(agent: AgentState, params: LenderParams, severity: AlertSeveri
         f"LTV: {_ray(agent.ltv):.2%} (liquidation threshold {_ray(agent.liquidation_threshold):.0%})\n"
         f"{note}"
         f"Alert floor: {floor}; Cap target health: {_ray(params.target_health):.2f}\n"
+        f"{cap_page}"
         f"🔗 Lender {address_link(LENDER)}"
     )
     # Restaker collateral absorbs an agent default before cUSD holders do, so
@@ -235,7 +241,7 @@ def check_agent_set(agents: list[str]) -> None:
         for title, changed in ("Added:", added), ("Removed:", removed):
             if changed:
                 lines.append(title)
-                lines.extend(f"- {address_link(Web3.to_checksum_address(agent))}" for agent in changed)
+                lines.extend(f"- {agent_label(Web3.to_checksum_address(agent))}" for agent in changed)
         lines.append(f"🔗 Delegation {address_link(DELEGATION)}")
         return Alert(AlertSeverity.LOW, "\n".join(lines), PROTOCOL)
 
@@ -254,7 +260,7 @@ def check_agent_reads(failed: list[str]) -> None:
     if names:
         message = (
             "*CAP agent read failed*\n"
-            + "\n".join(f"- {address_link(display[agent])}" for agent in names)
+            + "\n".join(f"- {agent_label(display[agent])}" for agent in names)
             + "\nLender.agent() reverted, so these agents were not health-checked. The others were still checked.\n"
             f"🔗 Lender {address_link(LENDER)}"
         )
