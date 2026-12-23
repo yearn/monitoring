@@ -6,7 +6,6 @@ interface for accessing environment variables and other configuration values.
 """
 
 import os
-from dataclasses import dataclass
 from typing import Optional, overload
 
 from dotenv import load_dotenv
@@ -17,16 +16,6 @@ from utils.logger import get_logger
 load_dotenv()
 
 logger = get_logger("utils.config")
-
-
-@dataclass
-class ProtocolConfig:
-    """Configuration settings for a specific protocol."""
-
-    name: str
-    alert_threshold: float = 0.95
-    critical_threshold: float = 0.98
-    enable_notifications: bool = True
 
 
 class Config:
@@ -81,16 +70,6 @@ class Config:
         if value is None:
             return default
         return value.lower() in ("true", "yes", "1")
-
-    @staticmethod
-    def get_protocol_config(protocol: str) -> ProtocolConfig:
-        """Get configuration for a specific protocol."""
-        return ProtocolConfig(
-            name=protocol,
-            alert_threshold=Config.get_env_float(f"{protocol.upper()}_ALERT_THRESHOLD", 0.95),
-            critical_threshold=Config.get_env_float(f"{protocol.upper()}_CRITICAL_THRESHOLD", 0.98),
-            enable_notifications=Config.get_env_bool(f"{protocol.upper()}_ENABLE_NOTIFICATIONS", True),
-        )
 
     @classmethod
     def get_request_timeout(cls) -> int:

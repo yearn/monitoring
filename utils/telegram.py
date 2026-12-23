@@ -668,27 +668,3 @@ def get_github_run_url() -> str:
         if repo and run_id:
             run_url = f"{server}/{repo}/actions/runs/{run_id}"
     return run_url
-
-
-def send_telegram_message_with_fallback(
-    message: str,
-    protocol: str,
-    fallback_message: str,
-    max_length: int = 3000,
-) -> None:
-    """Send a Telegram message, falling back to a shorter message with a log link if too long.
-
-    Args:
-        message: The full message to send.
-        protocol: Protocol identifier used to select bot token and chat ID.
-        fallback_message: Short message to send if the full message exceeds max_length.
-            A link to the GitHub Actions run will be appended if available.
-        max_length: Maximum character length before switching to fallback_message.
-    """
-    if len(message) > max_length:
-        run_url = get_github_run_url()
-        message = fallback_message
-        if run_url:
-            message += f"\n[Check the full logs]({run_url})"
-
-    send_telegram_message(message, protocol)

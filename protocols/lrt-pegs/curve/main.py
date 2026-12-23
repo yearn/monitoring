@@ -7,7 +7,6 @@ from utils.web3_wrapper import ChainManager
 CHANNEL = "pegs"
 logger = get_logger("lrt-pegs.curve")
 
-# Load Balancer Vault ABI
 ABI_CURVE_POOL = load_abi("protocols/lrt-pegs/abi/CurvePool.json")
 THRESHOLD_RATIO = 90.0
 

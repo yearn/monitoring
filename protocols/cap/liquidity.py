@@ -52,7 +52,7 @@ def main():
     # Batch 2: read withdrawable liquidity and total supplied assets at the same block.
     with client.batch_requests() as batch:
         for asset, vault_addr in zip(assets, vault_addresses):
-            vault = client.eth.contract(address=vault_addr, abi=load_abi("protocols/cap/abi/YearnV3Vault.json"))
+            vault = client.eth.contract(address=vault_addr, abi=load_abi("common-abi/YearnV3Vault.json"))
             token = client.eth.contract(address=asset, abi=load_abi("common-abi/ERC20.json"))
             batch.add(vault.functions.maxWithdraw(CUSD).call(block_identifier=block_number))
             batch.add(token.functions.balanceOf(CUSD).call(block_identifier=block_number))
