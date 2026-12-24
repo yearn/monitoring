@@ -39,6 +39,7 @@ from web3 import Web3
 from protocols.morpho import adapter_timelocks_v2
 from protocols.morpho._alerts import LiveExpectation, VaultDiff, due_loss_notice, governance_lock, send_vault_alerts
 from protocols.morpho._market_data import take_metadata_failures
+from protocols.morpho._parallel import read_parallel
 from protocols.morpho._read_api import MorphoApiError, get_list, iter_pages, require_int, require_key, selector
 from protocols.morpho._shared import (
     ABI_ADAPTER,
@@ -358,8 +359,21 @@ def _fetch_snapshot(chain: Chain, config: VaultConfig) -> V2GovernanceSnapshot:
     return snapshot
 
 
+def _read_vault(target: tuple[Chain, VaultConfig]) -> tuple[V2GovernanceSnapshot, Dict[str, set[int]] | None]:
+    """Fetch one vault's snapshot and its pending submissions, or None when they are unknown."""
+    chain, config = target
+    snapshot = _fetch_snapshot(chain, config)
+    if snapshot.pending_error:
+        return snapshot, None
+    try:
+        return snapshot, _fetch_pending_submissions(chain, snapshot.address)
+    except MorphoApiError as e:
+        snapshot.pending_error = str(e)
+        return snapshot, None
+
+
 def fetch_governance_snapshots() -> Dict[Chain, List[V2GovernanceSnapshot]]:
-    """Fetch governance state for every vault in ``VAULTS_V2_BY_CHAIN``.
+    """Fetch governance state for every vault in ``VAULTS_V2_BY_CHAIN``, reading the vaults in parallel.
 
     Pending calldata is filled in from receipts for vaults with pending submissions.
     A vault whose pending operations cannot be verified keeps an empty list and a
@@ -373,17 +387,13 @@ def fetch_governance_snapshots() -> Dict[Chain, List[V2GovernanceSnapshot]]:
     submissions_by_chain: Dict[Chain, Dict[str, Dict[str, set[int]]]] = defaultdict(dict)
     snapshots_by_addr: Dict[tuple[Chain, str], V2GovernanceSnapshot] = {}
 
-    for chain, config in iter_vaults(VAULTS_V2_BY_CHAIN):
-        snapshot = _fetch_snapshot(chain, config)
-        result[chain].append(snapshot)
+    for read in read_parallel(_read_vault, iter_vaults(VAULTS_V2_BY_CHAIN)):
+        snapshot, submissions = read.result()
+        result[snapshot.chain].append(snapshot)
         address = snapshot.address.lower()
-        snapshots_by_addr[(chain, address)] = snapshot
-        if snapshot.pending_error:
-            continue
-        try:
-            submissions_by_chain[chain][address] = _fetch_pending_submissions(chain, snapshot.address)
-        except MorphoApiError as e:
-            snapshot.pending_error = str(e)
+        snapshots_by_addr[(snapshot.chain, address)] = snapshot
+        if submissions is not None:
+            submissions_by_chain[snapshot.chain][address] = submissions
 
     for chain, submissions in submissions_by_chain.items():
         try:

@@ -25,10 +25,11 @@ from protocols.morpho._market_data import (
     PricedToken,
     fetch_market_state,
     fetch_markets,
-    fetch_priced_token,
     format_market_link,
+    price_vault_asset,
     take_metadata_failures,
 )
+from protocols.morpho._parallel import load_chains, read_parallel
 from protocols.morpho._positions import BadDebt, load_bad_debt
 from protocols.morpho._read_api import MorphoApiError, guard, require_int, require_key
 from protocols.morpho._shared import (
@@ -45,7 +46,7 @@ from protocols.morpho._vault_data import (
     fetch_v2_config,
     fetch_v2_state,
 )
-from protocols.morpho.config import VAULTS_V2_BY_CHAIN, VaultConfig, iter_vaults
+from protocols.morpho.config import VAULTS_V2_BY_CHAIN, VaultConfig
 from protocols.morpho.risk import (
     MAX_RISK_THRESHOLDS,
     MIN_BAD_DEBT_POSITION_USD,
@@ -130,7 +131,7 @@ def load_v2_vault(chain: Chain, config: VaultConfig) -> V2Vault:
     vault = fetch_v2_config(chain, config.address)
     state = fetch_v2_state(chain, config.address)
     adapters = fetch_v2_adapters(chain, config.address)
-    asset = fetch_priced_token(chain, require_key(require_key(vault, "asset", context), "address", context))
+    asset = price_vault_asset(chain, vault, context)
     liquidity_adapter = require_key(vault, "liquidity_adapter", context)
     return V2Vault(
         name=config.name,
@@ -257,7 +258,7 @@ def score_market_allocations(
         MorphoApiError: If a market's configuration is missing: idle funds would be
             scored as an unknown risk-5 market.
     """
-    # TVL floor is enforced in check_chain; empty allocations are a no-op.
+    # TVL floor is enforced in load_vaults; empty allocations are a no-op.
     if not vault.market_allocations_usd:
         return []
 
@@ -427,17 +428,26 @@ def _format_liquidity_source(vault: V2Vault) -> str:
 # ----------------------------------------------------------------------------
 
 
-def load_vaults(failures: FailureLog) -> Dict[Chain, List[V2Vault]]:
-    """Load every monitored vault above the TVL minimum, recording those that cannot be read.
+@dataclass(frozen=True)
+class ChainData:
+    """Everything the checks of one chain's vaults need."""
+
+    vaults: List[V2Vault]
+    markets: MarketConfigs
+    bad_debts: Dict[str, BadDebt]
+
+
+def load_vaults(chain: Chain, failures: FailureLog) -> List[V2Vault]:
+    """Load a chain's monitored vaults above the TVL minimum, recording those that cannot be read.
 
     Vaults with ``monitor_markets=False`` are skipped.
     """
-    vaults: Dict[Chain, List[V2Vault]] = {}
-    for chain, config in iter_vaults(VAULTS_V2_BY_CHAIN):
-        if not config.monitor_markets:
-            continue
+    configs = [config for config in VAULTS_V2_BY_CHAIN[chain] if config.monitor_markets]
+    reads = read_parallel(lambda config: load_v2_vault(chain, config), configs)
+    vaults: List[V2Vault] = []
+    for config, read in zip(configs, reads, strict=True):
         with failures.guard(f"{config.name} on {chain.name}"):
-            vault = load_v2_vault(chain, config)
+            vault = read.result()
             if vault.total_assets_usd < MIN_VAULT_ASSETS_USD:
                 logger.info(
                     "Skipping V2 vault %s on %s: TVL $%s below $%s min",
@@ -447,12 +457,13 @@ def load_vaults(failures: FailureLog) -> Dict[Chain, List[V2Vault]]:
                     f"{MIN_VAULT_ASSETS_USD:,.0f}",
                 )
                 continue
-            vaults.setdefault(chain, []).append(vault)
+            vaults.append(vault)
     return vaults
 
 
-def check_chain(chain: Chain, vaults: List[V2Vault], failures: FailureLog) -> None:
-    """Run every check for one chain's vaults, reading each shared market once."""
+def load_chain(chain: Chain, failures: FailureLog) -> ChainData:
+    """Load one chain's vaults and their markets, reading each shared market once."""
+    vaults = load_vaults(chain, failures)
     supplied = [allocation for vault in vaults for allocation in vault.market_allocations_usd.items()]
     markets = MarketConfigs()
     bad_debts: Dict[str, BadDebt] = {}
@@ -461,17 +472,16 @@ def check_chain(chain: Chain, vaults: List[V2Vault], failures: FailureLog) -> No
         material = {market_id for market_id, supply_usd in supplied if supply_usd >= MIN_BAD_DEBT_POSITION_USD}
         # A market without configuration fails the vaults that hold it, in score_market_allocations.
         bad_debts = load_bad_debt(chain, (markets[m] for m in sorted(material) if m in markets), failures)
-
-    for vault in vaults:
-        analyze_v2_vault(vault, markets, bad_debts, failures)
+    return ChainData(vaults, markets, bad_debts)
 
 
 def main() -> None:
     """Run allocation, risk, bad debt, and liquidity monitoring on every configured V2 vault."""
     logger.info("Checking Morpho V2 vaults...")
     failures = FailureLog()
-    for chain, vaults in load_vaults(failures).items():
-        check_chain(chain, vaults, failures)
+    for _, data in load_chains(load_chain, VAULTS_V2_BY_CHAIN, failures):
+        for vault in data.vaults:
+            analyze_v2_vault(vault, data.markets, data.bad_debts, failures)
 
     logger.info("Morpho V2 markets run used %d API requests", guard.requests_in_window)
     failures.failures.extend(take_metadata_failures())

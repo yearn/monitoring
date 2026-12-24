@@ -30,6 +30,7 @@ from protocols.morpho._market_data import (
     format_market_link,
     take_metadata_failures,
 )
+from protocols.morpho._parallel import load_chains, read_parallel
 from protocols.morpho._positions import (
     ORACLE_PRICE_SCALE,
     BadDebt,
@@ -53,7 +54,6 @@ from protocols.morpho.config import (
     YV_COLLATERAL_MARKETS_BY_ASSET,
     get_collateral_vaults_by_asset,
     is_collateral_vault,
-    iter_vaults,
 )
 from protocols.morpho.markets_v2 import load_v2_vault
 from protocols.morpho.risk import (
@@ -122,7 +122,7 @@ def check_allocation_and_risk(vault: V1Vault, markets: MarketConfigs) -> None:
     Check per-market allocation and total vault risk level.
     Sends a consolidated alert if any markets exceed allocation thresholds.
     Sends a separate alert if total risk level exceeds the vault's maximum.
-    Callers must skip vaults below ``MIN_VAULT_ASSETS_USD`` (see ``main``).
+    Callers must skip vaults below ``MIN_VAULT_ASSETS_USD`` (see ``load_vaults``).
     """
     chain = vault.chain
     risk_level = vault.config.risk_level
@@ -438,12 +438,23 @@ def check_yv_collateral_liquidity(failures: FailureLog) -> None:
 # ----------------------------------------------------------------------------
 
 
-def load_vaults(failures: FailureLog) -> dict[Chain, list[V1Vault]]:
-    """Load every configured V1 vault above the TVL minimum, recording those that cannot be read."""
-    vaults: dict[Chain, list[V1Vault]] = {}
-    for chain, config in iter_vaults(VAULTS_V1_BY_CHAIN):
+@dataclass(frozen=True)
+class ChainData:
+    """Everything the checks of one chain's V1 vaults need."""
+
+    vaults: list[V1Vault]
+    markets: MarketConfigs
+    bad_debts: dict[str, BadDebt]
+
+
+def load_vaults(chain: Chain, failures: FailureLog) -> list[V1Vault]:
+    """Load a chain's V1 vaults above the TVL minimum, recording those that cannot be read."""
+    configs = VAULTS_V1_BY_CHAIN[chain]
+    reads = read_parallel(lambda config: fetch_v1_vault(chain, config), configs)
+    vaults: list[V1Vault] = []
+    for config, read in zip(configs, reads, strict=True):
         with failures.guard(f"{config.name} on {chain.name}"):
-            vault = fetch_v1_vault(chain, config)
+            vault = read.result()
             if vault.total_assets_usd < MIN_VAULT_ASSETS_USD:
                 logger.info(
                     "Skipping vault %s: TVL $%s below $%s min",
@@ -452,12 +463,13 @@ def load_vaults(failures: FailureLog) -> dict[Chain, list[V1Vault]]:
                     f"{MIN_VAULT_ASSETS_USD:,.0f}",
                 )
                 continue
-            vaults.setdefault(chain, []).append(vault)
+            vaults.append(vault)
     return vaults
 
 
-def check_chain(chain: Chain, vaults: list[V1Vault], failures: FailureLog) -> None:
-    """Run every check for one chain's V1 vaults, reading each shared market once."""
+def load_chain(chain: Chain, failures: FailureLog) -> ChainData:
+    """Load one chain's V1 vaults and their markets, reading each shared market once."""
+    vaults = load_vaults(chain, failures)
     markets = MarketConfigs()
     bad_debts: dict[str, BadDebt] = {}
     with failures.guard(f"markets on {chain.name}"):
@@ -465,25 +477,30 @@ def check_chain(chain: Chain, vaults: list[V1Vault], failures: FailureLog) -> No
         material = sorted({market_id for vault in vaults for market_id in get_material_market_ids(vault)})
         # A market without configuration fails the vaults that hold it, in check_allocation_and_risk.
         bad_debts = load_bad_debt(chain, (markets[m] for m in material if m in markets), failures)
+    return ChainData(vaults, markets, bad_debts)
 
+
+def check_chain(chain: Chain, data: ChainData, failures: FailureLog) -> None:
+    """Run every check for one chain's V1 vaults."""
     alerted_markets: set[str] = set()
-    for vault in vaults:
+    for vault in data.vaults:
         if not is_collateral_vault(vault.config.address, chain, version=1):
             with failures.guard(f"{vault.label} liquidity"):
                 check_low_liquidity(vault)
         with failures.guard(f"{vault.label} allocations"):
-            check_allocation_and_risk(vault, markets)
+            check_allocation_and_risk(vault, data.markets)
         with failures.guard(f"{vault.label} bad debt"):
-            check_bad_debt(vault, bad_debts, alerted_markets)
+            check_bad_debt(vault, data.bad_debts, alerted_markets)
 
 
 def main() -> None:
     """Check markets for low liquidity, high allocation, risk, and bad debt."""
     logger.info("Checking Morpho markets...")
     failures = FailureLog()
+    chains = load_chains(load_chain, VAULTS_V1_BY_CHAIN, failures)  # loads while the next check runs
     check_yv_collateral_liquidity(failures)
-    for chain, vaults in load_vaults(failures).items():
-        check_chain(chain, vaults, failures)
+    for chain, data in chains:
+        check_chain(chain, data, failures)
 
     logger.info("Morpho markets run used %d API requests", guard.requests_in_window)
     failures.failures.extend(take_metadata_failures())

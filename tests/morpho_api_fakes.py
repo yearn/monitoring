@@ -100,7 +100,8 @@ class FakeMorphoApi:
     ) -> None:
         """Serve a V1 vault supplying ``allocations`` (raw amount by market ID)."""
         path = f"/v0/vaults-v1/{chain_id}:{address}"
-        self.routes[path] = {"data": {"asset": {"address": asset}}}
+        symbol, decimals = {USDC: ("USDC", 6), WETH: ("WETH", 18)}[asset]
+        self.routes[path] = {"data": {"asset": {"address": asset, "symbol": symbol, "decimals": decimals}}}
         self.routes[f"{path}/state"] = {"data": {"total_assets": str(total), "withdrawable_assets": str(withdrawable)}}
         rows = [
             {
