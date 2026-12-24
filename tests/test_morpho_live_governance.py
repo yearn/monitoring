@@ -549,7 +549,7 @@ def test_shadow_requests_are_delivered_in_order_and_failures_retried(tmp_path: P
 
 
 def test_shadow_requires_the_errors_chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert build_consumer(_store(tmp_path), MODE_SHADOW).config.mode == "observe"  # conftest strips TELEGRAM_*
+    assert build_consumer(_store(tmp_path), MODE_SHADOW, {}).config.mode == "observe"  # conftest strips TELEGRAM_*
     request = AlertRequest(1, 1, V1_VAULT, MODE_SHADOW, "HIGH", "🚨 POTENTIAL VAULT LOSS — x", ["1_10_0"], 0)
     with pytest.raises(ShadowChannelMissing):
         send_shadow(request)  # conftest strips TELEGRAM_*

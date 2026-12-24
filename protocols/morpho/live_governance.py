@@ -221,6 +221,7 @@ class LiveGovernanceConsumer:
         publish: PublishFn = publish_to_morpho,
         audit: AuditStore | None = None,
         notify_audit: Callable[[str], None] = send_audit_notice,
+        scope: dict[int, set[str]] | None = None,
     ) -> None:
         if config.mode not in DELIVERY_MODES:
             raise ValueError(f"delivery mode must be one of {DELIVERY_MODES}, got {config.mode!r}")
@@ -231,6 +232,9 @@ class LiveGovernanceConsumer:
         self.publish = publish
         self.audit = audit
         self.notify_audit = notify_audit
+        # Vaults the stream follows, by chain id; the audit dates each one's coverage.
+        self.scope = scope or {}
+        self._coverage_synced = False
         self.now = now
         self.baseline: float | None = None
         self._wake = asyncio.Event()
@@ -288,7 +292,14 @@ class LiveGovernanceConsumer:
         """Settle what the audit can and report new divergences; return how many were settled."""
         if self.audit is None:
             return 0
+        # On the first pass, new vaults need their coverage before findings are settled,
+        # and removed ones keep theirs until then.
+        if not self._coverage_synced:
+            self.audit.add_coverage(self.scope, self.load_baseline(), self.now())
         settled = resolve_findings(self.audit, self.now())
+        if not self._coverage_synced:
+            settled += self.audit.drop_coverage(self.scope, self.now())
+            self._coverage_synced = True
         notify_divergences(self.audit, self.notify_audit, self.now())
         return settled
 
@@ -414,12 +425,18 @@ class LiveGovernanceConsumer:
             await asyncio.sleep(delay)
 
 
-def build_consumer(store: LiveStore, mode: str) -> LiveGovernanceConsumer:
-    """Return a consumer for ``mode``, downgrading shadow to observe when no errors chat is configured."""
+def build_consumer(store: LiveStore, mode: str, scope: dict[int, set[str]]) -> LiveGovernanceConsumer:
+    """Return a consumer for ``mode``, downgrading shadow to observe when no errors chat is configured.
+
+    Args:
+        store: The consumer's store, in the stream's inbox.
+        mode: Delivery mode.
+        scope: Vaults the stream follows, by chain id.
+    """
     if mode == MODE_SHADOW and not error_channel_configured():
         logger.warning("MORPHO_LIVE_DELIVERY=shadow but no errors chat is configured; observing only")
         mode = MODE_OBSERVE
-    return LiveGovernanceConsumer(store, LiveConfig(mode=mode), audit=AuditStore(store.inbox))
+    return LiveGovernanceConsumer(store, LiveConfig(mode=mode), audit=AuditStore(store.inbox), scope=scope)
 
 
 # Undecided events or undelivered shadow alerts older than this make `health` fail.

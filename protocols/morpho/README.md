@@ -250,7 +250,11 @@ The live path re-reads on-chain state rather than rebuilding it from events, so 
 - `matched`: the live path alerted that event, or evaluated it after the daily job had alerted it.
 - `divergent`: reconciliation passed the block the daily job read with no such event, or the live path had already decided not to alert it. Reported to the internal errors chat as `[morpho-live-audit]`, in `report`, and by `health` for seven days.
 - `waiting`: the indexer has not reached that block or the event is undecided, so lag never counts as agreement. `health` fails after 24 hours.
-- `out_of_window`: within three days of the stream's first run, the event may predate the inbox.
+- `out_of_window`: the event predates, or may predate, the stream following its vault, so the inbox cannot be expected to hold it.
+
+A pending V2 operation can be reported long after its submission, so its finding stores the submission block's time (`submitted_at`, one batched block read per vault with new submissions). It is `out_of_window` only when submitted before the vault's coverage started; otherwise its event is looked up from the submission on, however old. Other findings (V1 submissions, role and adapter changes, and submissions whose block could not be read) carry no such time: their event must lie within three days of the finding, and findings in the first three days of the vault's coverage are `out_of_window`.
+
+Coverage is recorded per vault when the consumer starts: from the consumer's first run for the vaults followed when it was introduced, and from the next start for a vault added to `config.py` later, because reconciliation does not read a new vault's history. A finding for a vault the running subscriber does not follow yet waits for its restart, and is `divergent` after 24 hours. When a vault leaves `config.py`, the restarted consumer first settles its open findings against the inbox and closes the rest as `out_of_window`.
 
 Reminders, resolutions, escalations of an operation already seen, and guardian, sentinel, and allocator changes have no event to expect and are not audited. A daily job only records findings when the stream's inbox exists, and a failure to record never affects the job.
 

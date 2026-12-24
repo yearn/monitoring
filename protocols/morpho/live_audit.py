@@ -16,8 +16,18 @@ stream's inbox. The consumer then settles each one:
   daily job read, or the live path decided earlier that there was nothing to alert.
 - ``waiting``: the indexer has not reached that block, or the event is undecided.
   Indexer lag is never counted as agreement or as divergence.
-- ``out_of_window``: the event may predate the stream's first run, so the inbox
-  cannot be expected to hold it.
+- ``out_of_window``: the event may predate the stream following its vault, so the
+  inbox cannot be expected to hold it.
+
+A pending V2 operation can be reported long after its submission, so its finding
+carries the submission time: the event is out of window only when it was submitted
+before the vault's coverage started, and is looked up from that time on. Findings
+without one must have their event within ``WINDOW_SECONDS``.
+
+Coverage starts per vault: at the consumer's baseline for the vaults it followed
+then, and at the consumer's next start for a vault added to ``config.py`` later,
+because reconciliation resumes from the chain's checkpoint without reading the
+new vault's history.
 
 Guardian, sentinel, and allocator changes, resolutions, and reminders are
 daily-only by design and carry no expectation, so they are never audited.
@@ -28,11 +38,11 @@ import os
 import sqlite3
 import time
 from collections.abc import Callable
+from typing import Any
 
 from protocols.morpho._alerts import LiveExpectation, VaultAlert
 from protocols.morpho.governance_stream import MORPHO_GOVERNANCE_STREAM
 from protocols.morpho.live_store import (
-    BASELINE_STATUS_KEY,
     OUTCOME_ALERTED,
     OUTCOME_HISTORICAL,
     LiveStore,
@@ -51,9 +61,12 @@ STATUS_DIVERGENT = "divergent"
 STATUS_OUT_OF_WINDOW = "out_of_window"
 
 AUDIT_LABEL = "morpho-live-audit"
-# How far back of a daily finding its event may lie: the daily job runs once a day,
-# so this tolerates two missed runs. Findings this close to the stream's first run
-# are out of window, because the event may predate the inbox.
+# Inbox status key: when the stream started following each vault, by ``_coverage_key``.
+COVERAGE_STATUS_KEY = "live_vault_coverage"
+# How far back of a daily finding its event may lie when its submission time is
+# unknown: the daily job runs once a day, so this tolerates two missed runs. Such
+# findings this close to the start of the vault's coverage are out of window,
+# because the event may predate it.
 WINDOW_SECONDS = 3 * 24 * 60 * 60
 # A finding still waiting after this long makes `health` fail.
 WAITING_STALE_SECONDS = 24 * 60 * 60
@@ -86,8 +99,69 @@ class AuditStore(LiveStore):
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
 
-    def add_findings(self, chain_id: int, vault: str, expected: list[LiveExpectation], block: int, now: float) -> None:
-        """Record one finding per expected event, as waiting."""
+    def add_coverage(self, scope: dict[int, set[str]], baseline: float, now: float) -> None:
+        """Record since when the stream follows each vault of ``scope``, keeping what is already recorded.
+
+        The first call dates every vault to ``baseline``, later calls date new vaults to ``now``.
+
+        Args:
+            scope: Chain id to the vault addresses the stream follows.
+            baseline: When the consumer first ran on this inbox.
+            now: The consumer's start time.
+        """
+        known = self.coverage()
+        coverage = {key: baseline if known is None else now for key in _scope_keys(scope)} | (known or {})
+        if coverage != known:
+            self.inbox.set_status(COVERAGE_STATUS_KEY, coverage, now)
+
+    def drop_coverage(self, scope: dict[int, set[str]], now: float) -> int:
+        """Forget vaults that left ``scope``, so their coverage starts over if they return.
+
+        Their open findings are closed as out of window, because the stream can no
+        longer confirm them. Call ``resolve_findings`` first, to settle what the inbox
+        already answers.
+
+        Returns:
+            The number of findings closed.
+        """
+        known = self.coverage() or {}
+        removed = known.keys() - _scope_keys(scope)
+        if not removed:
+            return 0
+        closed = 0
+        for finding in self.open_findings():
+            if _coverage_key(finding["chain_id"], finding["vault_address"]) in removed:
+                self.settle(finding["id"], STATUS_OUT_OF_WINDOW, "the stream stopped following this vault", now)
+                closed += 1
+        # Last, so a failure above keeps the coverage for the retry.
+        self.inbox.set_status(COVERAGE_STATUS_KEY, {k: v for k, v in known.items() if k not in removed}, now)
+        return closed
+
+    def coverage(self) -> dict[str, float] | None:
+        """Return when each vault's coverage started, or None before the consumer first recorded it."""
+        stored: dict[str, float] | None = self.inbox.status().get(COVERAGE_STATUS_KEY, (None, 0.0))[0]
+        return stored
+
+    def add_findings(
+        self,
+        chain_id: int,
+        vault: str,
+        expected: list[LiveExpectation],
+        block: int,
+        now: float,
+        block_times: dict[int | None, int] | None = None,
+    ) -> None:
+        """Record one finding per expected event, as waiting.
+
+        Args:
+            chain_id: The vault's chain.
+            vault: The vault.
+            expected: The events the daily alerts imply.
+            block: Block the daily job read at.
+            now: When the daily job reported them.
+            block_times: Timestamps of the expectations' submission blocks, where known.
+        """
+        times = block_times or {}
         with self._connect() as conn:
             conn.executemany(
                 """
@@ -102,7 +176,7 @@ class AuditStore(LiveStore):
                         "chain_id": chain_id,
                         "vault_address": vault.lower(),
                         "event_name": expectation.event,
-                        "expected_args": _expectation_json(expectation),
+                        "expected_args": _expectation_json(expectation, times.get(expectation.submitted_block)),
                         "observed_block": block,
                         "observed_at": now,
                         "status": STATUS_WAITING,
@@ -118,8 +192,8 @@ class AuditStore(LiveStore):
                 "SELECT * FROM morpho_live_audit WHERE status = ? ORDER BY id", (STATUS_WAITING,)
             ).fetchall()
 
-    def events_with_decisions(self, finding: sqlite3.Row) -> list[sqlite3.Row]:
-        """Return the finding's candidate active events in its window, newest first, with any decision."""
+    def events_with_decisions(self, finding: sqlite3.Row, since: int) -> list[sqlite3.Row]:
+        """Return the finding's candidate active events from ``since`` on, newest first, with any decision."""
         with self._connect() as conn:
             return conn.execute(
                 f"""
@@ -128,14 +202,14 @@ class AuditStore(LiveStore):
                 LEFT JOIN morpho_live_decisions d ON d.event_id = e.event_id AND d.revision = e.revision
                 WHERE e.chain_id = :chain_id AND lower(e.contract_address) = :vault_address
                   AND e.event_name = :event_name AND e.status = 'active'
-                  AND e.block_timestamp >= :window_start AND e.block_number <= :observed_block
+                  AND e.block_timestamp >= :since AND e.block_number <= :observed_block
                 ORDER BY e.block_number DESC, e.log_index DESC
                 """,
                 {
                     "chain_id": finding["chain_id"],
                     "vault_address": finding["vault_address"],
                     "event_name": finding["event_name"],
-                    "window_start": int(finding["observed_at"] - WINDOW_SECONDS),
+                    "since": since,
                     "observed_block": finding["observed_block"],
                 },
             ).fetchall()
@@ -201,15 +275,49 @@ def record_daily_findings(
             return
         block = int(ChainManager.get_client(chain).eth.block_number) if observed_block is None else observed_block
         AuditStore(EventInbox(MORPHO_GOVERNANCE_STREAM, path)).add_findings(
-            chain.chain_id, vault_address, expected, block, now()
+            chain.chain_id, vault_address, expected, block, now(), _submission_times(chain, expected)
         )
     except Exception:  # noqa: BLE001 - the audit must never fail a daily job that already alerted
         logger.warning("could not record daily findings for %s on %s", vault_address, chain.name, exc_info=True)
 
 
-def _expectation_json(expected: LiveExpectation) -> str:
-    """Persist the expected arguments and optional exact transaction."""
-    return json.dumps({"args": expected.args, "transaction_hash": expected.transaction_hash}, default=str)
+def _submission_times(chain: Chain, expected: list[LiveExpectation]) -> dict[int | None, int]:
+    """Return the timestamps of the blocks the expected events were submitted in.
+
+    A failed read returns none: the findings are still recorded, and are then judged
+    by ``WINDOW_SECONDS`` like those that never had a submission block.
+    """
+    blocks = sorted({e.submitted_block for e in expected if e.submitted_block is not None})
+    if not blocks:
+        return {}
+    try:
+        client = ChainManager.get_client(chain)
+        with client.batch_requests() as batch:
+            for block in blocks:
+                batch.add(client.eth.get_block(block))
+            headers = client.execute_batch(batch)
+        return {block: int(header["timestamp"]) for block, header in zip(blocks, headers, strict=True)}
+    except Exception:  # noqa: BLE001 - a finding without its submission time is better than none
+        logger.warning("could not read submission times on %s", chain.name, exc_info=True)
+        return {}
+
+
+def _coverage_key(chain_id: int, vault: str) -> str:
+    """Return the vault's key in the stored coverage."""
+    return f"{chain_id}:{vault.lower()}"
+
+
+def _scope_keys(scope: dict[int, set[str]]) -> set[str]:
+    """Return the coverage key of every vault in ``scope``."""
+    return {_coverage_key(chain_id, vault) for chain_id, vaults in scope.items() for vault in vaults}
+
+
+def _expectation_json(expected: LiveExpectation, submitted_at: int | None) -> str:
+    """Persist the expected arguments, optional exact transaction, and submission time when known."""
+    stored: dict[str, Any] = {"args": expected.args, "transaction_hash": expected.transaction_hash}
+    if submitted_at is not None:
+        stored["submitted_at"] = submitted_at
+    return json.dumps(stored, default=str)
 
 
 def _matches(payload_json: str, expected: LiveExpectation) -> bool:
@@ -223,20 +331,30 @@ def _matches(payload_json: str, expected: LiveExpectation) -> bool:
 
 
 def _verdict(
-    store: AuditStore, finding: sqlite3.Row, baseline: float | None, reconciled_to: int | None
+    store: AuditStore, finding: sqlite3.Row, covered_since: float | None, reconciled_to: int | None, now: float
 ) -> tuple[str, str] | None:
     """Return ``(status, detail)`` for a finding, or None while it must keep waiting."""
-    if baseline is None:
-        return None
-    if finding["observed_at"] < baseline + WINDOW_SECONDS:
-        return STATUS_OUT_OF_WINDOW, "the event may predate the stream's first run"
+    if covered_since is None:
+        # A daily job can see a new vault before the subscriber restarts with it.
+        if now - finding["observed_at"] <= WAITING_STALE_SECONDS:
+            return None
+        return STATUS_DIVERGENT, "the stream does not follow this vault"
+    stored = json.loads(finding["expected_args"])
+    submitted_at = stored.get("submitted_at")
+    since = int(finding["observed_at"] - WINDOW_SECONDS)
+    if submitted_at is None:
+        if finding["observed_at"] < covered_since + WINDOW_SECONDS:
+            return STATUS_OUT_OF_WINDOW, "the event may predate the stream following this vault"
+    elif submitted_at < int(covered_since):  # block timestamps are whole seconds
+        return STATUS_OUT_OF_WINDOW, "the event was submitted before the stream followed this vault"
+    else:
+        since = min(since, submitted_at)
     if reconciled_to is None or reconciled_to < finding["observed_block"]:
         return None
-    stored = json.loads(finding["expected_args"])
     # Earlier findings stored only the argument dictionary.
     expected = LiveExpectation(finding["event_name"], stored.get("args", stored), stored.get("transaction_hash", ""))
     newest = next(
-        (row for row in store.events_with_decisions(finding) if _matches(row["payload_json"], expected)), None
+        (row for row in store.events_with_decisions(finding, since) if _matches(row["payload_json"], expected)), None
     )
     if newest is None:
         return STATUS_DIVERGENT, f"no indexed event through block {finding['observed_block']}"
@@ -253,12 +371,15 @@ def _verdict(
 
 def resolve_findings(store: AuditStore, now: float) -> int:
     """Settle every open finding that can be settled; return how many were."""
-    stored = store.inbox.status().get(BASELINE_STATUS_KEY, (None, 0.0))[0]
-    baseline = None if stored is None else float(stored)
+    coverage = store.coverage()
+    if coverage is None:
+        return 0
     reconciled = {checkpoint.chain_id: checkpoint.block_number for checkpoint in store.inbox.checkpoints()}
     settled = 0
     for finding in store.open_findings():
-        verdict = _verdict(store, finding, baseline, reconciled.get(finding["chain_id"]))
+        chain_id = finding["chain_id"]
+        covered_since = coverage.get(_coverage_key(chain_id, finding["vault_address"]))
+        verdict = _verdict(store, finding, covered_since, reconciled.get(chain_id), now)
         if verdict is not None:
             store.settle(finding["id"], verdict[0], verdict[1], now)
             settled += 1

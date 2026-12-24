@@ -1,6 +1,8 @@
 """Tests for the daily-versus-live audit (#449) and the production delivery bookkeeping around it."""
 
+import asyncio
 import json
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -53,11 +55,15 @@ from utils.subscriber.inbox import SOURCE_HTTP, SOURCE_WS, EventInbox
 from utils.telegram import MAX_MESSAGE_LENGTH
 
 VAULT = "0x68Aea7b82Df6CcdF76235D46445Ed83f85F845A3"
+NEW_VAULT = "0x" + "cc" * 20
 MARKET = "0x" + "ab" * 32
 BASELINE = 1_700_000_000.0
 OBSERVED = BASELINE + WINDOW_SECONDS + 1_000
 EVENT_TS = int(OBSERVED - 100)
 BLOCK = 100
+DAY = 86_400
+SUBMIT_ARGS = {"data": "0x1234", "executableAt": 1_690_000_000}
+SUBMIT_TX = "0x" + "11" * 32
 
 
 @pytest.fixture(autouse=True)
@@ -73,12 +79,32 @@ def _store(tmp_path: Path, baseline: float | None = BASELINE) -> AuditStore:
     store = AuditStore(EventInbox(MORPHO_GOVERNANCE_STREAM, str(tmp_path / "morpho.db")))
     if baseline is not None:
         store.inbox.set_status(BASELINE_STATUS_KEY, baseline, baseline)
+        store.add_coverage({1: {VAULT}}, baseline, baseline)
     return store
 
 
 def _finding(store: AuditStore, args: dict[str, Any] | None = None, at: float = OBSERVED) -> None:
     expected = LiveExpectation("SubmitMarketRemoval", {"id": MARKET} if args is None else args)
     store.add_findings(1, VAULT, [expected], BLOCK, at)
+
+
+def _submission(store: AuditStore, submitted_at: int | None, at: float = OBSERVED, vault: str = VAULT) -> None:
+    """Record the daily finding of a pending V2 operation submitted at ``submitted_at``."""
+    expected = LiveExpectation("Submit", SUBMIT_ARGS, SUBMIT_TX, submitted_block=BLOCK - 50)
+    store.add_findings(1, vault, [expected], BLOCK, at, {} if submitted_at is None else {BLOCK - 50: submitted_at})
+
+
+def _submit_event(store: AuditStore, submitted_at: int) -> None:
+    """Store the ``Submit`` event behind ``_submission``."""
+    args = json.dumps(SUBMIT_ARGS)
+    _event(
+        store,
+        eventName="Submit",
+        argsJson=args,
+        transactionHash=SUBMIT_TX,
+        blockNumber=BLOCK - 50,
+        ts=submitted_at,
+    )
 
 
 def _event(store: AuditStore, **overrides: Any) -> None:
@@ -248,6 +274,198 @@ def test_findings_wait_for_the_consumer_to_set_its_baseline(tmp_path: Path) -> N
     assert _status(store) == STATUS_WAITING
 
 
+# ── pending operations reported long after their submission (#545) ──────
+
+
+@pytest.mark.parametrize("submitted_at", [int(BASELINE) - 30 * DAY, int(BASELINE) - 1])
+def test_a_submission_before_coverage_is_out_of_window_however_late_it_is_reported(
+    tmp_path: Path, submitted_at: int
+) -> None:
+    store = _store(tmp_path)
+    _submission(store, submitted_at, at=BASELINE + 60 * DAY)
+    _reconciled(store)
+    resolve_findings(store, BASELINE + 60 * DAY + 500)
+
+    (finding,) = store.findings_since(0)
+    assert finding["status"] == STATUS_OUT_OF_WINDOW
+    notify = MagicMock()
+    assert notify_divergences(store, notify, BASELINE + 60 * DAY + 501) == 0
+    notify.assert_not_called()
+    assert audit_health(store, BASELINE + 60 * DAY + 2 * WAITING_STALE_SECONDS) == []
+
+
+def test_an_old_submission_the_live_path_alerted_is_matched(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    submitted_at = int(BASELINE) + DAY
+    _submit_event(store, submitted_at)
+    _decide(store, OUTCOME_ALERTED, submitted_at + 10)
+    _submission(store, submitted_at, at=BASELINE + 60 * DAY)
+    _reconciled(store)
+    assert _status(store) == STATUS_MATCHED
+
+
+# In the baseline's own second, soon after it, and longer ago than WINDOW_SECONDS.
+@pytest.mark.parametrize("age", [0, DAY, 50 * DAY])
+def test_a_missing_covered_submission_is_divergent_once_reconciled(tmp_path: Path, age: int) -> None:
+    store = _store(tmp_path, baseline=BASELINE + 0.5)
+    _submission(store, int(BASELINE) + age, at=BASELINE + age + DAY)
+    _reconciled(store, BLOCK - 1)
+    assert _status(store) == STATUS_WAITING
+    _reconciled(store)
+    assert _status(store) == STATUS_DIVERGENT
+
+
+def test_a_submission_without_its_time_keeps_the_fixed_window(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _submission(store, None)
+    _submission(store, None, at=BASELINE + DAY)
+    _reconciled(store)
+    resolve_findings(store, OBSERVED + 500)
+    assert [row["status"] for row in store.findings_since(0)] == [STATUS_DIVERGENT, STATUS_OUT_OF_WINDOW]
+
+
+def test_findings_stored_before_submission_metadata_are_still_settled(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _event(store)
+    _decide(store, OUTCOME_ALERTED, OBSERVED - 80)
+    _finding(store)
+    _finding(store)
+    with store._connect() as conn:
+        conn.execute("UPDATE morpho_live_audit SET expected_args = ? WHERE id = 1", (json.dumps({"id": MARKET}),))
+        conn.execute(
+            "UPDATE morpho_live_audit SET expected_args = ? WHERE id = 2",
+            (json.dumps({"args": {"id": MARKET}, "transaction_hash": ""}),),
+        )
+    _reconciled(store)
+    resolve_findings(store, OBSERVED + 500)
+    assert [row["status"] for row in store.findings_since(0)] == [STATUS_MATCHED, STATUS_MATCHED]
+
+
+# ── coverage per vault ─────────────────────────────────────────────────
+
+
+def test_a_vault_added_later_is_covered_from_the_next_start(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    added = BASELINE + 30 * DAY
+    store.add_coverage({1: {VAULT, NEW_VAULT}}, BASELINE, added)
+    store.add_coverage({1: {VAULT, NEW_VAULT}}, BASELINE, added + DAY)  # a restart changes nothing
+    assert store.coverage() == {f"1:{VAULT.lower()}": BASELINE, f"1:{NEW_VAULT}": added}
+
+    at = added + 10 * DAY
+    _submission(store, int(added) - 5 * DAY, at=at, vault=NEW_VAULT)  # after the baseline, before the vault was added
+    _submission(store, int(added) + 5 * DAY, at=at, vault=NEW_VAULT)
+    _submission(store, int(added) - 5 * DAY, at=at)
+    store.add_findings(1, NEW_VAULT, [LiveExpectation("SubmitCap", {"id": MARKET})], BLOCK, added + DAY)
+    _reconciled(store)
+    resolve_findings(store, at + 500)
+    assert [row["status"] for row in store.findings_since(0)] == [
+        STATUS_OUT_OF_WINDOW,
+        STATUS_DIVERGENT,
+        STATUS_DIVERGENT,
+        STATUS_OUT_OF_WINDOW,
+    ]
+
+
+def test_a_vault_that_returns_to_the_scope_starts_over(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.drop_coverage({}, BASELINE + DAY)
+    assert store.coverage() == {}
+    store.add_coverage({1: {VAULT}}, BASELINE, BASELINE + 2 * DAY)
+    assert store.coverage() == {f"1:{VAULT.lower()}": BASELINE + 2 * DAY}
+
+
+@pytest.mark.parametrize(
+    ("alerted", "reconciled", "expected"),
+    [
+        (True, True, STATUS_MATCHED),
+        (True, False, STATUS_OUT_OF_WINDOW),
+        (False, False, STATUS_OUT_OF_WINDOW),
+        (False, True, STATUS_DIVERGENT),  # missed while the vault was still followed
+    ],
+)
+def test_removing_a_vault_settles_its_open_findings(
+    tmp_path: Path, alerted: bool, reconciled: bool, expected: str
+) -> None:
+    store = _store(tmp_path)
+    store.add_coverage({1: {VAULT, NEW_VAULT}}, BASELINE, BASELINE)
+    if alerted:
+        _event(store)
+        _decide(store, OUTCOME_ALERTED, OBSERVED - 80)
+    _finding(store)
+    _submission(store, int(OBSERVED) - DAY, at=OBSERVED + 1, vault=NEW_VAULT)  # still followed, so it keeps waiting
+    _reconciled(store, BLOCK if reconciled else BLOCK - 1)
+    clock = [OBSERVED + 10]
+    notify = MagicMock()
+    consumer = LiveGovernanceConsumer(
+        store, evaluate=_evaluate, now=lambda: clock[0], audit=store, notify_audit=notify, scope={1: {NEW_VAULT}}
+    )
+    consumer.audit_once()
+    removed, kept = store.findings_since(0)
+    assert removed["status"] == expected
+    assert kept["status"] == (STATUS_DIVERGENT if reconciled else STATUS_WAITING)
+
+    clock[0] += WAITING_STALE_SECONDS + 1
+    consumer.audit_once()
+    assert store.findings_since(0)[0]["status"] == expected  # the 24h rule never turns it into a divergence
+    assert store.coverage() == {f"1:{NEW_VAULT}": BASELINE}
+    assert notify.call_count == (expected == STATUS_DIVERGENT) + reconciled
+
+
+def test_a_vault_added_while_the_subscriber_was_down_is_covered_before_settling(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _submission(store, int(OBSERVED) - DAY, vault=NEW_VAULT)
+    _reconciled(store)
+    restarted = OBSERVED + 2 * WAITING_STALE_SECONDS
+    LiveGovernanceConsumer(
+        store, evaluate=_evaluate, now=lambda: restarted, audit=store, scope={1: {VAULT, NEW_VAULT}}
+    ).audit_once()
+    assert store.findings_since(0)[0]["status"] == STATUS_OUT_OF_WINDOW
+
+
+def test_a_failing_coverage_sync_is_retried_and_keeps_the_old_coverage(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _finding(store)  # not reconciled, so only dropping the vault closes it
+    consumer = LiveGovernanceConsumer(store, evaluate=_evaluate, now=lambda: OBSERVED, audit=store, scope={})
+    with patch.object(store, "settle", side_effect=OSError("disk full")), pytest.raises(OSError):
+        consumer.audit_once()
+    assert store.coverage() == {f"1:{VAULT.lower()}": BASELINE}
+    consumer.audit_once()
+    assert store.coverage() == {}
+
+
+def test_a_vault_the_stream_does_not_follow_waits_for_a_restart_and_is_then_reported(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _submission(store, int(OBSERVED) - DAY, vault=NEW_VAULT)
+    _reconciled(store)
+    assert _status(store) == STATUS_WAITING
+
+    resolve_findings(store, OBSERVED + WAITING_STALE_SECONDS + 1)
+    (finding,) = store.findings_since(0)
+    assert finding["status"] == STATUS_DIVERGENT and "does not follow this vault" in finding["detail"]
+
+
+def test_the_consumer_records_coverage_before_its_first_audit(tmp_path: Path) -> None:
+    store = AuditStore(EventInbox(MORPHO_GOVERNANCE_STREAM, str(tmp_path / "morpho.db")))
+    store.inbox.set_status(BASELINE_STATUS_KEY, BASELINE, BASELINE)  # an inbox from before per-vault coverage
+    _submission(store, int(BASELINE) - DAY, at=BASELINE + 60 * DAY)
+    _reconciled(store)
+    consumer = LiveGovernanceConsumer(
+        store, LiveConfig(), evaluate=_evaluate, now=lambda: BASELINE + 60 * DAY, audit=store, scope={1: {VAULT}}
+    )
+
+    async def scenario() -> None:
+        task = asyncio.create_task(consumer.run())
+        deadline = time.monotonic() + 5
+        while store.open_findings() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+    assert store.coverage() == {f"1:{VAULT.lower()}": BASELINE}
+    assert store.findings_since(0)[0]["status"] == STATUS_OUT_OF_WINDOW
+
+
 def test_divergences_are_notified_once_and_retried_after_a_failed_send(tmp_path: Path) -> None:
     store = _store(tmp_path)
     _finding(store)
@@ -320,6 +538,29 @@ def test_recording_stores_the_block_and_reads_the_head_when_it_has_none(
     ]
 
 
+@pytest.mark.parametrize("readable", [True, False])
+def test_recording_dates_submissions_and_survives_an_unreadable_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, readable: bool
+) -> None:
+    monkeypatch.setenv("CACHE_DIR", str(tmp_path))
+    path = cache_path(MORPHO_GOVERNANCE_STREAM.db_filename)
+    store = AuditStore(EventInbox(MORPHO_GOVERNANCE_STREAM, path))
+    blocks = [30, 20, 30, None]
+    expected = tuple(LiveExpectation("Submit", {"n": n}, submitted_block=block) for n, block in enumerate(blocks))
+    with patch("protocols.morpho.live_audit.ChainManager") as manager:
+        client = manager.get_client.return_value
+        client.execute_batch.side_effect = (
+            [[{"timestamp": 2_000}, {"timestamp": 3_000}]] if readable else OSError("rpc")
+        )
+        record_daily_findings(
+            Chain.MAINNET, VAULT, [VaultAlert(AlertSeverity.MEDIUM, "x", expected=expected)], 77, now=lambda: 5.0
+        )
+    assert [call.args for call in client.eth.get_block.call_args_list] == [(20,), (30,)]
+    stored = [json.loads(row["expected_args"]) for row in store.findings_since(0)]
+    assert [row["args"]["n"] for row in stored] == [0, 1, 2, 3]
+    assert [row.get("submitted_at") for row in stored] == ([3_000, 2_000, 3_000, None] if readable else [None] * 4)
+
+
 def test_a_recording_failure_never_reaches_the_daily_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CACHE_DIR", str(tmp_path))
     AuditStore(EventInbox(MORPHO_GOVERNANCE_STREAM, cache_path(MORPHO_GOVERNANCE_STREAM.db_filename)))
@@ -333,13 +574,14 @@ def _snapshot() -> MagicMock:
 
 def test_v2_new_submissions_expect_their_submit_calldata() -> None:
     diff = VaultDiff()
-    pending = [(PendingConfig(5, "f", bytes.fromhex(h), "0x" + "11" * 32), "op") for h in ("aa", "bb")]
+    pending = [(PendingConfig(5, "f", bytes.fromhex(h), "0x" + "11" * 32, 42), "op") for h in ("aa", "bb")]
     with patch.object(governance_v2, "_explorer_link", return_value="tx"):
         governance_v2.alert_pending_new(_snapshot(), pending, diff)
     assert diff.alerts[0].expected == (
         LiveExpectation("Submit", {"data": "0xaa", "executableAt": 5}, "0x" + "11" * 32),
         LiveExpectation("Submit", {"data": "0xbb", "executableAt": 5}, "0x" + "11" * 32),
     )
+    assert [e.submitted_block for e in diff.alerts[0].expected] == [42, 42]
 
 
 def test_v2_only_adapter_set_changes_are_audited() -> None:

@@ -94,13 +94,15 @@ class LiveExpectation:
     ``args`` holds the ABI-named arguments that identify the occurrence. Findings
     with no expectation (reminders, resolutions, guardian, sentinel, and allocator
     changes) are not audited. When present, ``lines`` identifies the zero-based
-    lines in a grouped section that render this event.
+    lines in a grouped section that render this event, and ``submitted_block`` is
+    the block the event was emitted in, which can be long before the finding.
     """
 
     event: str
     args: dict[str, Any] = field(default_factory=dict)
     transaction_hash: str = ""
     lines: range | None = field(default=None, compare=False)
+    submitted_block: int | None = field(default=None, compare=False)
 
     def matches(self, event: str, args: dict[str, Any], transaction_hash: str) -> bool:
         """Return whether this event carries the expected arguments and transaction."""
