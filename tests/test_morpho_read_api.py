@@ -1,7 +1,9 @@
 """Tests for the Morpho Read API client, its request budget, and its typed readers."""
 
+import contextlib
 import threading
 import unittest
+from typing import Any
 from unittest.mock import patch
 
 import requests
@@ -128,9 +130,53 @@ class TestParallelReads(unittest.TestCase):
 
     def test_parallel_reads_run_at_the_same_time(self) -> None:
         # Every read waits for all the others, so running them in turn would time out.
-        barrier = threading.Barrier(_parallel.MAX_PARALLEL_READS, timeout=5)
-        reads = _parallel.read_parallel(lambda _: barrier.wait(), range(_parallel.MAX_PARALLEL_READS))
-        self.assertEqual(sorted(read.result() for read in reads), list(range(_parallel.MAX_PARALLEL_READS)))
+        barrier = threading.Barrier(_read_api.MAX_PARALLEL_REQUESTS, timeout=5)
+        reads = _parallel.read_parallel(lambda _: barrier.wait(), range(_read_api.MAX_PARALLEL_REQUESTS))
+        self.assertEqual(sorted(read.result() for read in reads), list(range(_read_api.MAX_PARALLEL_REQUESTS)))
+
+    def _request_from_pool_and_other_threads(self) -> int:
+        """Send one request from every pool thread and from 4 others at once, and return the peak overlap."""
+
+        def request(*args: Any, **kwargs: Any) -> Any:
+            nonlocal in_flight, peak
+            with lock:
+                in_flight += 1
+                peak = max(peak, in_flight)
+            threading.Event().wait(0.05)  # time.sleep is patched
+            try:
+                return self.api.request(*args, **kwargs)
+            finally:
+                with lock:
+                    in_flight -= 1
+
+        def read(_: int) -> None:
+            start.wait()
+            with contextlib.suppress(MorphoRateLimitError):
+                _read_api.get_payload("/x", "x")
+
+        in_flight = peak = 0
+        lock = threading.Lock()
+        start = threading.Barrier(_read_api.MAX_PARALLEL_REQUESTS + 4, timeout=5)
+        others = [threading.Thread(target=read, args=(0,)) for _ in range(4)]
+        with patch("protocols.morpho._read_api.request_with_retry", side_effect=request):
+            for thread in others:
+                thread.start()
+            for done in _parallel.read_parallel(read, range(_read_api.MAX_PARALLEL_REQUESTS)):
+                done.result()
+            for thread in others:
+                thread.join(5)
+        return peak
+
+    def test_the_request_cap_covers_threads_outside_the_pool(self) -> None:
+        """Chain loaders and the main thread also send requests while the pool is busy."""
+        self.api.routes["/x"] = {"data": {}}
+        self.assertEqual(self._request_from_pool_and_other_threads(), _read_api.MAX_PARALLEL_REQUESTS)
+        self.assertEqual(len(self.api.requests), _read_api.MAX_PARALLEL_REQUESTS + 4)
+
+    def test_requests_waiting_for_a_slot_are_not_sent_after_a_429(self) -> None:
+        self.api.routes["/x"] = http_error(429)
+        self._request_from_pool_and_other_threads()
+        self.assertLessEqual(len(self.api.requests), _read_api.MAX_PARALLEL_REQUESTS)
 
     def test_chains_are_returned_in_order_with_their_failures(self) -> None:
         def load(chain: Chain, log: FailureLog) -> str:

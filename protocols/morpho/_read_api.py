@@ -36,6 +36,9 @@ DEFAULT_RETRY_AFTER_SECONDS = 600
 # so an outage does not cost a full set of timeouts for each vault and market.
 MAX_CONSECUTIVE_FAILURES = 3
 OUTAGE_PAUSE_SECONDS = 300
+# For all threads of the process. More connections do not help: opening them then takes
+# longer than the reads.
+MAX_PARALLEL_REQUESTS = 8
 
 logger = get_logger("morpho.read_api")
 
@@ -112,6 +115,8 @@ class RequestGuard:
 
 guard = RequestGuard()
 
+_request_slots = threading.BoundedSemaphore(MAX_PARALLEL_REQUESTS)
+
 # One session per thread, because a session must not be shared.
 _thread = threading.local()
 
@@ -157,33 +162,35 @@ def get_payload(path: str, context: str, params: dict[str, Any] | None = None) -
             wait_time = Config.get_backoff_factor() * 2 ** (attempt - 1)
             logger.warning("Fetching %s failed (%s). Retrying in %.1fs...", context, error, wait_time)
             time.sleep(wait_time)
-        guard.acquire(context)
-        try:
-            # One attempt per call: request_with_retry would also retry a 429.
-            response = request_with_retry(
-                "get", f"{API_URL}{path}", retries=0, log_errors=False, session=_session(), params=params
-            )
-            payload = response.json()
-        except requests.HTTPError as exc:
-            status = exc.response.status_code
-            if status == 429:
-                retry_after = _retry_after(exc.response)
-                guard.pause(retry_after, f"Morpho API rate limit hit, retry after {retry_after}s")
-                raise MorphoRateLimitError(
-                    f"Morpho API rate limit hit fetching {context}; no requests for {retry_after}s"
-                ) from exc
-            if status < 500:
-                guard.record_success()  # The API is up; only this request is wrong.
-                error_type = MorphoNotFoundError if status == 404 else MorphoApiError
-                raise error_type(f"HTTP {status} fetching {context}: {exc.response.text[:200]}") from exc
-            error = exc
-        except requests.RequestException as exc:
-            error = exc
-        else:
-            guard.record_success()
-            if not isinstance(payload, dict) or payload.get("data") is None:
-                raise MorphoApiError(f"Morpho API returned no data fetching {context}")
-            return payload
+        # Held until a 429 has paused the guard, so a waiting thread sees the pause before it sends.
+        with _request_slots:
+            guard.acquire(context)
+            try:
+                # One attempt per call: request_with_retry would also retry a 429.
+                response = request_with_retry(
+                    "get", f"{API_URL}{path}", retries=0, log_errors=False, session=_session(), params=params
+                )
+                payload = response.json()
+            except requests.HTTPError as exc:
+                status = exc.response.status_code
+                if status == 429:
+                    retry_after = _retry_after(exc.response)
+                    guard.pause(retry_after, f"Morpho API rate limit hit, retry after {retry_after}s")
+                    raise MorphoRateLimitError(
+                        f"Morpho API rate limit hit fetching {context}; no requests for {retry_after}s"
+                    ) from exc
+                if status < 500:
+                    guard.record_success()  # The API is up; only this request is wrong.
+                    error_type = MorphoNotFoundError if status == 404 else MorphoApiError
+                    raise error_type(f"HTTP {status} fetching {context}: {exc.response.text[:200]}") from exc
+                error = exc
+            except requests.RequestException as exc:
+                error = exc
+            else:
+                guard.record_success()
+                if not isinstance(payload, dict) or payload.get("data") is None:
+                    raise MorphoApiError(f"Morpho API returned no data fetching {context}")
+                return payload
 
     guard.record_failure()
     raise MorphoApiError(f"Failed to fetch {context} after {retries + 1} attempts: {error}") from error

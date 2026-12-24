@@ -8,18 +8,16 @@ through the one pool behind ``read_parallel``. Checks and alerts stay on the mai
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 
+from protocols.morpho._read_api import MAX_PARALLEL_REQUESTS
 from protocols.morpho._shared import FailureLog
 from utils.chains import Chain
 
-# More connections do not help: opening them then takes longer than the reads.
-MAX_PARALLEL_READS = 8
-
 # Lives as long as the process, so each thread's API connection stays open between batches.
-_api_pool = ThreadPoolExecutor(MAX_PARALLEL_READS, thread_name_prefix="morpho-api")
+_api_pool = ThreadPoolExecutor(MAX_PARALLEL_REQUESTS, thread_name_prefix="morpho-api")
 
 
 def read_parallel[T, R](read: Callable[[T], R], items: Iterable[T]) -> list[Future[R]]:
-    """Call ``read`` for every item, up to ``MAX_PARALLEL_READS`` at a time, and wait for all.
+    """Call ``read`` for every item, up to ``MAX_PARALLEL_REQUESTS`` at a time, and wait for all.
 
     ``read`` must not call ``read_parallel`` itself: waiting inside the pool for a free
     thread of the same pool can block forever.
