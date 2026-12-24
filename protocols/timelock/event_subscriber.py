@@ -146,7 +146,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         consumer = None
         if stream is MORPHO_GOVERNANCE_STREAM:
             check_daily_governance_cache()
-            consumer = build_consumer(LiveStore(inbox), args.morpho_delivery)
+            consumer = build_consumer(LiveStore(inbox), args.morpho_delivery, scope.addresses)
         elif stream is INFINIFI_RISK_STREAM:
             consumer = LiveRiskConsumer(inbox, os.getenv("INFINIFI_LIVE_DELIVERY", "shadow"))
         workers.append(

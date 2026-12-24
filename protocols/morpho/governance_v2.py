@@ -114,6 +114,8 @@ class PendingConfig:
     function_name: str
     data: bytes
     tx_hash: str
+    # Block of the Submit log, when read from its receipt.
+    submitted_block: int | None = field(default=None, compare=False)
 
     @property
     def data_hash(self) -> str:
@@ -282,7 +284,13 @@ def _match_submit_logs(
             if deadline in deadlines:
                 calldata = bytes(args["data"])
                 candidates.append(
-                    PendingConfig(deadline, selector_function_name(calldata[:4]) or "", calldata, tx_hash)
+                    PendingConfig(
+                        deadline,
+                        selector_function_name(calldata[:4]) or "",
+                        calldata,
+                        tx_hash,
+                        submitted_block=int(receipt["blockNumber"]),
+                    )
                 )
                 found_deadlines.add(deadline)
         if found_deadlines != deadlines:
@@ -518,7 +526,11 @@ def _loss_body(
 def _submit_expectation(pc: PendingConfig, lines: range | None = None) -> LiveExpectation:
     """Return the indexed ``Submit`` event behind one pending operation."""
     return LiveExpectation(
-        "Submit", {"data": "0x" + pc.data.hex(), "executableAt": pc.valid_at}, pc.tx_hash, lines=lines
+        "Submit",
+        {"data": "0x" + pc.data.hex(), "executableAt": pc.valid_at},
+        pc.tx_hash,
+        lines=lines,
+        submitted_block=pc.submitted_block,
     )
 
 

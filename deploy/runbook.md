@@ -372,8 +372,10 @@ alerted.
 each alert that implies an indexed event, and the consumer checks every five minutes
 that the live path decided that event. `report` shows the counts and `health` fails on a
 divergence from the last seven days or a finding waiting over 24h. New divergences are
-also posted to the errors chat as `[morpho-live-audit]`. Verdicts start three days after
-the stream's first run, because earlier findings may be about events from before it.
+also posted to the errors chat as `[morpho-live-audit]`. An event from before the stream
+followed its vault (the stream's first run, or the subscriber's restart after the vault
+was added to `config.py`) is `out_of_window`, not a divergence. A finding whose event time
+is unknown gets the same verdict during the first three days.
 Guardian, sentinel, and allocator changes are daily-only by design and are not audited.
 
 **Cutover to production** ([#450](https://github.com/yearn/monitoring/issues/450)): once a

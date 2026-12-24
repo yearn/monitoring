@@ -553,6 +553,8 @@ class TestMorphoV2PendingVerification(unittest.TestCase):
                 PendingConfig(DEADLINE, "removeAdapter", remove, TX1),
             ],
         )
+        # The audit dates each operation by its receipt's block.
+        self.assertEqual([pc.submitted_block for pc in snapshot.pending_configs], [BLOCK, BLOCK])
 
     def test_one_vault_failure_leaves_other_vaults_on_the_chain_verified(self) -> None:
         """Receipts for every vault share one batch; a vault without its Submit log fails alone."""
