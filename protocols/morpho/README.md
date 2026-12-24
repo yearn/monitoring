@@ -282,11 +282,14 @@ All monitors read [`https://api.morpho.org`](https://docs.morpho.org/api/) throu
 | Module | Reads |
 |---|---|
 | [`_read_api.py`](./_read_api.py) | Requests, pagination, retries, and the rate-limit guard |
+| [`_parallel.py`](./_parallel.py) | Parallel reads for the scheduled jobs |
 | [`_market_data.py`](./_market_data.py) | Tokens, prices, market configuration and state |
 | [`_vault_data.py`](./_vault_data.py) | V1 and V2 vault state, allocations, and adapters |
 | [`_positions.py`](./_positions.py) | Borrow positions and oracle prices: bad debt and collateral at risk |
 
-**Rate limit.** Morpho allows 750 requests per minute per IP, and blocks an IP for 7 days above 834 requests in 10 minutes. The two hourly jobs run back to back from one IP and used about 280 requests together in December 2026 (154 for `markets.py`, 126 for `markets_v2.py`); the daily jobs need about 100. Each process stops at 350 requests per 10 minutes. A 429 is never retried: all further requests are withheld until `Retry-After` has passed, and the run fails. Each job logs its request count, so check it when adding vaults or markets.
+**Rate limit.** Morpho allows 750 requests per minute per IP, and blocks an IP for 7 days above 834 requests in 10 minutes. The two hourly jobs run back to back from one IP and used about 265 requests together in December 2026 (149 for `markets.py`, 115 for `markets_v2.py`); the daily jobs need about 100. Each process stops at 350 requests per 10 minutes. A 429 is never retried: all further requests are withheld until `Retry-After` has passed, and the run fails. Each job logs its request count, so check it when adding vaults or markets.
+
+**Parallel reads.** The limits count requests, not connections, so [`_parallel.py`](./_parallel.py) sends up to 8 API reads at once, over connections that stay open, and the two hourly jobs load all their chains at the same time. A price, market, or token that several threads need is still requested once. Checks and alerts run one after the other, in the configured order; a slow chain delays only the chains after it.
 
 **Unusable data raises.** A null, zero, or stale price, a missing field, an absent list, or an unknown adapter kind fails the check that needs it. Nothing is read as zero or as "no findings". The rest of the run continues, and the job fails at the end with every failure listed.
 

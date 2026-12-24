@@ -9,6 +9,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
 from protocols.morpho._market_data import Market, PricedToken, fetch_market_state
+from protocols.morpho._parallel import read_parallel
 from protocols.morpho._read_api import MorphoApiError, iter_pages, require_int, selector
 from protocols.morpho._shared import FailureLog
 from protocols.morpho.risk import BAD_DEBT_RATIO
@@ -163,7 +164,7 @@ def fetch_bad_debt(market: Market, price: int) -> BadDebt:
 
 
 def load_bad_debt(chain: Chain, markets: Iterable[Market], failures: FailureLog) -> dict[str, BadDebt]:
-    """Calculate bad debt for many markets on one chain.
+    """Calculate bad debt for many markets on one chain, reading the markets in parallel.
 
     A market whose oracle or positions cannot be read is recorded on ``failures`` and
     left out of the result; it is never reported as having no bad debt.
@@ -178,10 +179,11 @@ def load_bad_debt(chain: Chain, markets: Iterable[Market], failures: FailureLog)
     if not prices:
         return {}
 
+    reads = read_parallel(lambda market: fetch_bad_debt(market, require_price(prices, market)), pending.values())
     result: dict[str, BadDebt] = {}
-    for market_id, market in pending.items():
+    for market_id, read in zip(pending, reads, strict=True):
         with failures.guard(f"bad debt of market {market_id} on {chain.name}"):
-            result[market_id] = fetch_bad_debt(market, require_price(prices, market))
+            result[market_id] = read.result()
     return result
 
 

@@ -4,8 +4,12 @@ Every request goes through one per-process guard, because Morpho limits each IP
 to 750 requests per minute and blocks an IP for 7 days above 834 requests in 10
 minutes. A 429 stops all further requests until its ``Retry-After`` has passed:
 it is never retried, since asking again only deepens the block.
+
+The limits count requests, not connections, so threads may send at the same time
+(see ``_parallel.py``). Each keeps its connection open.
 """
 
+import threading
 import time
 from collections import deque
 from collections.abc import Iterator
@@ -32,6 +36,9 @@ DEFAULT_RETRY_AFTER_SECONDS = 600
 # so an outage does not cost a full set of timeouts for each vault and market.
 MAX_CONSECUTIVE_FAILURES = 3
 OUTAGE_PAUSE_SECONDS = 300
+# For all threads of the process. More connections do not help: opening them then takes
+# longer than the reads.
+MAX_PARALLEL_REQUESTS = 8
 
 logger = get_logger("morpho.read_api")
 
@@ -49,9 +56,13 @@ class MorphoRateLimitError(MorphoApiError):
 
 
 class RequestGuard:
-    """Counts requests in a rolling window and refuses them while the API is off limits."""
+    """Counts requests in a rolling window and refuses them while the API is off limits.
+
+    Shared by every thread of the process.
+    """
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._sent: deque[float] = deque()
         self._failures = 0
         self._paused_until = 0.0
@@ -63,32 +74,38 @@ class RequestGuard:
         Raises:
             MorphoRateLimitError: While paused, or when the window's budget is spent.
         """
-        now = time.monotonic()
-        if now < self._paused_until:
-            raise MorphoRateLimitError(f"Skipped {context}: {self._pause_reason}")
-        while self._sent and now - self._sent[0] >= RATE_WINDOW_SECONDS:
-            self._sent.popleft()
-        if len(self._sent) >= MAX_REQUESTS_PER_WINDOW:
-            raise MorphoRateLimitError(
-                f"Skipped {context}: budget of {MAX_REQUESTS_PER_WINDOW} requests per {RATE_WINDOW_SECONDS}s is spent"
-            )
-        self._sent.append(now)
+        with self._lock:
+            now = time.monotonic()
+            if now < self._paused_until:
+                raise MorphoRateLimitError(f"Skipped {context}: {self._pause_reason}")
+            while self._sent and now - self._sent[0] >= RATE_WINDOW_SECONDS:
+                self._sent.popleft()
+            if len(self._sent) >= MAX_REQUESTS_PER_WINDOW:
+                raise MorphoRateLimitError(
+                    f"Skipped {context}: budget of {MAX_REQUESTS_PER_WINDOW} requests "
+                    f"per {RATE_WINDOW_SECONDS}s is spent"
+                )
+            self._sent.append(now)
 
     def pause(self, seconds: float, reason: str) -> None:
-        """Refuse every request for ``seconds``."""
-        self._paused_until = time.monotonic() + seconds
-        self._pause_reason = reason
+        """Refuse every request for ``seconds``; never shortens a pause already in force."""
+        with self._lock:
+            until = time.monotonic() + seconds
+            if until > self._paused_until:
+                self._paused_until, self._pause_reason = until, reason
 
     def record_success(self) -> None:
         """Reset the consecutive-failure count."""
-        self._failures = 0
+        with self._lock:
+            self._failures = 0
 
     def record_failure(self) -> None:
         """Count a request that failed every retry, pausing after too many in a row."""
-        self._failures += 1
-        if self._failures >= MAX_CONSECUTIVE_FAILURES:
-            self._failures = 0
-            self.pause(OUTAGE_PAUSE_SECONDS, f"Morpho API failed {MAX_CONSECUTIVE_FAILURES} requests in a row")
+        with self._lock:
+            self._failures += 1
+            if self._failures >= MAX_CONSECUTIVE_FAILURES:
+                self._failures = 0
+                self.pause(OUTAGE_PAUSE_SECONDS, f"Morpho API failed {MAX_CONSECUTIVE_FAILURES} requests in a row")
 
     @property
     def requests_in_window(self) -> int:
@@ -97,6 +114,18 @@ class RequestGuard:
 
 
 guard = RequestGuard()
+
+_request_slots = threading.BoundedSemaphore(MAX_PARALLEL_REQUESTS)
+
+# One session per thread, because a session must not be shared.
+_thread = threading.local()
+
+
+def _session() -> requests.Session:
+    """Return this thread's session: opening a connection takes longer than a read."""
+    if not hasattr(_thread, "session"):
+        _thread.session = requests.Session()
+    return _thread.session
 
 
 def selector(chain: Chain, identifier: str) -> str:
@@ -133,31 +162,35 @@ def get_payload(path: str, context: str, params: dict[str, Any] | None = None) -
             wait_time = Config.get_backoff_factor() * 2 ** (attempt - 1)
             logger.warning("Fetching %s failed (%s). Retrying in %.1fs...", context, error, wait_time)
             time.sleep(wait_time)
-        guard.acquire(context)
-        try:
-            # One attempt per call: request_with_retry would also retry a 429.
-            response = request_with_retry("get", f"{API_URL}{path}", retries=0, log_errors=False, params=params)
-            payload = response.json()
-        except requests.HTTPError as exc:
-            status = exc.response.status_code
-            if status == 429:
-                retry_after = _retry_after(exc.response)
-                guard.pause(retry_after, f"Morpho API rate limit hit, retry after {retry_after}s")
-                raise MorphoRateLimitError(
-                    f"Morpho API rate limit hit fetching {context}; no requests for {retry_after}s"
-                ) from exc
-            if status < 500:
-                guard.record_success()  # The API is up; only this request is wrong.
-                error_type = MorphoNotFoundError if status == 404 else MorphoApiError
-                raise error_type(f"HTTP {status} fetching {context}: {exc.response.text[:200]}") from exc
-            error = exc
-        except requests.RequestException as exc:
-            error = exc
-        else:
-            guard.record_success()
-            if not isinstance(payload, dict) or payload.get("data") is None:
-                raise MorphoApiError(f"Morpho API returned no data fetching {context}")
-            return payload
+        # Held until a 429 has paused the guard, so a waiting thread sees the pause before it sends.
+        with _request_slots:
+            guard.acquire(context)
+            try:
+                # One attempt per call: request_with_retry would also retry a 429.
+                response = request_with_retry(
+                    "get", f"{API_URL}{path}", retries=0, log_errors=False, session=_session(), params=params
+                )
+                payload = response.json()
+            except requests.HTTPError as exc:
+                status = exc.response.status_code
+                if status == 429:
+                    retry_after = _retry_after(exc.response)
+                    guard.pause(retry_after, f"Morpho API rate limit hit, retry after {retry_after}s")
+                    raise MorphoRateLimitError(
+                        f"Morpho API rate limit hit fetching {context}; no requests for {retry_after}s"
+                    ) from exc
+                if status < 500:
+                    guard.record_success()  # The API is up; only this request is wrong.
+                    error_type = MorphoNotFoundError if status == 404 else MorphoApiError
+                    raise error_type(f"HTTP {status} fetching {context}: {exc.response.text[:200]}") from exc
+                error = exc
+            except requests.RequestException as exc:
+                error = exc
+            else:
+                guard.record_success()
+                if not isinstance(payload, dict) or payload.get("data") is None:
+                    raise MorphoApiError(f"Morpho API returned no data fetching {context}")
+                return payload
 
     guard.record_failure()
     raise MorphoApiError(f"Failed to fetch {context} after {retries + 1} attempts: {error}") from error

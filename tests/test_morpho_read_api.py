@@ -1,12 +1,16 @@
 """Tests for the Morpho Read API client, its request budget, and its typed readers."""
 
+import contextlib
+import threading
 import unittest
+from typing import Any
 from unittest.mock import patch
 
 import requests
 
-from protocols.morpho import _market_data, _read_api
+from protocols.morpho import _market_data, _parallel, _read_api
 from protocols.morpho._read_api import MorphoApiError, MorphoNotFoundError, MorphoRateLimitError
+from protocols.morpho._shared import FailureLog
 from protocols.morpho._vault_data import AdapterKind, fetch_v1_allocations, fetch_v2_adapters
 from tests.morpho_api_fakes import NOW, USDC, WETH, ZERO_ADDRESS, FakeMorphoApi, http_error
 from utils.chains import Chain
@@ -74,6 +78,15 @@ class TestTransport(unittest.TestCase):
             _read_api.get_payload("/x", "x")
         self.assertEqual(len(self.api.requests), sent)
 
+    def test_a_shorter_pause_does_not_lift_a_longer_one(self) -> None:
+        """Parallel requests can each get a 429, and the last answer must not win."""
+        with patch("protocols.morpho._read_api.time.monotonic", return_value=1000.0) as clock:
+            _read_api.guard.pause(604_800, "blocked")
+            _read_api.guard.pause(600, "slow down")
+            clock.return_value += 601
+            with self.assertRaisesRegex(MorphoRateLimitError, "blocked"):
+                _read_api.guard.acquire("x")
+
     def test_unknown_resource_raises_not_found(self) -> None:
         with self.assertRaises(MorphoNotFoundError):
             _read_api.get_payload("/missing", "missing")
@@ -102,6 +115,107 @@ class TestTransport(unittest.TestCase):
             list(_read_api.iter_pages("/x", "x"))
 
 
+class TestParallelReads(unittest.TestCase):
+    def setUp(self) -> None:
+        self.api = FakeMorphoApi()
+        self.enterContext(self.api.serve())
+
+    def test_parallel_reads_keep_their_order_and_their_own_errors(self) -> None:
+        self.api.routes |= {f"/{n}": {"data": {"n": n}} for n in range(20)}
+        self.api.routes["/7"] = http_error(404)
+        reads = _parallel.read_parallel(lambda n: _read_api.get_object(f"/{n}", str(n))["n"], range(20))
+        self.assertIsInstance(reads.pop(7).exception(), MorphoNotFoundError)
+        self.assertEqual([read.result() for read in reads], [n for n in range(20) if n != 7])
+        self.assertEqual(_read_api.guard.requests_in_window, 20)
+
+    def test_parallel_reads_run_at_the_same_time(self) -> None:
+        # Every read waits for all the others, so running them in turn would time out.
+        barrier = threading.Barrier(_read_api.MAX_PARALLEL_REQUESTS, timeout=5)
+        reads = _parallel.read_parallel(lambda _: barrier.wait(), range(_read_api.MAX_PARALLEL_REQUESTS))
+        self.assertEqual(sorted(read.result() for read in reads), list(range(_read_api.MAX_PARALLEL_REQUESTS)))
+
+    def _request_from_pool_and_other_threads(self) -> int:
+        """Send one request from every pool thread and from 4 others at once, and return the peak overlap."""
+
+        def request(*args: Any, **kwargs: Any) -> Any:
+            nonlocal in_flight, peak
+            with lock:
+                in_flight += 1
+                peak = max(peak, in_flight)
+            threading.Event().wait(0.05)  # time.sleep is patched
+            try:
+                return self.api.request(*args, **kwargs)
+            finally:
+                with lock:
+                    in_flight -= 1
+
+        def read(_: int) -> None:
+            start.wait()
+            with contextlib.suppress(MorphoRateLimitError):
+                _read_api.get_payload("/x", "x")
+
+        in_flight = peak = 0
+        lock = threading.Lock()
+        start = threading.Barrier(_read_api.MAX_PARALLEL_REQUESTS + 4, timeout=5)
+        others = [threading.Thread(target=read, args=(0,)) for _ in range(4)]
+        with patch("protocols.morpho._read_api.request_with_retry", side_effect=request):
+            for thread in others:
+                thread.start()
+            for done in _parallel.read_parallel(read, range(_read_api.MAX_PARALLEL_REQUESTS)):
+                done.result()
+            for thread in others:
+                thread.join(5)
+        return peak
+
+    def test_the_request_cap_covers_threads_outside_the_pool(self) -> None:
+        """Chain loaders and the main thread also send requests while the pool is busy."""
+        self.api.routes["/x"] = {"data": {}}
+        self.assertEqual(self._request_from_pool_and_other_threads(), _read_api.MAX_PARALLEL_REQUESTS)
+        self.assertEqual(len(self.api.requests), _read_api.MAX_PARALLEL_REQUESTS + 4)
+
+    def test_requests_waiting_for_a_slot_are_not_sent_after_a_429(self) -> None:
+        self.api.routes["/x"] = http_error(429)
+        self._request_from_pool_and_other_threads()
+        self.assertLessEqual(len(self.api.requests), _read_api.MAX_PARALLEL_REQUESTS)
+
+    def test_chains_are_returned_in_order_with_their_failures(self) -> None:
+        def load(chain: Chain, log: FailureLog) -> str:
+            if chain == Chain.MAINNET:
+                base_done.wait(5)  # finishes last, but comes first
+            log.record(chain.name, "unread vault")
+            if chain == Chain.KATANA:
+                raise ValueError("broken chain")
+            if chain == Chain.BASE:
+                base_done.set()
+            return chain.name.lower()
+
+        base_done = threading.Event()
+        failures = FailureLog()
+        chains = [Chain.MAINNET, Chain.KATANA, Chain.BASE]
+        loaded = [data for _, data in _parallel.load_chains(load, chains, failures)]
+        self.assertEqual(loaded, ["mainnet", "base"])
+        self.assertEqual(
+            failures.failures,
+            [
+                "MAINNET: unread vault",
+                "KATANA: ValueError: broken chain",
+                "KATANA: unread vault",
+                "BASE: unread vault",
+            ],
+        )
+
+    def test_a_slow_chain_does_not_hold_back_the_ones_before_it(self) -> None:
+        def load(chain: Chain, _log: FailureLog) -> bool:
+            # Times out, returning False, if Katana had to finish before Mainnet was returned.
+            return chain == Chain.MAINNET or mainnet_checked.wait(5)
+
+        mainnet_checked = threading.Event()
+        chains = _parallel.load_chains(load, [Chain.MAINNET, Chain.KATANA], FailureLog())
+        self.assertEqual(next(chains), (Chain.MAINNET, True))
+        mainnet_checked.set()
+        self.assertEqual(next(chains), (Chain.KATANA, True))
+
+
 class TestMarketData(unittest.TestCase):
     def setUp(self) -> None:
         self.api = FakeMorphoApi()
@@ -112,6 +226,35 @@ class TestMarketData(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(_market_data.fetch_priced_token(Chain.MAINNET, USDC).usd(3_000_000), 1.5)
         self.assertEqual(len(self.api.requests), 2)
+
+    def test_threads_asking_for_the_same_resource_share_one_request(self) -> None:
+        requested, answer = threading.Event(), threading.Event()
+
+        def read(key: str) -> str:
+            reads.append(key)
+            requested.set()
+            answer.wait(5)
+            return key.upper()
+
+        reads: list[str] = []
+        cached = _market_data.cached_read(read)
+        results: list[str] = []
+        threads = [threading.Thread(target=lambda: results.append(cached("a"))) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        requested.wait(5)
+        answer.set()
+        for thread in threads:
+            thread.join(5)
+        self.assertEqual((reads, results), (["a"], ["A"] * 4))
+
+    def test_a_failed_read_is_not_cached(self) -> None:
+        self.api.add_token(1, USDC, "USDC", 6)
+        price = self.api.routes.pop(f"/v0/tokens/1:{USDC}/price")
+        with self.assertRaises(MorphoNotFoundError):
+            _market_data.fetch_priced_token(Chain.MAINNET, USDC)
+        self.api.routes[f"/v0/tokens/1:{USDC}/price"] = price
+        self.assertEqual(_market_data.fetch_priced_token(Chain.MAINNET, USDC).price_usd, 1.0)
 
     def test_unusable_prices_raise_instead_of_valuing_a_vault_at_zero(self) -> None:
         stale = NOW - _market_data.MAX_PRICE_AGE_SECONDS - 1

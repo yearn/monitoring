@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from protocols.morpho._market_data import PricedToken, fetch_priced_token
+from protocols.morpho._market_data import PricedToken, price_vault_asset
 from protocols.morpho._read_api import MorphoApiError, get_object, require_int, require_key, selector
 from protocols.morpho.config import VaultConfig
 from utils.chains import Chain
@@ -113,12 +113,12 @@ def fetch_v1_vault(chain: Chain, config: VaultConfig) -> V1Vault:
     """Fetch state, allocations, and asset price of a Vault V1."""
     context = f"vault {config.address} on {chain.name}"
     path = f"/v0/vaults-v1/{selector(chain, config.address)}"
-    asset = require_key(get_object(path, context), "asset", context)
+    asset = price_vault_asset(chain, get_object(path, context), context)
     state = get_object(f"{path}/state", f"state of {context}")
     return V1Vault(
         config=config,
         chain=chain,
-        asset=fetch_priced_token(chain, require_key(asset, "address", context)),
+        asset=asset,
         total_assets=require_int(state, "total_assets", context),
         withdrawable_assets=require_int(state, "withdrawable_assets", context),
         allocations=fetch_v1_allocations(chain, config.address),
