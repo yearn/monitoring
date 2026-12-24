@@ -79,7 +79,7 @@ def _store(tmp_path: Path, baseline: float | None = BASELINE) -> AuditStore:
     store = AuditStore(EventInbox(MORPHO_GOVERNANCE_STREAM, str(tmp_path / "morpho.db")))
     if baseline is not None:
         store.inbox.set_status(BASELINE_STATUS_KEY, baseline, baseline)
-        store.sync_coverage({1: {VAULT}}, baseline, baseline)
+        store.add_coverage({1: {VAULT}}, baseline, baseline)
     return store
 
 
@@ -347,8 +347,8 @@ def test_findings_stored_before_submission_metadata_are_still_settled(tmp_path: 
 def test_a_vault_added_later_is_covered_from_the_next_start(tmp_path: Path) -> None:
     store = _store(tmp_path)
     added = BASELINE + 30 * DAY
-    store.sync_coverage({1: {VAULT, NEW_VAULT}}, BASELINE, added)
-    store.sync_coverage({1: {VAULT, NEW_VAULT}}, BASELINE, added + DAY)  # a restart changes nothing
+    store.add_coverage({1: {VAULT, NEW_VAULT}}, BASELINE, added)
+    store.add_coverage({1: {VAULT, NEW_VAULT}}, BASELINE, added + DAY)  # a restart changes nothing
     assert store.coverage() == {f"1:{VAULT.lower()}": BASELINE, f"1:{NEW_VAULT}": added}
 
     at = added + 10 * DAY
@@ -368,10 +368,69 @@ def test_a_vault_added_later_is_covered_from_the_next_start(tmp_path: Path) -> N
 
 def test_a_vault_that_returns_to_the_scope_starts_over(tmp_path: Path) -> None:
     store = _store(tmp_path)
-    store.sync_coverage({}, BASELINE, BASELINE + DAY)
+    store.drop_coverage({}, BASELINE + DAY)
     assert store.coverage() == {}
-    store.sync_coverage({1: {VAULT}}, BASELINE, BASELINE + 2 * DAY)
+    store.add_coverage({1: {VAULT}}, BASELINE, BASELINE + 2 * DAY)
     assert store.coverage() == {f"1:{VAULT.lower()}": BASELINE + 2 * DAY}
+
+
+@pytest.mark.parametrize(
+    ("alerted", "reconciled", "expected"),
+    [
+        (True, True, STATUS_MATCHED),
+        (True, False, STATUS_OUT_OF_WINDOW),
+        (False, False, STATUS_OUT_OF_WINDOW),
+        (False, True, STATUS_DIVERGENT),  # missed while the vault was still followed
+    ],
+)
+def test_removing_a_vault_settles_its_open_findings(
+    tmp_path: Path, alerted: bool, reconciled: bool, expected: str
+) -> None:
+    store = _store(tmp_path)
+    store.add_coverage({1: {VAULT, NEW_VAULT}}, BASELINE, BASELINE)
+    if alerted:
+        _event(store)
+        _decide(store, OUTCOME_ALERTED, OBSERVED - 80)
+    _finding(store)
+    _submission(store, int(OBSERVED) - DAY, at=OBSERVED + 1, vault=NEW_VAULT)  # still followed, so it keeps waiting
+    _reconciled(store, BLOCK if reconciled else BLOCK - 1)
+    clock = [OBSERVED + 10]
+    notify = MagicMock()
+    consumer = LiveGovernanceConsumer(
+        store, evaluate=_evaluate, now=lambda: clock[0], audit=store, notify_audit=notify, scope={1: {NEW_VAULT}}
+    )
+    consumer.audit_once()
+    removed, kept = store.findings_since(0)
+    assert removed["status"] == expected
+    assert kept["status"] == (STATUS_DIVERGENT if reconciled else STATUS_WAITING)
+
+    clock[0] += WAITING_STALE_SECONDS + 1
+    consumer.audit_once()
+    assert store.findings_since(0)[0]["status"] == expected  # the 24h rule never turns it into a divergence
+    assert store.coverage() == {f"1:{NEW_VAULT}": BASELINE}
+    assert notify.call_count == (expected == STATUS_DIVERGENT) + reconciled
+
+
+def test_a_vault_added_while_the_subscriber_was_down_is_covered_before_settling(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _submission(store, int(OBSERVED) - DAY, vault=NEW_VAULT)
+    _reconciled(store)
+    restarted = OBSERVED + 2 * WAITING_STALE_SECONDS
+    LiveGovernanceConsumer(
+        store, evaluate=_evaluate, now=lambda: restarted, audit=store, scope={1: {VAULT, NEW_VAULT}}
+    ).audit_once()
+    assert store.findings_since(0)[0]["status"] == STATUS_OUT_OF_WINDOW
+
+
+def test_a_failing_coverage_sync_is_retried_and_keeps_the_old_coverage(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _finding(store)  # not reconciled, so only dropping the vault closes it
+    consumer = LiveGovernanceConsumer(store, evaluate=_evaluate, now=lambda: OBSERVED, audit=store, scope={})
+    with patch.object(store, "settle", side_effect=OSError("disk full")), pytest.raises(OSError):
+        consumer.audit_once()
+    assert store.coverage() == {f"1:{VAULT.lower()}": BASELINE}
+    consumer.audit_once()
+    assert store.coverage() == {}
 
 
 def test_a_vault_the_stream_does_not_follow_waits_for_a_restart_and_is_then_reported(tmp_path: Path) -> None:

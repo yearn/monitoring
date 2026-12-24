@@ -234,6 +234,7 @@ class LiveGovernanceConsumer:
         self.notify_audit = notify_audit
         # Vaults the stream follows, by chain id; the audit dates each one's coverage.
         self.scope = scope or {}
+        self._coverage_synced = False
         self.now = now
         self.baseline: float | None = None
         self._wake = asyncio.Event()
@@ -257,9 +258,7 @@ class LiveGovernanceConsumer:
 
     async def run(self) -> None:
         """Run the evaluation loop and the loops its mode needs until cancelled."""
-        baseline = await asyncio.to_thread(self.load_baseline)
-        if self.audit is not None:
-            await asyncio.to_thread(self.audit.sync_coverage, self.scope, baseline, self.now())
+        await asyncio.to_thread(self.load_baseline)
         loops = [self._evaluation_loop()]
         if self.config.mode == MODE_SHADOW:
             loops.append(self._delivery_loop())
@@ -293,7 +292,14 @@ class LiveGovernanceConsumer:
         """Settle what the audit can and report new divergences; return how many were settled."""
         if self.audit is None:
             return 0
+        # On the first pass, new vaults need their coverage before findings are settled,
+        # and removed ones keep theirs until then.
+        if not self._coverage_synced:
+            self.audit.add_coverage(self.scope, self.load_baseline(), self.now())
         settled = resolve_findings(self.audit, self.now())
+        if not self._coverage_synced:
+            settled += self.audit.drop_coverage(self.scope, self.now())
+            self._coverage_synced = True
         notify_divergences(self.audit, self.notify_audit, self.now())
         return settled
 

@@ -99,12 +99,10 @@ class AuditStore(LiveStore):
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
 
-    def sync_coverage(self, scope: dict[int, set[str]], baseline: float, now: float) -> None:
-        """Record since when the stream follows each vault of ``scope``; called when the consumer starts.
+    def add_coverage(self, scope: dict[int, set[str]], baseline: float, now: float) -> None:
+        """Record since when the stream follows each vault of ``scope``, keeping what is already recorded.
 
-        The first call dates every vault to ``baseline``, later calls date new vaults
-        to ``now``. A vault that left the scope is forgotten, so its coverage starts
-        over if it returns.
+        The first call dates every vault to ``baseline``, later calls date new vaults to ``now``.
 
         Args:
             scope: Chain id to the vault addresses the stream follows.
@@ -112,10 +110,32 @@ class AuditStore(LiveStore):
             now: The consumer's start time.
         """
         known = self.coverage()
-        keys = [_coverage_key(chain_id, vault) for chain_id, vaults in scope.items() for vault in vaults]
-        coverage = {key: baseline if known is None else known.get(key, now) for key in keys}
+        coverage = {key: baseline if known is None else now for key in _scope_keys(scope)} | (known or {})
         if coverage != known:
             self.inbox.set_status(COVERAGE_STATUS_KEY, coverage, now)
+
+    def drop_coverage(self, scope: dict[int, set[str]], now: float) -> int:
+        """Forget vaults that left ``scope``, so their coverage starts over if they return.
+
+        Their open findings are closed as out of window, because the stream can no
+        longer confirm them. Call ``resolve_findings`` first, to settle what the inbox
+        already answers.
+
+        Returns:
+            The number of findings closed.
+        """
+        known = self.coverage() or {}
+        removed = known.keys() - _scope_keys(scope)
+        if not removed:
+            return 0
+        closed = 0
+        for finding in self.open_findings():
+            if _coverage_key(finding["chain_id"], finding["vault_address"]) in removed:
+                self.settle(finding["id"], STATUS_OUT_OF_WINDOW, "the stream stopped following this vault", now)
+                closed += 1
+        # Last, so a failure above keeps the coverage for the retry.
+        self.inbox.set_status(COVERAGE_STATUS_KEY, {k: v for k, v in known.items() if k not in removed}, now)
+        return closed
 
     def coverage(self) -> dict[str, float] | None:
         """Return when each vault's coverage started, or None before the consumer first recorded it."""
@@ -285,6 +305,11 @@ def _submission_times(chain: Chain, expected: list[LiveExpectation]) -> dict[int
 def _coverage_key(chain_id: int, vault: str) -> str:
     """Return the vault's key in the stored coverage."""
     return f"{chain_id}:{vault.lower()}"
+
+
+def _scope_keys(scope: dict[int, set[str]]) -> set[str]:
+    """Return the coverage key of every vault in ``scope``."""
+    return {_coverage_key(chain_id, vault) for chain_id, vaults in scope.items() for vault in vaults}
 
 
 def _expectation_json(expected: LiveExpectation, submitted_at: int | None) -> str:
