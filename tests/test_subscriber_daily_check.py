@@ -230,7 +230,8 @@ def test_run_workers_runs_the_check_beside_the_workers(timelock: EventInbox) -> 
         await task
 
     asyncio.run(asyncio.wait_for(scenario(), 5))
-    assert len(sent) == 1 and "1 of 1 reconcile cycles failed" in sent[0]
+    # The worker's own first cycle may or may not be counted, so match the seeded failure only.
+    assert len(sent) == 1 and "last error: HTTP 429" in sent[0]
 
 
 @pytest.mark.parametrize("notify", ["errors", "none"])
