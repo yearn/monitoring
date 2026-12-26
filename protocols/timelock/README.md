@@ -57,7 +57,7 @@ Supervision: a heartbeat every 30s stores worker status, flags any chain whose i
 
 ### Pilot notices
 
-With `TIMELOCK_SUBSCRIBER_NOTIFY=errors` (or `run --notify errors`), the worker posts plain-text diagnostics to the internal errors chat (`TELEGRAM_TOPIC_ID_ERRORS` or `TELEGRAM_CHAT_ID_ERRORS`), labelled `[timelock-subscriber]` and stored in alert history under `yearn-internal`. Each stream posts under its own label (`[timelock-subscriber]`, `[morpho-subscriber]`, `[infinifi-subscriber]`). They are diagnostics, not alerts themselves. Received events are not posted to Telegram: every stream records first sightings in its inbox (`<prefix>_events`) and logs each new event id, so Telegram carries only alerts and diagnostics. An errors chat must be configured to enable notices. Set `TELEGRAM_CHAT_ID_SUBSCRIBER_EVENTS` (or `TELEGRAM_TOPIC_ID_SUBSCRIBER_EVENTS` for a topic in the shared topics group) to route "events changed" notices from every stream to a separate Telegram group. Operational notices still go to the errors chat. Add the default monitoring bot to the event group when setting it up: a notice the group does not take is posted to the errors chat with the reason. With `TELEGRAM_CHAT_ID_ENVIO` set, the WebSocket, Envio head, and reconciliation notices go to the Envio chat, where the scheduled jobs already report indexer failures; WS misses and the daily summary stay in the errors chat.
+With `TIMELOCK_SUBSCRIBER_NOTIFY=errors` (or `run --notify errors`), the worker posts plain-text diagnostics to the internal errors chat (`TELEGRAM_TOPIC_ID_ERRORS` or `TELEGRAM_CHAT_ID_ERRORS`), labelled `[timelock-subscriber]` and stored in alert history under `yearn-internal`. Each stream posts under its own label (`[timelock-subscriber]`, `[morpho-subscriber]`, `[infinifi-subscriber]`). They are diagnostics, not alerts themselves. Received events are not posted to Telegram: every stream records first sightings in its inbox (`<prefix>_events`) and logs each new event id, so Telegram carries only alerts and diagnostics. An errors chat must be configured to enable notices. Set `TELEGRAM_CHAT_ID_SUBSCRIBER_EVENTS` (or `TELEGRAM_TOPIC_ID_SUBSCRIBER_EVENTS` for a topic in the shared topics group) to route "events changed" notices from every stream to a separate Telegram group. Operational notices still go to the errors chat. Add the default monitoring bot to the event group when setting it up: a notice the group does not take is posted to the errors chat with the reason. With `TELEGRAM_CHAT_ID_ENVIO` set, the WebSocket, Envio head, and reconciliation notices go to the Envio chat, where the scheduled jobs already report indexer failures; WS misses and the daily check stay in the errors chat.
 
 | Notice | When |
 |---|---|
@@ -66,9 +66,20 @@ With `TIMELOCK_SUBSCRIBER_NOTIFY=errors` (or `run --notify errors`), the worker 
 | 🔌 / ✅ WebSocket | Down for more than 5 minutes, then reconnected. |
 | 🐢 / ✅ Envio head | A chain's indexed head stalled for `TIMELOCK_SUBSCRIBER_STALL_SECONDS`, then advanced again. |
 | ❌ / ✅ Reconciliation | HTTP reconciliation failed 3 cycles in a row, then recovered. |
-| 📊 Daily summary | Every 24h: the report's coverage, delays, outages, changes, and recommendation. The schedule survives restarts. |
+| ⚠️ Daily check | Every 24h, only if a stream had a problem since its last check (see below). |
 
 The **notice baseline** is the time notices were first enabled on this inbox, stored in `timelock_sub_status`. Events from earlier blocks are history and never reported as WS misses: the first WebSocket snapshot of a fresh pilot (the newest 50 historical events), a backfill, or enabling notices on an existing pilot. A stream defined with `announce_new_events=True` (none is) also posts a first-seen notice for each event after the baseline, even when first seen after a restart.
+
+The **daily check** (`utils/subscriber/daily_check.py`) runs once for all streams and sends one message, labelled `[event-subscriber]`, that lists each failing stream's problems. When every stream is healthy it only writes a log line. A stream has a problem when, since its last check:
+
+- one transport missed events the other saw (only when both run);
+- an event was first seen more than 5 minutes after its block;
+- its WebSocket (or the worker) was down for more than 5 minutes in total;
+- more than 5% of its reconcile cycles failed; isolated failures are caught up by the next cycle;
+- indexed events were changed, removed, or restored;
+- the check itself failed.
+
+The limits are in `DailyCheckConfig`. The schedule survives restarts, and a message Telegram does not take is retried every 5 minutes. For the full numbers at any time, including on healthy days, run `event_subscriber.py report`.
 
 Notices go through a bounded background queue, never through the ingestion path, so a slow or failing Telegram call cannot delay event intake. Notices queued while a send is in flight are combined into one message; a failed send is logged and dropped.
 

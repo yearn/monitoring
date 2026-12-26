@@ -386,20 +386,6 @@ def test_stall_transitions(notices: PilotNotices) -> None:
     ]
 
 
-def test_daily_summary_is_scheduled_and_survives_restart(inbox: EventInbox) -> None:
-    first = PilotNotices(RecordingNotifier(), inbox, TIMELOCKS, NoticeConfig(summary_interval=100.0))
-    asyncio.run(first.maybe_daily_summary(1_000.0))  # schedules only
-    asyncio.run(first.maybe_daily_summary(1_050.0))
-    assert _posted(first) == []
-
-    restarted = PilotNotices(RecordingNotifier(), inbox, TIMELOCKS, NoticeConfig(summary_interval=100.0))
-    asyncio.run(restarted.maybe_daily_summary(1_100.0))
-    asyncio.run(restarted.maybe_daily_summary(1_150.0))
-    (summary,) = _posted(restarted)
-    assert summary.startswith("📊 Timelock subscriber, last 24h")
-    assert "Recommendation: undecided" in summary
-
-
 # ── worker end to end ──────────────────────────────────────────────────
 
 

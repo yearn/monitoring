@@ -302,8 +302,10 @@ the reason, so a wrong id or a missing bot shows up there.
 
 With `TELEGRAM_CHAT_ID_ENVIO` set, the worker's indexer-health notices (WebSocket
 down and reconnected, a stalled indexed head, reconciliation failing and recovered)
-go to the Envio chat, next to the scheduled jobs' Envio failures. WS misses and the
-daily summary stay in the errors chat. Design notes are in
+go to the Envio chat, next to the scheduled jobs' Envio failures. WS misses stay in
+the errors chat. So does the daily check, one `[event-subscriber]` message for all
+streams that is sent only when a stream had a problem; on healthy days the journal has
+`daily check: no problems in ...` instead. Design notes are in
 [`protocols/timelock/README.md`](../protocols/timelock/README.md#continuous-subscriber-pilot).
 
 ```sh

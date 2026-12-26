@@ -84,6 +84,7 @@ class PilotReport:
     outages: list[Outage] = field(default_factory=list)
     reconcile_cycles: int = 0
     reconcile_errors: int = 0
+    last_reconcile_error: str | None = None
     reconcile_ms: LatencyStats = field(default_factory=LatencyStats)
     recommendation: str = ""
     rationale: str = ""
@@ -125,7 +126,8 @@ def _opens_outage(entry: Any) -> bool:
 def _outages(inbox: EventInbox, since: float, until: float) -> list[Outage]:
     """Rebuild WebSocket outage windows from the worker log, clipped to ``[since, until]``.
 
-    An outage runs from a disconnect (or worker start or stop) to the next connect.
+    An outage runs from a disconnect (or worker start or stop) to the next connect,
+    or to the next start of a worker that polls over HTTP only and never connects.
     Worker restarts count too: nothing is subscribed while the worker is down. The
     connection state at ``since`` comes from the last log entry before it, so an
     outage that began earlier and still covers the window is reported from ``since``.
@@ -143,7 +145,7 @@ def _outages(inbox: EventInbox, since: float, until: float) -> list[Outage]:
         if current is None and _opens_outage(entry):
             details = json.loads(entry["details_json"] or "{}")
             current = Outage(start=at, end=None, error=details.get("error") or kind)
-        elif kind == "ws_connected" and current is not None:
+        elif current is not None and not _opens_outage(entry):
             current.end = at
             outages.append(current)
             current = None
@@ -254,8 +256,10 @@ def build_report(inbox: EventInbox, hours: float, now: float | None = None) -> P
     for cycle in cycles:
         durations.append(cycle["duration_ms"] or 0.0)
         details = json.loads(cycle["details_json"] or "{}")
-        if details.get("error") or any(c.get("error") for c in details.get("chains", [])):
+        chain_errors = [f"chain {c['chain_id']}: {c['error']}" for c in details.get("chains", []) if c.get("error")]
+        if details.get("error") or chain_errors:
             report.reconcile_errors += 1
+            report.last_reconcile_error = details.get("error") or "; ".join(chain_errors)
     report.reconcile_ms = latency_stats(durations)
 
     report.recommendation, report.rationale = _recommend(report)
@@ -314,6 +318,7 @@ def format_report(report: PilotReport) -> str:
     lines += [
         f"  reconcile cycles {report.reconcile_cycles}, with errors {report.reconcile_errors}, "
         f"duration {lat(report.reconcile_ms, 'ms')}",
+        *([f"  last reconcile error: {report.last_reconcile_error}"] if report.last_reconcile_error else []),
         "",
         f"Recommendation: {report.recommendation}",
         f"  {report.rationale}",

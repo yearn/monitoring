@@ -8,14 +8,13 @@ them into deduplicated notices on a ``Notifier``:
 - changed, removed, or restored rows (reorgs);
 - WebSocket down for longer than a threshold, and its recovery;
 - a chain's indexed head stalling, and recovering;
-- HTTP reconciliation failing several cycles in a row, and recovering;
-- a daily report summary.
+- HTTP reconciliation failing several cycles in a row, and recovering.
 
 New events and changed rows go to the event notifier, which is the errors chat
 unless a subscriber event group is configured. WebSocket outages, stalled heads,
 and reconcile failure streaks are indexer problems and go to the health notifier,
-which is the errors chat unless the Envio chat is configured. WS misses and the
-daily summary always go to the errors chat.
+which is the errors chat unless the Envio chat is configured. WS misses always go
+to the errors chat. The daily look back over every stream is in ``daily_check.py``.
 
 Hooks that read the inbox run their queries in a thread; posting never blocks.
 """
@@ -30,9 +29,7 @@ from utils.subscriber import messages
 from utils.subscriber.inbox import EventInbox
 from utils.subscriber.notifier import Notifier
 from utils.subscriber.reconcile import ReconcileReport
-from utils.subscriber.report import build_report
 
-SUMMARY_STATUS_KEY = "last_summary_at"
 # When notices were first enabled on this inbox. Events from blocks before it are
 # history (startup snapshot, backfill, enabling notices on an existing pilot) and
 # are never announced; events after it are, even if first seen after a restart.
@@ -47,7 +44,6 @@ class NoticeConfig:
     max_event_notices: int = 10
     ws_down_seconds: float = 300.0
     reconcile_failures: int = 3
-    summary_interval: float = 86_400.0
 
 
 def _chain_of(event_id: str) -> int:
@@ -216,17 +212,3 @@ class PilotNotices:
             self.health_notifier.post(messages.format_stalled(chain_id, head, age))
         else:
             self.health_notifier.post(messages.format_unstalled(chain_id))
-
-    async def maybe_daily_summary(self, now: float) -> None:
-        """Post the report summary once per ``summary_interval``, surviving restarts."""
-        status = await asyncio.to_thread(self.inbox.status)
-        last = status.get(SUMMARY_STATUS_KEY, (None, 0.0))[0]
-        if last is None:
-            # First run: schedule the first summary one interval from now.
-            await asyncio.to_thread(self.inbox.set_status, SUMMARY_STATUS_KEY, now, now)
-            return
-        if now - float(last) < self.config.summary_interval:
-            return
-        report = await asyncio.to_thread(build_report, self.inbox, self.config.summary_interval / 3600, now)
-        self.notifier.post(messages.format_daily_summary(report, self.stream))
-        await asyncio.to_thread(self.inbox.set_status, SUMMARY_STATUS_KEY, now, now)

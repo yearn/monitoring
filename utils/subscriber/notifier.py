@@ -29,6 +29,8 @@ _logger = get_logger("subscriber.notifier")
 ALERT_PROTOCOL = "yearn-internal"
 NOTIFY_MODES = ("none", "errors")
 EVENT_CHANNEL = "subscriber_events"
+# Telegram label of notices that cover every stream, such as the daily check.
+ALL_STREAMS_LABEL = "event-subscriber"
 
 _SEPARATOR = "\n\n"
 # Room for the "[<stream>-subscriber] " prefix and Markdown escaping of the text.

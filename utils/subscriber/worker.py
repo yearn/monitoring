@@ -24,7 +24,8 @@ consumer that dies withholds the watchdog ping like any other loop.
 
 The pilot sends no alerts. With an optional ``PilotNotices`` it posts diagnostic
 notices to the internal errors chat from a background queue (see ``notices.py``);
-without one, all output stays in journald and the inbox.
+without one, all output stays in journald and the inbox. ``run_workers`` can also run
+one ``DailyCheck`` that looks back over every stream and speaks up only on a problem.
 """
 
 import asyncio
@@ -39,6 +40,7 @@ from typing import Any, Protocol
 from utils.graphql_ws import GraphQLWSError, subscribe
 from utils.logger import get_logger
 from utils.sd_notify import notify
+from utils.subscriber.daily_check import DailyCheck
 from utils.subscriber.envio import ChainHead, GraphQLPost, address_variants, entity_rows, live_subscription
 from utils.subscriber.inbox import SOURCE_HTTP, SOURCE_WS, EventInbox
 from utils.subscriber.notices import PilotNotices
@@ -394,10 +396,6 @@ class Worker:
                         self.notices.stall_changed(chain_id, False, chain["indexed_head"], 0.0)
             if self.notices is not None:
                 self.notices.check_ws(health["at"])
-                try:
-                    await self.notices.maybe_daily_summary(health["at"])
-                except Exception:  # noqa: BLE001 - a report bug must not stop the heartbeat
-                    _logger.warning("daily summary failed", exc_info=True)
             self._heartbeat_progress_monotonic = monotonic()
             # Under run_workers the supervisor pings the watchdog for the whole process.
             if self.supervised and self.is_alive():
@@ -421,11 +419,14 @@ def _install_signal_handlers(stop: Callable[[], None]) -> None:
             pass
 
 
-async def run_workers(workers: list[Worker], watchdog_interval: float = 30.0) -> None:
+async def run_workers(
+    workers: list[Worker], watchdog_interval: float = 30.0, daily_check: DailyCheck | None = None
+) -> None:
     """Run several stream workers in one process until any of them stops or a signal arrives.
 
     Signals stop every worker. systemd gets one ``READY`` and a ``WATCHDOG`` ping only
-    while every worker is alive, so one wedged stream restarts the whole unit.
+    while every worker is alive, so one wedged stream restarts the whole unit. An
+    optional ``DailyCheck`` runs beside the workers, once for all streams.
     """
     if not workers:
         raise ValueError("run_workers needs at least one worker")
@@ -449,15 +450,18 @@ async def run_workers(workers: list[Worker], watchdog_interval: float = 30.0) ->
                 _logger.error("streams %s stopped or heartbeat/reconcile is stale; withholding watchdog ping", dead)
             await asyncio.sleep(watchdog_interval)
 
-    pinger = asyncio.create_task(watchdog(), name="watchdog")
+    helpers = [asyncio.create_task(watchdog(), name="watchdog")]
+    if daily_check is not None:
+        helpers.append(asyncio.create_task(daily_check.run(), name="daily_check"))
     try:
         # A worker only returns once stopped (or crashed); stop the rest with it.
         await asyncio.wait(runs, return_when=asyncio.FIRST_COMPLETED)
     finally:
         notify("STOPPING=1")
         stop_all()
-        pinger.cancel()
-        results = await asyncio.gather(*runs, pinger, return_exceptions=True)
+        for helper in helpers:
+            helper.cancel()
+        results = await asyncio.gather(*runs, *helpers, return_exceptions=True)
     for result in results[: len(runs)]:
         if isinstance(result, Exception):
             raise result  # surface a crashed stream to run_with_alert
