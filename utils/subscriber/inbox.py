@@ -502,12 +502,13 @@ class EventInbox:
         by_id = {row["event_id"]: row for row in rows}
         return [by_id[event_id] for event_id in ids if event_id in by_id]
 
-    def events_since(self, since_block_timestamp: int) -> list[sqlite3.Row]:
-        """Return inbox rows whose block timestamp is at or after ``since_block_timestamp``."""
+    def events_since(self, since_block_timestamp: int, first_seen_since: float = 0.0) -> list[sqlite3.Row]:
+        """Return inbox rows from blocks at or after ``since_block_timestamp`` first seen at or after ``first_seen_since``."""
         with self._connect() as conn:
             return conn.execute(
-                f"SELECT * FROM {self._events} WHERE block_timestamp >= ? ORDER BY chain_id, block_number, log_index",
-                (since_block_timestamp,),
+                f"SELECT * FROM {self._events} WHERE block_timestamp >= ? AND first_seen_at >= ? "
+                "ORDER BY chain_id, block_number, log_index",
+                (since_block_timestamp, first_seen_since),
             ).fetchall()
 
     def changes_since(self, since: float) -> list[sqlite3.Row]:

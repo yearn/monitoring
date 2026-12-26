@@ -47,7 +47,7 @@ Edge cases:
 
 Supervision: a heartbeat every 30s stores worker status, flags any chain whose indexed head has not advanced for 15 minutes, and pings the systemd watchdog only while reconciliation keeps completing. `event_subscriber.py health` exits 1 on a stale heartbeat, failed reconcile, WebSocket outage, or stalled chain.
 
-`event_subscriber.py report --hours N` prints each selected stream's coverage/latency report, used to choose the production transport:
+`event_subscriber.py report --hours N` prints each selected stream's coverage/latency report over the events first seen in that window, used to choose the production transport:
 
 - WebSocket coverage of HTTP-confirmed events, plus WebSocket-only and HTTP-only counts.
 - Delay from block timestamp to first sighting per transport (p50/p95/max), and how far the WebSocket leads HTTP. Envio exposes no per-row index time, so the faster transport's delay is an upper bound on indexing delay.

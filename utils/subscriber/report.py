@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from utils.subscriber.inbox import EventInbox
+from utils.subscriber.notices import BASELINE_STATUS_KEY
 
 # Below this many events the latency percentiles mean little; keep collecting.
 MIN_EVENTS_FOR_DECISION = 5
@@ -179,7 +180,12 @@ def _recommend(report: PilotReport) -> tuple[str, str]:
 
 
 def build_report(inbox: EventInbox, hours: float, now: float | None = None) -> PilotReport:
-    """Compute the pilot report over events with block timestamps in the last ``hours``."""
+    """Compute the pilot report over events first seen in the last ``hours``.
+
+    Windows follow the first sighting, not the block, so an event that arrives late
+    still falls in one. Blocks from before the notice baseline (or, without one, before
+    the window) are startup or backfill history and are left out.
+    """
     end = now if now is not None else time.time()
     start = end - hours * 3600
     report = PilotReport(window_start=start, window_end=end, stream=inbox.stream.noun)
@@ -189,12 +195,12 @@ def build_report(inbox: EventInbox, hours: float, now: float | None = None) -> P
     http_delays: list[float] = []
     first_delays: list[float] = []
     leads: list[float] = []
-    rows = inbox.events_since(int(start))
+    baseline = inbox.status().get(BASELINE_STATUS_KEY, (start, 0.0))[0]
+    rows = inbox.events_since(int(baseline), first_seen_since=start)
     active = []
     for row in rows:
         if row["status"] == "removed":
-            report.removed += 1
-            continue
+            continue  # counted from the change log below
         active.append(row)
         block_ts = row["block_timestamp"]
         ws_at, http_at = row["ws_first_seen_at"], row["http_first_seen_at"]
@@ -230,6 +236,8 @@ def build_report(inbox: EventInbox, hours: float, now: float | None = None) -> P
             report.changed += 1
         elif change["kind"] == "restored":
             report.restored += 1
+        elif change["kind"] == "removed":
+            report.removed += 1
 
     report.ws_connects = len(inbox.log_entries(start, ("ws_connected",)))
     report.ws_disconnects = len(inbox.log_entries(start, ("ws_disconnected",)))

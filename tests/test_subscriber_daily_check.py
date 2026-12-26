@@ -13,6 +13,7 @@ from protocols.timelock.event_stream import TIMELOCK_STREAM
 from tests.timelock_subscriber_fakes import TIMELOCK, FakeEnvio, make_event
 from utils.subscriber.daily_check import LAST_CHECK_STATUS_KEY, DailyCheck, DailyCheckConfig, report_problems
 from utils.subscriber.inbox import SOURCE_HTTP, SOURCE_WS, EventInbox
+from utils.subscriber.notices import BASELINE_STATUS_KEY
 from utils.subscriber.report import LatencyStats, PilotReport, build_report
 from utils.subscriber.worker import Worker, WorkerConfig, run_workers
 
@@ -164,6 +165,51 @@ def test_window_reaches_back_to_the_last_check(timelock: EventInbox, clock: Cloc
     clock.now = START + 2 * DAY
     DailyCheck([timelock], sent.append, "both", now=clock).check()
     assert "subscription down 20m in 1 outage(s)" in sent[0]
+
+
+def _healthy_first_day(inbox: EventInbox, sent: list[str], clock: Clock) -> DailyCheck:
+    """Run the first check a day after notices were enabled and leave the clock there."""
+    inbox.set_status(BASELINE_STATUS_KEY, START, START)
+    inbox.set_status(LAST_CHECK_STATUS_KEY, START, START)
+    clock.now += DAY
+    check = DailyCheck([inbox], sent.append, "both", now=clock)
+    check.check()
+    assert sent == []
+    return check
+
+
+def test_event_from_before_a_check_that_arrives_after_it_is_reported(timelock: EventInbox, clock: Clock) -> None:
+    sent: list[str] = []
+    check = _healthy_first_day(timelock, sent, clock)
+    timelock.observe([make_event(1, 10, ts=int(clock.now) - 10)], SOURCE_HTTP, clock.now + 600)
+    clock.now += DAY
+    check.check()
+    assert "slowest event first seen 10m after its block" in sent[0]
+    assert "WebSocket missed 1 of 1 events" in sent[0]
+
+
+def test_history_from_before_the_baseline_is_not_reported(timelock: EventInbox, clock: Clock) -> None:
+    """A fresh inbox's first snapshot, or a backfill, holds old events that are not late."""
+    sent: list[str] = []
+    timelock.set_status(BASELINE_STATUS_KEY, START, START)
+    check = DailyCheck([timelock], sent.append, "both", now=clock)
+    check.check()
+    timelock.observe([make_event(1, 10, ts=int(START) - 9_000)], SOURCE_HTTP, START + 5)
+    clock.now += DAY
+    check.check()
+    assert sent == []
+
+
+def test_removal_of_an_event_from_an_earlier_window_is_reported(timelock: EventInbox, clock: Clock) -> None:
+    sent: list[str] = []
+    event = make_event(1, 10, ts=int(START) + 50)
+    timelock.observe([event], SOURCE_WS, START + 53)
+    timelock.observe([event], SOURCE_HTTP, START + 70)
+    check = _healthy_first_day(timelock, sent, clock)
+    timelock.mark_missing(1, 1, 20, set(), SOURCE_HTTP, clock.now + 5)
+    clock.now += DAY
+    check.check()
+    assert "0 changed, 1 removed, 0 restored" in sent[0]
 
 
 def test_failed_send_is_retried(timelock: EventInbox, clock: Clock) -> None:
