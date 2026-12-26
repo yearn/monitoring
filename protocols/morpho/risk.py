@@ -116,6 +116,7 @@ MARKETS_RISK_2 = {
         "0x15bb2a6af0c909eed19fb1f2ceeead34ecbdcba626de752c6b09389ee14eec32",  # kBTC/RLUSD -> lltv 86%, oracle: Chainlink BTC/USD and Chainlink RLUSD/USD.
         "0xe51f9aaad25d0e755429cf77076b3c2d37cb1228ed81f8a5482f2102c220eef5",  # kBTC/PYUSD -> lltv 86%, oracle: Chainlink BTC/USD and Chainlink PYUSD/USD.
         "0xbe50eed784490d6c32f398902b55eb5e1bd5af89e1f554993ad5fea899be090b",  # WBTC/PYUSD -> lltv 86%, oracle: Chainlink WBTC/BTC, Chainlink BTC/USD and Chainlink PYUSD/USD.
+        "0x17f7ae1b52670010976b3fe41324cbb2b1eb7dd8f492e51764b2828371b86b84",  # fxSAVE/USDC -> lltv 91.5%, oracle: MorphoChainlinkOracleV2 — fxSAVE nav() adapter: vault rate * Stability Pool NAV (fxUSD at Curve USDC/fxUSD EMA, USDC at Chainlink USDC/USD). No quote feed (USDC = $1). Reverts when Chainlink USDC/USD is stale. fxSAVE has monitoring.
     ],
     Chain.BASE: [
         "0x6aa81f51dfc955df598e18006deae56ce907ac02b0b5358705f1a28fcea23cc0",  # wstETH/WETH -> lltv 96.5%, oracle: Chainlink wstETH-stETH Exchange Rate
@@ -181,6 +182,7 @@ MARKETS_RISK_3 = {
         "0x0c93c623fd2a78a2ffa36b019f74c400c3f3d81fcb22851c88e0c96e510f9689",  # PT-siUSD-7JAN2027/USDC -> lltv 86%, oracle: MorphoChainlinkOracleV2 — wrapper over PendleSparkLinearDiscountOracle 15%/yr, no AMM TWAP. Answer = linear * min(SY.exchangeRate(), YT.pyIndexStored()) / YT.pyIndexStored(), so a siUSD loss below the saved index scales the price down and yield above the index is ignored. InfiniFi RT (baseFeedTwo) and dummy USDC (quote, $1).
         "0xe3df58f9d3011b7481ff36b939fa5f8da642f34ea5792d25d3958dbf1efa26d7",  # USD3/USDC -> lltv 91.5%, oracle: MorphoChainlinkOracleV2, USD3 ERC4626 vault rate (underlying USDC). No price feeds; USDC = $1.
         "0xd10718e2454aab539f7b128f46fd4248347bf3da0b360f5e5496709b29d3a4b3",  # USD3/USDT -> lltv 91.5%, oracle: MorphoChainlinkOracleV2 — USD3 ERC4626 vault rate (underlying USDC) + Chainlink USDC/USD; quote Chainlink USDT/USD.
+        "0x58b0c70641e969cff5ff797d9d67bf0b88d7264f9f2848a66ed2f17df9f08181",  # PT-stcUSD-18MAR2027/USDC -> lltv 86%, oracle: MorphoChainlinkOracleV2 — LossAdjustedPTFeed over Pendle linear discount 26.3%/yr, no AMM TWAP. Answer = linear * min(1, SY.exchangeRate() / YT.pyIndexStored()), so a stcUSD loss below the saved index scales the price down. RedStone cUSD_FUNDAMENTAL (baseFeedTwo) and Chainlink USDC/USD (quote).
     ],
     Chain.BASE: [
         "0x4944a1169bc07b441473b830308ffe5bb535c10a9f824e33988b60738120c48e",  # LBTC/cbBTC -> lltv 91.5%, oracle: Custom moonwell oracle. Base feed is fetched from upgradeable oracle which uses 2 oracles. Primary oracle is redstone oracle, if the price changes more than 2% than it uses fallback oracle chainlink oracle. Chainlink didn't have an exchange rate feed. Redstone was the only provider for the LBTC reserves.
