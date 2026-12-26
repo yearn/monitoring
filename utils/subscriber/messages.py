@@ -12,7 +12,6 @@ from typing import Any
 
 from utils.chains import EXPLORER_URLS, Chain
 from utils.formatting import format_duration
-from utils.subscriber.report import LatencyStats, PilotReport
 from utils.subscriber.stream import EventStream
 
 
@@ -112,23 +111,18 @@ def format_reconcile_recovered(failures: int) -> str:
     return f"✅ HTTP reconciliation recovered after {failures} failed cycles"
 
 
-def _lat(stats: LatencyStats) -> str:
-    """Render latency percentiles, or n/a without samples."""
-    return "n/a" if not stats.count else f"p50 {stats.p50}s / p95 {stats.p95}s (n={stats.count})"
+def format_daily_check(findings: Mapping[str, Sequence[str]]) -> str:
+    """List each stream's problems from the daily check, and name the healthy streams.
 
-
-def format_daily_summary(report: PilotReport, stream: EventStream) -> str:
-    """Condense a pilot report to a few lines."""
-    coverage = "n/a" if report.ws_coverage is None else f"{report.ws_coverage:.1%}"
-    return "\n".join(
-        [
-            f"📊 {stream.noun[:1].upper()}{stream.noun[1:]} subscriber, last 24h",
-            f"Events {report.events} (HTTP-confirmed {report.confirmed_by_http}), WS coverage {coverage}, "
-            f"WS-only {report.ws_only}, HTTP-only {report.http_only}",
-            f"Delay WS {_lat(report.ws_latency)}; HTTP {_lat(report.http_latency)}; WS lead {_lat(report.ws_lead)}",
-            f"WS outages {len(report.outages)}, downtime {format_duration(int(report.ws_downtime_seconds))}; "
-            f"reconcile errors {report.reconcile_errors}/{report.reconcile_cycles}",
-            f"Changed {report.changed}, removed {report.removed}, restored {report.restored}",
-            f"Recommendation: {report.recommendation}",
-        ]
-    )
+    Args:
+        findings: Stream noun -> its problems, empty for a healthy stream.
+    """
+    names = {noun: f"{noun[:1].upper()}{noun[1:]}" for noun in findings}
+    failing = {noun: problems for noun, problems in findings.items() if problems}
+    lines = [f"⚠️ Daily subscriber check: problems in {len(failing)} of {len(findings)} streams"]
+    for noun, problems in failing.items():
+        lines += ["", names[noun], *(f"- {problem}" for problem in problems)]
+    healthy = [names[noun] for noun in findings if noun not in failing]
+    if healthy:
+        lines += ["", f"No problems: {', '.join(healthy)}"]
+    return "\n".join(lines)

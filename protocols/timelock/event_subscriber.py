@@ -28,6 +28,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
+from functools import partial
 from typing import Any
 
 from dotenv import load_dotenv
@@ -46,10 +47,18 @@ from protocols.morpho.live_store import LiveStore
 from protocols.timelock.event_stream import TIMELOCK_STREAM, timelock_scope
 from utils.graphql_ws import http_to_ws_url
 from utils.logger import get_logger
+from utils.subscriber.daily_check import DailyCheck
 from utils.subscriber.envio import SharedChainHeads, http_poster
 from utils.subscriber.inbox import EventInbox
 from utils.subscriber.notices import PilotNotices
-from utils.subscriber.notifier import NOTIFY_MODES, build_event_notifier, build_health_notifier, build_notifier
+from utils.subscriber.notifier import (
+    ALL_STREAMS_LABEL,
+    NOTIFY_MODES,
+    build_event_notifier,
+    build_health_notifier,
+    build_notifier,
+    send_to_errors_chat,
+)
 from utils.subscriber.reconcile import ReconcileConfig, reconcile_all
 from utils.subscriber.report import build_report, format_report, report_to_json
 from utils.subscriber.stream import EventStream, StreamScope
@@ -161,7 +170,12 @@ def cmd_run(args: argparse.Namespace) -> None:
             notice_destination,
             consumer.mode if isinstance(consumer, LiveRiskConsumer) else consumer.config.mode if consumer else "off",
         )
-    asyncio.run(run_workers(workers, watchdog_interval=config.heartbeat_interval))
+    # Same switch as the notices: a stream has them only when an errors chat may be used.
+    noticed = [worker.inbox for worker in workers if worker.notices is not None]
+    daily_check = None
+    if noticed:
+        daily_check = DailyCheck(noticed, partial(send_to_errors_chat, label=ALL_STREAMS_LABEL), config.transport)
+    asyncio.run(run_workers(workers, watchdog_interval=config.heartbeat_interval, daily_check=daily_check))
 
 
 def cmd_reconcile_once(args: argparse.Namespace) -> None:

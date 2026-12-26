@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from utils.subscriber.inbox import EventInbox
+from utils.subscriber.notices import BASELINE_STATUS_KEY
 
 # Below this many events the latency percentiles mean little; keep collecting.
 MIN_EVENTS_FOR_DECISION = 5
@@ -84,6 +85,7 @@ class PilotReport:
     outages: list[Outage] = field(default_factory=list)
     reconcile_cycles: int = 0
     reconcile_errors: int = 0
+    last_reconcile_error: str | None = None
     reconcile_ms: LatencyStats = field(default_factory=LatencyStats)
     recommendation: str = ""
     rationale: str = ""
@@ -125,7 +127,8 @@ def _opens_outage(entry: Any) -> bool:
 def _outages(inbox: EventInbox, since: float, until: float) -> list[Outage]:
     """Rebuild WebSocket outage windows from the worker log, clipped to ``[since, until]``.
 
-    An outage runs from a disconnect (or worker start or stop) to the next connect.
+    An outage runs from a disconnect (or worker start or stop) to the next connect,
+    or to the next start of a worker that polls over HTTP only and never connects.
     Worker restarts count too: nothing is subscribed while the worker is down. The
     connection state at ``since`` comes from the last log entry before it, so an
     outage that began earlier and still covers the window is reported from ``since``.
@@ -143,7 +146,7 @@ def _outages(inbox: EventInbox, since: float, until: float) -> list[Outage]:
         if current is None and _opens_outage(entry):
             details = json.loads(entry["details_json"] or "{}")
             current = Outage(start=at, end=None, error=details.get("error") or kind)
-        elif kind == "ws_connected" and current is not None:
+        elif current is not None and not _opens_outage(entry):
             current.end = at
             outages.append(current)
             current = None
@@ -177,7 +180,12 @@ def _recommend(report: PilotReport) -> tuple[str, str]:
 
 
 def build_report(inbox: EventInbox, hours: float, now: float | None = None) -> PilotReport:
-    """Compute the pilot report over events with block timestamps in the last ``hours``."""
+    """Compute the pilot report over events first seen in the last ``hours``.
+
+    Windows follow the first sighting, not the block, so an event that arrives late
+    still falls in one. Blocks from before the notice baseline (or, without one, before
+    the window) are startup or backfill history and are left out.
+    """
     end = now if now is not None else time.time()
     start = end - hours * 3600
     report = PilotReport(window_start=start, window_end=end, stream=inbox.stream.noun)
@@ -187,12 +195,12 @@ def build_report(inbox: EventInbox, hours: float, now: float | None = None) -> P
     http_delays: list[float] = []
     first_delays: list[float] = []
     leads: list[float] = []
-    rows = inbox.events_since(int(start))
+    baseline = inbox.status().get(BASELINE_STATUS_KEY, (start, 0.0))[0]
+    rows = inbox.events_since(int(baseline), first_seen_since=start)
     active = []
     for row in rows:
         if row["status"] == "removed":
-            report.removed += 1
-            continue
+            continue  # counted from the change log below
         active.append(row)
         block_ts = row["block_timestamp"]
         ws_at, http_at = row["ws_first_seen_at"], row["http_first_seen_at"]
@@ -228,6 +236,8 @@ def build_report(inbox: EventInbox, hours: float, now: float | None = None) -> P
             report.changed += 1
         elif change["kind"] == "restored":
             report.restored += 1
+        elif change["kind"] == "removed":
+            report.removed += 1
 
     report.ws_connects = len(inbox.log_entries(start, ("ws_connected",)))
     report.ws_disconnects = len(inbox.log_entries(start, ("ws_disconnected",)))
@@ -254,8 +264,10 @@ def build_report(inbox: EventInbox, hours: float, now: float | None = None) -> P
     for cycle in cycles:
         durations.append(cycle["duration_ms"] or 0.0)
         details = json.loads(cycle["details_json"] or "{}")
-        if details.get("error") or any(c.get("error") for c in details.get("chains", [])):
+        chain_errors = [f"chain {c['chain_id']}: {c['error']}" for c in details.get("chains", []) if c.get("error")]
+        if details.get("error") or chain_errors:
             report.reconcile_errors += 1
+            report.last_reconcile_error = details.get("error") or "; ".join(chain_errors)
     report.reconcile_ms = latency_stats(durations)
 
     report.recommendation, report.rationale = _recommend(report)
@@ -314,6 +326,7 @@ def format_report(report: PilotReport) -> str:
     lines += [
         f"  reconcile cycles {report.reconcile_cycles}, with errors {report.reconcile_errors}, "
         f"duration {lat(report.reconcile_ms, 'ms')}",
+        *([f"  last reconcile error: {report.last_reconcile_error}"] if report.last_reconcile_error else []),
         "",
         f"Recommendation: {report.recommendation}",
         f"  {report.rationale}",
