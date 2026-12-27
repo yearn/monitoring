@@ -317,15 +317,11 @@ def check_pauses(state: FxState) -> None:
     """Alert when a manager, borrowing or redemptions are paused."""
     alert = None
     if state.paused:
-        alert = Alert(
-            AlertSeverity.HIGH,
-            "*f(x) Protocol Paused*\n"
-            + "\n".join(f"- {name}" for name in state.paused)
-            + "\nPools: "
-            + ", ".join(address_link(pool.address, label=pool.name) for pool in POOLS),
-            PROTOCOL,
-        )
-    update_breach("FX_PAUSED", alert, ", ".join(state.paused))
+        lines = [f"- {address_link(pause.address, label=pause.name)}: blocks {pause.blocks}" for pause in state.paused]
+        if not any(pause.stops_liquidations for pause in state.paused):
+            lines.append("Repaying, closing positions, rebalances and liquidations still work.")
+        alert = Alert(AlertSeverity.HIGH, "*f(x) Protocol Paused*\n" + "\n".join(lines), PROTOCOL)
+    update_breach("FX_PAUSED", alert, ", ".join(pause.name for pause in state.paused))
 
 
 def main() -> None:

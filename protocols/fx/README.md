@@ -23,6 +23,7 @@ Each breach alerts once, again if it gets worse, and then repeats while it lasts
 
 Notes:
 
+- **A pause alert says what each flag blocks.** Paused borrowing stops only opening positions and borrowing more. Liquidations stop only when PoolManager (xstETH, xWBTC) or ShortPoolManager (short pools) is paused.
 - **Oracles bypass the timelock.** `updatePriceOracle` is gated by `EMERGENCY_ROLE`, which the Emergency Safe (3/4) and the Operational Safe (6/9) hold directly. After a reviewed replacement, update `expected_oracle` in [state.py](./state.py); the alert repeats until then.
 - **Collateral ratios use Chainlink** ETH/USD, BTC/USD and WBTC/BTC, not the pools' own oracles, so a replaced oracle cannot hide a shortfall. stETH is priced as ETH.
 - **An unusable Chainlink feed fails only the collateral-ratio check.** A feed is unusable when it reverts, its answer is not positive, or its last round is older than its heartbeat (1 hour, or 24 hours for WBTC/BTC) plus 10 minutes. The pool it prices is not judged and keeps its alert state, and a breach already alerted keeps repeating. All other checks still run, and the errors channel gets the pool and feed.

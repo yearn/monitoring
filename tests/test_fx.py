@@ -15,6 +15,7 @@ from utils.runner import CheckFailuresError
 
 LOW, HIGH, CRITICAL = AlertSeverity.LOW, AlertSeverity.HIGH, AlertSeverity.CRITICAL
 D = Decimal
+PAUSES = {pause.name: pause for pause in state.PAUSES}
 
 
 class Harness:
@@ -215,10 +216,31 @@ def test_curve_checks(fx: Harness) -> None:
 
 
 def test_new_pause_alerts_again(fx: Harness) -> None:
-    main.check_pauses(replace(healthy(), paused=("PoolManager",)))
-    main.check_pauses(replace(healthy(), paused=("PoolManager",)))
-    main.check_pauses(replace(healthy(), paused=("PoolManager", "xWBTC borrowing")))
+    main.check_pauses(replace(healthy(), paused=(PAUSES["PoolManager"],)))
+    main.check_pauses(replace(healthy(), paused=(PAUSES["PoolManager"],)))
+    main.check_pauses(replace(healthy(), paused=(PAUSES["xWBTC borrowing"], PAUSES["PoolManager"])))
     assert fx.severities() == [HIGH, HIGH]
+
+
+def test_pause_alert_names_only_what_is_paused(fx: Harness) -> None:
+    main.check_pauses(replace(healthy(), paused=(PAUSES["stETH short borrowing"], PAUSES["WBTC short borrowing"])))
+    steth_short, wbtc_short = state.POOLS[2:]
+    assert fx.sent[0].message == (
+        "*f(x) Protocol Paused*\n"
+        f"- [stETH short borrowing](https://etherscan.io/address/{steth_short.address}): "
+        "blocks opening positions and borrowing more\n"
+        f"- [WBTC short borrowing](https://etherscan.io/address/{wbtc_short.address}): "
+        "blocks opening positions and borrowing more\n"
+        "Repaying, closing positions, rebalances and liquidations still work."
+    )
+    # The key the previous version stored, so a pause it already alerted does not alert again.
+    assert fx.cache["FX_PAUSED"] == "HIGH|stETH short borrowing, WBTC short borrowing"
+
+
+def test_manager_pause_alert_says_liquidations_stop(fx: Harness) -> None:
+    main.check_pauses(replace(healthy(), paused=(PAUSES["xWBTC borrowing"], PAUSES["PoolManager"])))
+    assert "blocks all xstETH and xWBTC actions, including liquidations" in fx.sent[0].message
+    assert "still work" not in fx.sent[0].message
 
 
 def test_fxsave_rate_drop_severity(fx: Harness) -> None:
@@ -329,7 +351,7 @@ def test_main_runs_remaining_checks_when_nav_reverts(fx: Harness, monkeypatch: p
 
     client = SimpleNamespace(eth=SimpleNamespace(block_number=1))
     monkeypatch.setattr(main.ChainManager, "get_client", lambda _chain: client)
-    monkeypatch.setattr(main, "load_state", lambda *_args: replace(healthy(), paused=("PoolManager",)))
+    monkeypatch.setattr(main, "load_state", lambda *_args: replace(healthy(), paused=(PAUSES["PoolManager"],)))
     monkeypatch.setattr(main, "load_nav", reverted)
     with pytest.raises(CheckFailuresError, match="fxSAVE NAV .ValueError: stale feed"):
         main.main()
@@ -407,7 +429,7 @@ def test_load_state_decodes_a_batch_at_one_block(monkeypatch: pytest.MonkeyPatch
     assert set(blocks) == {123}
     assert current.long_pools[0].unusable_feeds == (state.ETH_USD_FEED,)
     assert current.long_pools[1].unusable_feeds == ()
-    assert current.paused == ("ShortPoolManager",)
+    assert current.paused == (PAUSES["ShortPoolManager"],)
     assert current.oracles == healthy().oracles
     assert current.long_pools[1].collateral_ratio == D(200) * D(49_500) / D(5_000_000)
     assert current.pool_fxusd_share == D("0.25")
