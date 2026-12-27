@@ -314,13 +314,15 @@ def check_curve(state: FxState) -> None:
 
 
 def check_pauses(state: FxState) -> None:
-    """Alert when a manager, borrowing or redemptions are paused."""
+    """Alert on pauses: CRITICAL when one stops liquidations, HIGH otherwise."""
     alert = None
     if state.paused:
         lines = [f"- {address_link(pause.address, label=pause.name)}: blocks {pause.blocks}" for pause in state.paused]
+        severity = AlertSeverity.CRITICAL
         if not any(pause.stops_liquidations for pause in state.paused):
+            severity = AlertSeverity.HIGH
             lines.append("Repaying, closing positions, rebalances and liquidations still work.")
-        alert = Alert(AlertSeverity.HIGH, "*f(x) Protocol Paused*\n" + "\n".join(lines), PROTOCOL)
+        alert = Alert(severity, "*f(x) Protocol Paused*\n" + "\n".join(lines), PROTOCOL)
     update_breach("FX_PAUSED", alert, ", ".join(pause.name for pause in state.paused))
 
 

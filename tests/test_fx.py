@@ -219,7 +219,7 @@ def test_new_pause_alerts_again(fx: Harness) -> None:
     main.check_pauses(replace(healthy(), paused=(PAUSES["PoolManager"],)))
     main.check_pauses(replace(healthy(), paused=(PAUSES["PoolManager"],)))
     main.check_pauses(replace(healthy(), paused=(PAUSES["xWBTC borrowing"], PAUSES["PoolManager"])))
-    assert fx.severities() == [HIGH, HIGH]
+    assert fx.severities() == [CRITICAL, CRITICAL]
 
 
 def test_pause_alert_names_only_what_is_paused(fx: Harness) -> None:
@@ -237,10 +237,14 @@ def test_pause_alert_names_only_what_is_paused(fx: Harness) -> None:
     assert fx.cache["FX_PAUSED"] == "HIGH|stETH short borrowing, WBTC short borrowing"
 
 
-def test_manager_pause_alert_says_liquidations_stop(fx: Harness) -> None:
-    main.check_pauses(replace(healthy(), paused=(PAUSES["xWBTC borrowing"], PAUSES["PoolManager"])))
-    assert "blocks all xstETH and xWBTC actions, including liquidations" in fx.sent[0].message
-    assert "still work" not in fx.sent[0].message
+@pytest.mark.parametrize("manager", ["PoolManager", "ShortPoolManager"])
+def test_manager_pause_is_critical_because_liquidations_stop(fx: Harness, manager: str) -> None:
+    borrowing = PAUSES["xWBTC borrowing"]
+    for paused in ((borrowing,), (borrowing, PAUSES[manager]), (borrowing,)):
+        main.check_pauses(replace(healthy(), paused=paused))
+    assert "actions, including liquidations" in fx.sent[1].message
+    assert "still work" not in fx.sent[1].message
+    assert fx.severities() == [HIGH, CRITICAL, HIGH]
 
 
 def test_fxsave_rate_drop_severity(fx: Harness) -> None:
@@ -355,7 +359,7 @@ def test_main_runs_remaining_checks_when_nav_reverts(fx: Harness, monkeypatch: p
     monkeypatch.setattr(main, "load_nav", reverted)
     with pytest.raises(CheckFailuresError, match="fxSAVE NAV .ValueError: stale feed"):
         main.main()
-    assert fx.severities() == [HIGH]
+    assert fx.severities() == [CRITICAL]
 
 
 def test_load_state_decodes_a_batch_at_one_block(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -194,7 +194,7 @@ protocols:
       - name: "Curve USDC/fxUSD"
         description: "EMA price outside 0.995-1.005 or USDC side <2M is HIGH, repeated every 24h"
       - name: "Pauses"
-        description: "Paused managers, pool borrowing, or pool redemptions are HIGH, repeated every 24h"
+        description: "A paused manager stops liquidations and is CRITICAL, repeated every 6h; paused pool borrowing or redemptions are HIGH, repeated every 24h"
       - name: "Stablecoin Price"
         description: "fxUSD price < $0.99 via stables monitor"
       - name: "Timelock"

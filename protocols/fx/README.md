@@ -17,7 +17,8 @@ Reference report: https://curation.yearn.fi/report/fx-fxusd/
 | fxSAVE `nav()` at least 0.25% below its 24-hour high | HIGH, until it is back within 0.20% of that high |
 | fxUSD share of the Stability Pool behind fxSAVE | LOW above 90%, HIGH above 95%, CRITICAL above 98% |
 | Curve USDC/fxUSD EMA price outside 0.995–1.005, or USDC side below 2M | HIGH |
-| PoolManager, ShortPoolManager, pool borrowing or pool redemptions paused | HIGH |
+| PoolManager or ShortPoolManager paused, which stops liquidations | CRITICAL |
+| Pool borrowing or pool redemptions paused | HIGH |
 
 Each breach alerts once, again if it gets worse, and then repeats while it lasts: every 24 hours for HIGH and every 6 hours for CRITICAL. LOW does not repeat. Checks with a limit need a small recovery past it before they re-arm. Each fall in the fxSAVE share rate is its own alert and does not repeat.
 
