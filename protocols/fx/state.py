@@ -53,6 +53,41 @@ POOLS = (
     Pool("WBTC short", "0xA0cC8162c523998856D59065fAa254F87D20A5b0", "0x5d2c6215555B36889ef235c6d5cCDE22E9964e6a"),
 )
 
+
+@dataclass(frozen=True)
+class Pause:
+    """A pause flag and what it blocks while set."""
+
+    name: str
+    address: str
+    function: str
+    blocks: str
+    stops_liquidations: bool = False
+
+
+# A pool's borrow flag is only checked when a position's debt grows, and its redeem flag
+# only when fxUSD is redeemed, which ShortPoolManager does not support. Every user action
+# and liquidation goes through the manager.
+PAUSES = (
+    *(
+        pause
+        for pool in POOLS
+        for pause in (
+            Pause(f"{pool.name} borrowing", pool.address, "isBorrowPaused", "opening positions and borrowing more"),
+            Pause(
+                f"{pool.name} redemptions",
+                pool.address,
+                "isRedeemPaused",
+                "fxUSD redemptions from this pool"
+                if pool in (WSTETH_POOL, WBTC_POOL)
+                else "nothing, as ShortPoolManager does not use this flag",
+            ),
+        )
+    ),
+    Pause("PoolManager", POOL_MANAGER, "paused", "all xstETH and xWBTC actions, including liquidations", True),
+    Pause("ShortPoolManager", SHORT_POOL_MANAGER, "paused", "all short pool actions, including liquidations", True),
+)
+
 # Chainlink feeds whose product is the USD price of each long pool's collateral.
 # stETH is priced as ETH, as f(x) anchors it.
 COLLATERAL_FEEDS = {
@@ -82,7 +117,7 @@ class FxState:
     """f(x) values read at one block."""
 
     oracles: dict[str, str]  # pool address -> current oracle
-    paused: tuple[str, ...]  # active pauses, human readable
+    paused: tuple[Pause, ...]  # active pauses
     long_pools: tuple[LongPool, ...]
     fxusd_supply: Decimal
     legacy_supply: Decimal
@@ -170,10 +205,8 @@ def load_state(client: Web3Client, block_number: int) -> FxState:
 
     for pool in POOLS:
         add(f"oracle:{pool.name}", pool.address, "priceOracle")
-        add(f"pause:{pool.name} borrowing", pool.address, "isBorrowPaused")
-        add(f"pause:{pool.name} redemptions", pool.address, "isRedeemPaused")
-    add("pause:PoolManager", POOL_MANAGER, "paused")
-    add("pause:ShortPoolManager", SHORT_POOL_MANAGER, "paused")
+    for pause in PAUSES:
+        add(f"pause:{pause.name}", pause.address, pause.function)
     for pool in (WSTETH_POOL, WBTC_POOL):
         add(f"info:{pool.name}", POOL_MANAGER, "getPoolInfo", pool.address)
     add("supply", FXUSD, "totalSupply")
@@ -220,7 +253,7 @@ def load_state(client: Web3Client, block_number: int) -> FxState:
 
     return FxState(
         oracles={pool.address: values[f"oracle:{pool.name}"] for pool in POOLS},
-        paused=tuple(key.removeprefix("pause:") for key, value in values.items() if key.startswith("pause:") and value),
+        paused=tuple(pause for pause in PAUSES if values[f"pause:{pause.name}"]),
         long_pools=tuple(long_pools),
         fxusd_supply=normalize_token_amount(values["supply"], WAD_DECIMALS),
         legacy_supply=normalize_token_amount(values["legacy"], WAD_DECIMALS),
