@@ -3,6 +3,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from eth_utils import to_checksum_address
+from web3.exceptions import ContractLogicError
 
 from protocols.infinifi import access, common, escrow
 from protocols.infinifi.access import role_hash, role_label, role_severity
@@ -242,10 +243,56 @@ def test_onre_is_valued_at_its_own_share_price(monkeypatch: pytest.MonkeyPatch) 
     assert "6.05% above" in sent[0].message
 
 
-def test_position_manager_without_shares_is_worth_nothing() -> None:
+def test_position_is_not_read_when_the_escrow_holds_no_shares() -> None:
     manager = escrow.ISSUER_CHECKS[0].position_managers[0]
-    client = contract_client({manager: {"totalSupply": 0}})
+    client = contract_client({manager: {"balanceOf": 0, "totalAssets": ContractLogicError("execution reverted")}})
     assert escrow.position_manager_value(client, manager, ESCROW, 6, 1) == 0
+
+
+@pytest.mark.parametrize("latch", [0, 1])
+def test_failed_valuation_keeps_its_latch_and_the_next_issuer_still_alerts(
+    monkeypatch: pytest.MonkeyPatch, latch: int
+) -> None:
+    gdadf, mf_one = escrow.ISSUER_CHECKS[:2]
+    gdadf_key, mf_one_key = "infinifi_issuer_price_gdadf", "infinifi_issuer_price_mf-one"
+    client = _gdadf_client(9_967_985 * 10**6)
+    manager = client.contracts[gdadf.position_managers[0]].functions
+    manager.totalAssets.return_value.call.side_effect = ContractLogicError("execution reverted")
+    # mF-ONE's book is 10% above its issuer value.
+    client.contracts |= contract_client(
+        {
+            to_checksum_address(mf_one.escrow): {
+                "assetToken": to_checksum_address("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+                "totalAssets": 1_100_000 * 10**6,
+            },
+            to_checksum_address(mf_one.token): {"decimals": 18, "balanceOf": 1_000_000 * 10**18},
+            to_checksum_address(mf_one.feed): {"getDataInBase18": 10**18},
+        }
+    ).contracts
+    state = {gdadf_key: latch}
+    written: list[str] = []
+    sent: list[Alert] = []
+    errors: list[str] = []
+
+    def write(_filename: str, key: str, value: int) -> None:
+        written.append(key)
+        state[key] = value
+
+    monkeypatch.setattr(escrow, "ISSUER_CHECKS", (gdadf, mf_one))
+    monkeypatch.setattr(escrow, "get_fresh_last_value_for_key_from_file", lambda _f, key, _age: state.get(key, 0))
+    monkeypatch.setattr(escrow, "write_last_value_with_timestamp_to_file", write)
+    monkeypatch.setattr(escrow, "send_alert", lambda alert: sent.append(alert) or True)
+    monkeypatch.setattr(escrow, "send_error_message", lambda message, _protocol: errors.append(message))
+
+    escrow.check_issuer_prices(client, 1)
+
+    assert len(errors) == 1
+    assert "GDADF" in errors[0] and "execution reverted" in errors[0]
+    assert len(sent) == 1
+    assert "mF-ONE" in sent[0].message
+    # An open breach is rewritten so it does not expire; a closed one is left alone.
+    assert state == {gdadf_key: latch, mf_one_key: 1}
+    assert written == ([gdadf_key] if latch else []) + [mf_one_key]
 
 
 def test_stale_aggregator_price_is_rejected() -> None:

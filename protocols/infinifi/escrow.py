@@ -148,13 +148,14 @@ def position_manager_value(
         block_number: Block to read at.
 
     Returns:
-        The value in whole asset tokens. Zero when no shares exist.
+        The value in whole asset tokens. Zero when the escrow holds no shares,
+        without reading the position.
     """
     functions = client.get_contract(to_checksum_address(manager), _POSITION_MANAGER_ABI).functions
-    supply = int(functions.totalSupply().call(block_identifier=block_number))
-    if supply == 0:
-        return Decimal(0)
     shares = int(functions.balanceOf(escrow).call(block_identifier=block_number))
+    if shares == 0:
+        return Decimal(0)
+    supply = int(functions.totalSupply().call(block_identifier=block_number))
     net = token_amount(int(functions.totalAssets().call(block_identifier=block_number)), asset_decimals)
     return net * shares / supply
 
@@ -266,50 +267,86 @@ def check_escrow_books(client: Web3Client, block_number: int, now: int, books: l
         write_last_value_with_timestamp_to_file(cache_filename, key, 1 if message is not None else 0)
 
 
+def issuer_valuation(client: Web3Client, check: IssuerCheck, block_number: int) -> tuple[Decimal, Decimal]:
+    """Read an escrow's book and the issuer value of what it holds.
+
+    Args:
+        client: Ethereum RPC client.
+        check: The issuer being compared.
+        block_number: Block to read at.
+
+    Returns:
+        The escrow book and the issuer value, both in dollars.
+    """
+    escrow = to_checksum_address(check.escrow)
+    escrow_contract = client.get_contract(escrow, _ESCROW_ABI).functions
+    asset = escrow_contract.assetToken().call(block_identifier=block_number)
+    asset_token = client.get_contract(asset, _ERC20_ABI).functions
+    asset_decimals = int(asset_token.decimals().call(block_identifier=block_number))
+    book = token_amount(int(escrow_contract.totalAssets().call(block_identifier=block_number)), asset_decimals)
+    position = client.get_contract(to_checksum_address(check.token), _ERC20_ABI).functions
+    position_decimals = int(position.decimals().call(block_identifier=block_number))
+    balance = token_amount(int(position.balanceOf(escrow).call(block_identifier=block_number)), position_decimals)
+    fair = balance * feed_price(client, check, block_number)
+    for manager in check.position_managers:
+        fair += position_manager_value(client, manager, escrow, asset_decimals, block_number)
+    return book, fair
+
+
+def check_issuer_price(client: Web3Client, check: IssuerCheck, block_number: int, key: str, last: int) -> None:
+    """Compare one escrow with its issuer price and update its alert latch.
+
+    Args:
+        client: Ethereum RPC client.
+        check: The issuer being compared.
+        block_number: Block to read at.
+        key: Cache key of the alert latch.
+        last: Current latch, non-zero while a breach has been alerted.
+
+    Raises:
+        ValueError: There is no issuer value to compare with.
+    """
+    book, fair = issuer_valuation(client, check, block_number)
+    gap = price_gap(book, fair)
+    if gap is None:
+        raise ValueError("issuer value is zero")
+    logger.info("%s book %s fair %s gap %.2f%%", check.name, usd(book), usd(fair), gap * 100)
+    breached = price_breach(gap, check.threshold, check.one_sided)
+    latched = breached
+    if breached:
+        alert = Alert(AlertSeverity.HIGH, price_message(check, book, fair, gap), PROTOCOL, dispatch=False)
+        if last:
+            remind_if_due(key, alert)
+        elif latched := send_alert(alert):
+            # A skipped alert leaves the latch open, so the next run sends it again.
+            mark_alert_sent(key)
+    write_last_value_with_timestamp_to_file(cache_filename, key, 1 if latched else 0)
+
+
 def check_issuer_prices(client: Web3Client, block_number: int) -> None:
     """Alert when an escrow book diverges from its issuer price, repeating every 24 hours.
+
+    Each issuer is checked on its own. One that cannot be valued is reported on the
+    errors channel and keeps its alert state, and the others are still checked.
 
     Args:
         client: Ethereum RPC client.
         block_number: Block to read at.
     """
     for check in ISSUER_CHECKS:
-        escrow = to_checksum_address(check.escrow)
-        escrow_contract = client.get_contract(escrow, _ESCROW_ABI).functions
-        asset = escrow_contract.assetToken().call(block_identifier=block_number)
-        asset_token = client.get_contract(asset, _ERC20_ABI).functions
-        asset_decimals = int(asset_token.decimals().call(block_identifier=block_number))
-        book = token_amount(int(escrow_contract.totalAssets().call(block_identifier=block_number)), asset_decimals)
-        position = client.get_contract(to_checksum_address(check.token), _ERC20_ABI).functions
-        position_decimals = int(position.decimals().call(block_identifier=block_number))
-        balance = token_amount(int(position.balanceOf(escrow).call(block_identifier=block_number)), position_decimals)
-        price = feed_price(client, check, block_number)
-        leveraged = sum(
-            (
-                position_manager_value(client, manager, escrow, asset_decimals, block_number)
-                for manager in check.position_managers
-            ),
-            start=Decimal(0),
-        )
-        fair = balance * price + leveraged
-        gap = price_gap(book, fair)
-        if gap is None:
-            send_error_message(f"Infinifi {check.name} issuer value is zero; price check skipped", PROTOCOL)
-            continue
-        logger.info("%s book %s fair %s gap %.2f%%", check.name, usd(book), usd(fair), gap * 100)
         key = f"{PROTOCOL}_issuer_price_{check.name.lower().replace(' ', '_')}"
-        breached = price_breach(gap, check.threshold, check.one_sided)
         # Daily cache uses a 36h freshness window, so a missed day re-arms the alert.
         last = int(get_fresh_last_value_for_key_from_file(cache_filename, key, DAILY_CACHE_STALE_AFTER_SECONDS))
-        latched = breached
-        if breached:
-            alert = Alert(AlertSeverity.HIGH, price_message(check, book, fair, gap), PROTOCOL, dispatch=False)
+        try:
+            check_issuer_price(client, check, block_number, key, last)
+        except Exception as error:
+            logger.error("%s issuer price check failed: %s", check.name, error)
             if last:
-                remind_if_due(key, alert)
-            elif latched := send_alert(alert):
-                # A skipped alert leaves the latch open, so the next run sends it again.
-                mark_alert_sent(key)
-        write_last_value_with_timestamp_to_file(cache_filename, key, 1 if latched else 0)
+                # Keep an open breach from expiring while it cannot be measured.
+                write_last_value_with_timestamp_to_file(cache_filename, key, last)
+            send_error_message(
+                f"Infinifi {check.name} issuer price check failed at block {block_number}: {error}", PROTOCOL
+            )
 
 
 def main() -> None:
