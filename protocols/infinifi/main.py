@@ -129,7 +129,7 @@ def clear_breach_state(cache_key):
 
 
 def _refresh_breach(cache_key: str) -> None:
-    """Keep an open latch from expiring while the liquidity sum is only a lower bound."""
+    """Keep an open latch from expiring while the liquidity sum is only a bound."""
     stored = get_last_value_for_key_from_file(cache_filename, cache_key)
     write_last_value_with_timestamp_to_file(cache_filename, cache_key, 0 if stored == 0 else stored)
 
@@ -267,6 +267,7 @@ def main():
         # hook can use are summed. Redemption pressure uses the
         # same on-chain sum so the ratio is not diluted by that book value.
         onchain_liquidity: Decimal | None = None
+        liquidity_overstated = False
         try:
             path = fetch_redemption_path(client, supply_block_number)
             check_redemption_path(path, supply_block_number)
@@ -286,6 +287,7 @@ def main():
                 _refresh_breach(f"{PROTOCOL}_redemption_pressure_breach")
             else:
                 onchain_liquidity = snapshot.liquidity_usd
+                liquidity_overstated = bool(snapshot.unconfirmed)
             if snapshot.unreadable:
                 send_error_message(
                     "Infinifi liquid snapshot counted farms as zero because liquidity() reverted: "
@@ -383,6 +385,9 @@ def main():
                         f"Withdrawable liquidity: ${onchain_liquidity:,.2f}"
                     ),
                 )
+            elif liquidity_overstated:
+                # The true ratio may be higher, so this reading does not show a recovery.
+                _refresh_breach(cache_key_redemption)
             else:
                 clear_breach_state(cache_key_redemption)
 

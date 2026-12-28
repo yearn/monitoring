@@ -1,3 +1,4 @@
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 from unittest.mock import MagicMock
@@ -428,6 +429,49 @@ def test_infinifi_backing_skipped_when_accounting_read_fails(
     assert reserve_state["alerts"] == []
     assert any("totalAssetsValue() failed at block 23456789" in error for error in reserve_state["errors"])
     assert f"{infinifi.PROTOCOL}_backing_per_iusd_breach" not in reserve_state["values"]
+
+
+def _unconfirmed(liquidity_usd: str, tvl: str = "100000000") -> LiquidSnapshot:
+    return replace(_snapshot(liquidity_usd, tvl=tvl), unconfirmed=("0xfarm",))
+
+
+def test_healthy_upper_bound_keeps_open_breaches(reserve_state: dict[str, Any]) -> None:
+    now = 1_700_000_000
+    open_state = {
+        liquidity._COVERAGE_KEY: 1,
+        liquidity._CRITICAL_KEY: 1,
+        liquidity._TVL_SINCE_KEY: now - 8 * DAY,
+        liquidity._TVL_SEEN_KEY: now - 3600,
+        liquidity._TVL_BREACH_KEY: 1,
+    }
+    reserve_state["values"].update(open_state)
+    check_liquid_coverage(_unconfirmed("20000000"), now=now)
+
+    assert reserve_state["alerts"] == []
+    assert reserve_state["values"] == open_state
+
+
+def test_low_upper_bound_still_alerts_and_does_not_clear_critical(reserve_state: dict[str, Any]) -> None:
+    reserve_state["values"][liquidity._CRITICAL_KEY] = 1
+    check_liquid_coverage(_unconfirmed("2000000"))  # at most 4% of free iUSD
+
+    (alert,) = reserve_state["alerts"]
+    assert alert.severity == AlertSeverity.HIGH and alert.dispatch is True
+    assert "redemptions may not reach them" in alert.message and "0xfarm" in alert.message
+    assert reserve_state["values"][liquidity._CRITICAL_KEY] == 1
+
+    check_liquid_coverage(_unconfirmed("1000000"))  # at most 2%, already open
+    assert len(reserve_state["alerts"]) == 1
+
+
+@pytest.mark.parametrize(("unconfirmed", "expected"), [((), 0), (("0xfarm",), 1)])
+def test_redemption_pressure_clears_only_on_confirmed_liquidity(
+    monkeypatch: pytest.MonkeyPatch, reserve_state: dict[str, Any], unconfirmed: tuple[str, ...], expected: int
+) -> None:
+    key = f"{infinifi.PROTOCOL}_redemption_pressure_breach"
+    reserve_state["values"][key] = 1
+    run_main(monkeypatch, {}, snapshot=replace(_snapshot("20000000"), unconfirmed=unconfirmed))
+    assert reserve_state["values"][key] == expected
 
 
 def test_main_checks_coverage_after_a_redemption_pause(

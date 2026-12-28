@@ -1,6 +1,7 @@
 """Pauses and farm lists that decide whether an iUSD redemption reaches farm liquidity."""
 
 from collections.abc import Sequence
+from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -216,11 +217,19 @@ def _snapshot(path: RedemptionPath, cap: object = 3_000_000 * 10**6) -> liquidit
 def test_snapshot_counts_every_farm_on_the_hook_list() -> None:
     snapshot = _snapshot(HEALTHY)
     assert snapshot.liquidity_usd == Decimal(8_000_000)
-    assert snapshot.excluded == ()
+    assert snapshot.excluded == snapshot.unconfirmed == ()
 
 
 def test_snapshot_without_a_farm_list_counts_registered_liquid_farms() -> None:
-    assert _snapshot(RedemptionPath()).liquidity_usd == Decimal(7_000_000)
+    snapshot = _snapshot(RedemptionPath())
+    assert snapshot.liquidity_usd == Decimal(7_000_000)
+    assert snapshot.unconfirmed == (SPARK, CAP)
+
+
+def test_farm_with_an_unknown_pause_is_counted_as_unconfirmed() -> None:
+    snapshot = _snapshot(replace(HEALTHY, unknown_farms=(CAP,)))
+    assert snapshot.liquidity_usd == Decimal(8_000_000)
+    assert snapshot.unconfirmed == (CAP,)
 
 
 @pytest.mark.parametrize(

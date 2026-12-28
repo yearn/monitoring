@@ -91,6 +91,9 @@ class LiquidSnapshot:
     excluded: tuple[ExcludedFarm, ...] = ()
     # Farms confirmed to be empty or usable by redemptions at this block.
     reachable: tuple[str, ...] = ()
+    # Farms in liquidity_usd that redemptions may not be able to use, because the
+    # farm list or the farm's pause could not be read. They make it an upper bound.
+    unconfirmed: tuple[str, ...] = ()
 
     @property
     def coverage(self) -> Decimal | None:
@@ -160,6 +163,7 @@ def fetch_liquid_snapshot(client: Web3Client, block_number: int, path: Redemptio
     liquidity = Decimal(0)
     unpriced: list[str] = []
     excluded: list[ExcludedFarm] = []
+    unconfirmed: list[str] = []
     unreadable = [farm for farm, raw in raw_liquidity.items() if raw is None and farm in counted]
     # A farm counted without a readable list or pause is not known to be usable.
     usable = set(path.farms or ()) - set(path.unknown_farms)
@@ -193,6 +197,8 @@ def fetch_liquid_snapshot(client: Web3Client, block_number: int, path: Redemptio
                 amount = token_amount(int(raw), int(places))
                 if farm in counted:
                     liquidity += amount
+                    if farm not in usable:
+                        unconfirmed.append(farm)
                 else:
                     excluded.append(ExcludedFarm(farm, amount, farm in path.paused_farms))
 
@@ -205,6 +211,7 @@ def fetch_liquid_snapshot(client: Web3Client, block_number: int, path: Redemptio
         unreadable=tuple(unreadable),
         excluded=tuple(excluded),
         reachable=tuple(reachable),
+        unconfirmed=tuple(unconfirmed),
     )
 
 
@@ -234,7 +241,7 @@ def _coverage_message(snapshot: LiquidSnapshot, coverage: Decimal) -> str:
         f"Free iUSD: {usd(snapshot.free_supply_usd)}\n"
         f"TVL: {usd(snapshot.tvl_usd)}\n"
         f"Block: {snapshot.block_number}\n"
-        f"Farms: {address_link(FARM_REGISTRY)}" + _uncounted_lines(snapshot)
+        f"Farms: {address_link(FARM_REGISTRY)}" + _farm_notes(snapshot)
     )
 
 
@@ -248,17 +255,20 @@ def _critical_message(snapshot: LiquidSnapshot, coverage: Decimal) -> str:
         f"TVL: {usd(snapshot.tvl_usd)}\n"
         f"Block: {snapshot.block_number}\n"
         f"Farms: {address_link(FARM_REGISTRY)}"
-        + _uncounted_lines(snapshot)
+        + _farm_notes(snapshot)
         + f"\n\nThis is the collapse line. It replaces the {COVERAGE_MIN:.0%} coverage alert while it lasts."
     )
 
 
-def _uncounted_lines(snapshot: LiquidSnapshot) -> str:
-    """Name the farms left out of the liquidity figure, or return an empty string."""
+def _farm_notes(snapshot: LiquidSnapshot) -> str:
+    """Name the farms left out of the liquidity figure, or counted without confirmation."""
     lines = ""
     if snapshot.unreadable:
         names = ", ".join(address_link(farm) for farm in snapshot.unreadable)
         lines += f"\nFarms counted as zero because liquidity() reverted: {names}"
+    if snapshot.unconfirmed:
+        names = ", ".join(address_link(farm) for farm in snapshot.unconfirmed)
+        lines += f"\nCounted, but redemptions may not reach them: {names}"
     if snapshot.excluded:
         lines += "\nNot usable by redemptions:\n" + "\n".join(f"- {item.description}" for item in snapshot.excluded)
     return lines
@@ -327,7 +337,8 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
     HIGH repeats every 24 hours and CRITICAL every 6, without dispatching. An
     unpriced farm makes the liquidity figure a lower bound, so a low reading is not
     dispatched and does not latch; a healthy lower bound still clears an open
-    coverage breach.
+    coverage breach. An unconfirmed farm makes it an upper bound, so a low reading
+    alerts as usual and a healthy one leaves every open breach as it is.
 
     Args:
         snapshot: Liquidity, free supply, and TVL from one block.
@@ -336,18 +347,22 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
     if now is None:
         now = int(datetime.now(UTC).timestamp())
 
+    overstated = bool(snapshot.unconfirmed)
     coverage = snapshot.coverage
     if coverage is None:
         send_error_message(
             "Infinifi free iUSD supply is zero; liquid coverage check skipped",
             PROTOCOL,
         )
-    elif snapshot.unpriced and coverage >= COVERAGE_MIN:
+    elif snapshot.unpriced and coverage >= COVERAGE_MIN and not overstated:
         # Excluded liquidity can only raise coverage, so this lower bound is healthy.
         write_last_value_with_timestamp_to_file(cache_filename, _COVERAGE_KEY, 0)
         _clear_dispatch_id(_COVERAGE_DISPATCH_KEY)
-    elif snapshot.unpriced:
-        logger.warning("Liquid coverage left unchanged; unpriced farms: %s", "; ".join(snapshot.unpriced))
+    elif snapshot.unpriced or (overstated and coverage >= COVERAGE_MIN):
+        logger.warning(
+            "Liquid coverage left unchanged; unpriced or unconfirmed farms: %s",
+            "; ".join(snapshot.unpriced + snapshot.unconfirmed),
+        )
         _refresh_stored(_COVERAGE_KEY)
         _refresh_stored(_CRITICAL_KEY)
     else:
@@ -377,7 +392,10 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
                 breached,
                 Alert(AlertSeverity.HIGH, _coverage_message(snapshot, coverage), PROTOCOL),
             )
-            _raise_latched(_CRITICAL_KEY, _CRITICAL_DISPATCH_KEY, False)
+            if overstated:
+                _refresh_stored(_CRITICAL_KEY)
+            else:
+                _raise_latched(_CRITICAL_KEY, _CRITICAL_DISPATCH_KEY, False)
 
     if snapshot.unpriced:
         return
@@ -386,6 +404,8 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
     since = int(get_last_value_for_key_from_file(cache_filename, _TVL_SINCE_KEY) or 0)
     last_seen = int(get_last_value_for_key_from_file(cache_filename, _TVL_SEEN_KEY) or 0)
     alerted = int(get_last_value_for_key_from_file(cache_filename, _TVL_BREACH_KEY) or 0)
+    if not below_tvl and overstated:
+        return
     if not below_tvl:
         write_last_value_with_timestamp_to_file(cache_filename, _TVL_SINCE_KEY, 0)
         write_last_value_with_timestamp_to_file(cache_filename, _TVL_SEEN_KEY, 0)
