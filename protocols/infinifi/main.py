@@ -5,6 +5,7 @@ from uuid import uuid4
 from web3 import Web3
 
 from protocols.infinifi.liquidity import check_liquid_coverage, fetch_liquid_snapshot
+from protocols.infinifi.redemption_path import check_excluded_farms, check_redemption_path, fetch_redemption_path
 from protocols.infinifi.redemptions import check_redemption_queue, fetch_redemption_queue
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity, send_alert
@@ -262,11 +263,15 @@ def main():
         write_last_value_with_timestamp_to_file(cache_filename, cache_key_large_mints, iusd_supply_raw)
 
         # Alert 1: withdrawable liquidity, not the API's booked liquid figure.
-        # The API counts farms whose liquidity() is zero. Redemption pressure uses the
+        # The API counts farms whose liquidity() is zero. Only farms the redemption
+        # hook can use are summed. Redemption pressure uses the
         # same on-chain sum so the ratio is not diluted by that book value.
         onchain_liquidity: Decimal | None = None
         try:
-            snapshot = fetch_liquid_snapshot(client, supply_block_number)
+            path = fetch_redemption_path(client, supply_block_number)
+            check_redemption_path(path, supply_block_number)
+            snapshot = fetch_liquid_snapshot(client, supply_block_number, path)
+            check_excluded_farms(snapshot.excluded, supply_block_number)
             if snapshot.unpriced:
                 send_error_message(
                     "Infinifi liquid snapshot excluded farms with an unknown asset: "
@@ -297,7 +302,7 @@ def main():
             logger.error("Liquid snapshot failed: %s", error)
             send_error_message(
                 f"Infinifi liquid snapshot failed at block {supply_block_number}; "
-                f"coverage and redemption checks skipped: {error}",
+                f"redemption path, coverage, and redemption pressure checks may be incomplete: {error}",
                 PROTOCOL,
             )
 
@@ -381,7 +386,7 @@ def main():
             else:
                 clear_breach_state(cache_key_redemption)
 
-        # Alert 6: Farm allocation ratio changed by more than 10% since last run.
+        # Alert 6: Farm allocation ratio changed by more than FARM_RATIO_CHANGE_ALERT_THRESHOLD since last run.
         # ratio = farm assets / total TVL
         if total_backing > 0 and farms:
             moved_farms = []
@@ -442,7 +447,8 @@ def main():
                     Alert(
                         AlertSeverity.LOW,
                         "*Infinifi Farm Allocation Shift Alert*\n\n"
-                        "Farm allocation ratio changed by more than 10% vs previous run:\n" + "\n".join(moved_lines),
+                        f"Farm allocation ratio changed by more than {FARM_RATIO_CHANGE_ALERT_THRESHOLD:.0%} "
+                        "vs previous run:\n" + "\n".join(moved_lines),
                         PROTOCOL,
                     )
                 )
@@ -458,7 +464,8 @@ def main():
                     Alert(
                         AlertSeverity.LOW,
                         "*Infinifi Farm Activation Alert*\n\n"
-                        "Farms previously at 0 ratio are now above 5% of TVL:\n" + "\n".join(activated_lines),
+                        f"Farms previously at 0 ratio are now above {FARM_RATIO_ACTIVATION_ALERT_THRESHOLD:.0%} "
+                        "of TVL:\n" + "\n".join(activated_lines),
                         PROTOCOL,
                     )
                 )

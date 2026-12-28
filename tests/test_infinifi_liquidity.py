@@ -4,14 +4,16 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from protocols.infinifi import liquidity, redemptions
+from protocols.infinifi import liquidity, redemption_path, redemptions
 from protocols.infinifi import main as infinifi
 from protocols.infinifi.liquidity import LiquidSnapshot, check_liquid_coverage
+from protocols.infinifi.redemption_path import RedemptionPath
 from tests.infinifi_fakes import use_batches
 from utils.alert import AlertSeverity
 from utils.cache import HOURLY_CACHE_STALE_AFTER_SECONDS
 
 DAY = 24 * 60 * 60
+HEALTHY_PATH = RedemptionPath(hook="0xhook", rebalancer="0xrebalancer", farms=())
 
 
 def _snapshot(
@@ -37,7 +39,7 @@ def reserve_state(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     def write(_filename: str, key: str, value: object) -> None:
         state["values"][key] = value
 
-    for module in (infinifi, liquidity, redemptions):
+    for module in (infinifi, liquidity, redemption_path, redemptions):
         monkeypatch.setattr(module, "get_fresh_last_value_for_key_from_file", fresh, raising=False)
         monkeypatch.setattr(module, "get_last_value_for_key_from_file", last, raising=False)
         monkeypatch.setattr(module, "write_last_value_with_timestamp_to_file", write, raising=False)
@@ -54,6 +56,8 @@ def run_main(
     onchain_assets: Any = 100_000_000 * 10**18,
     snapshot: LiquidSnapshot | Exception | None = None,
     queue: redemptions.RedemptionQueue | Exception | None = None,
+    path: RedemptionPath = HEALTHY_PATH,
+    farms: list[dict[str, Any]] | None = None,
 ) -> MagicMock:
     client = MagicMock()
     client.eth.block_number = 23_456_789
@@ -67,17 +71,18 @@ def run_main(
     monkeypatch.setattr(
         infinifi,
         "fetch_api_data",
-        lambda: {"code": "OK", "data": {"stats": {"asset": asset_stats}}},
+        lambda: {"code": "OK", "data": {"stats": {"asset": asset_stats}, "farms": farms or []}},
     )
+    monkeypatch.setattr(infinifi, "fetch_redemption_path", lambda _client, _block: path)
     if isinstance(snapshot, Exception):
 
-        def fail(_client: object, _block: int) -> LiquidSnapshot:
+        def fail(_client: object, _block: int, _path: object) -> LiquidSnapshot:
             raise snapshot
 
         monkeypatch.setattr(infinifi, "fetch_liquid_snapshot", fail)
     else:
         chosen = snapshot or _snapshot("20000000", "80000000", "100000000", 23_456_789)
-        monkeypatch.setattr(infinifi, "fetch_liquid_snapshot", lambda _client, _block: chosen)
+        monkeypatch.setattr(infinifi, "fetch_liquid_snapshot", lambda _client, _block, _path: chosen)
     fetch_queue = MagicMock(return_value=queue or redemptions.RedemptionQueue(0, 0, 0, 6, 0))
     if isinstance(queue, Exception):
         fetch_queue.side_effect = queue
@@ -273,7 +278,7 @@ def test_unpriced_farm_keeps_known_liquidity_and_does_not_dispatch(
     client = MagicMock()
     client.get_contract.side_effect = contract
     use_batches(client)
-    snapshot = liquidity.fetch_liquid_snapshot(client, 10)
+    snapshot = liquidity.fetch_liquid_snapshot(client, 10, RedemptionPath())
 
     assert snapshot.liquidity_usd == Decimal(1_000_000)
     assert snapshot.unpriced == (f"stcUSD farm {other_farm} asset {stc}",)
@@ -423,3 +428,31 @@ def test_infinifi_backing_skipped_when_accounting_read_fails(
     assert reserve_state["alerts"] == []
     assert any("totalAssetsValue() failed at block 23456789" in error for error in reserve_state["errors"])
     assert f"{infinifi.PROTOCOL}_backing_per_iusd_breach" not in reserve_state["values"]
+
+
+def test_main_checks_coverage_after_a_redemption_pause(
+    monkeypatch: pytest.MonkeyPatch, reserve_state: dict[str, Any]
+) -> None:
+    paused = RedemptionPath(hook="0xhook", rebalancer="0xrebalancer", farms=(), hook_paused=True)
+    run_main(monkeypatch, {}, snapshot=_snapshot("2000000"), path=paused)
+
+    assert reserve_state["errors"] == []
+    pause, coverage = reserve_state["alerts"]
+    assert "Redemptions Impaired" in pause.message and pause.dispatch is False
+    assert "below 8%" in coverage.message and coverage.dispatch is True
+
+
+def test_allocation_alerts_state_the_configured_thresholds(
+    monkeypatch: pytest.MonkeyPatch, reserve_state: dict[str, Any]
+) -> None:
+    monkeypatch.setattr(infinifi, "cache_key_is_stale", lambda *_args: False)
+    reserve_state["values"][f"{infinifi.PROTOCOL}_farm_ratio_0xa"] = 0.10
+    farms = [
+        {"address": "0xa", "label": "Moved", "assetsNormalized": 14_000_000},
+        {"address": "0xb", "label": "New", "assetsNormalized": 4_000_000},
+    ]
+    run_main(monkeypatch, {"totalTVLAssetNormalized": 100_000_000}, farms=farms)
+
+    shift, activation = reserve_state["alerts"]
+    assert "changed by more than 30% vs previous run:\n- Moved: 10.00% -> 14.00%" in shift.message
+    assert "are now above 3% of TVL:\n- New: 4.00%" in activation.message

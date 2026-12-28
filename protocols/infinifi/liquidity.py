@@ -1,8 +1,10 @@
 """Withdrawable InfiniFi liquidity, read from liquid farms rather than the API.
 
-``FarmRegistry.getTypeFarms(1)`` lists the instant-withdrawal farms. Summing
-``liquidity()`` excludes positions the API still books as liquid, such as a
-Morpho vault whose ``liquidity()`` is zero. Coverage is that sum divided by
+The sum covers the farms a redemption draws on: the redemption hook's list, less
+any that are paused. Summing ``liquidity()`` excludes positions the API still
+books as liquid, such as a Morpho vault whose ``liquidity()`` is zero. A farm in
+``FarmRegistry.getTypeFarms(1)`` that redemptions cannot use is reported apart.
+Coverage is that sum divided by
 iUSD that is neither locked nor unwinding: the iUSD that can actually ask to
 be redeemed. A second line watches liquidity staying under 5% of on-chain TVL
 for seven days, which is the reassessment trigger from the December 2026
@@ -29,6 +31,7 @@ from protocols.infinifi.common import (
     usd,
     view,
 )
+from protocols.infinifi.redemption_path import ExcludedFarm, RedemptionPath
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.alert_reminder import mark_alert_sent, remind_if_due
 from utils.cache import (
@@ -84,6 +87,8 @@ class LiquidSnapshot:
     unpriced: tuple[str, ...] = ()
     # Farms whose liquidity() reverted. Counted as zero and named in the alert.
     unreadable: tuple[str, ...] = ()
+    # Farms with liquidity that redemptions cannot use. Not part of liquidity_usd.
+    excluded: tuple[ExcludedFarm, ...] = ()
 
     @property
     def coverage(self) -> Decimal | None:
@@ -117,12 +122,14 @@ def _liquidity_by_farm(
     return found
 
 
-def fetch_liquid_snapshot(client: Web3Client, block_number: int) -> LiquidSnapshot:
-    """Sum liquid-farm ``liquidity()`` and read free iUSD and TVL at one block.
+def fetch_liquid_snapshot(client: Web3Client, block_number: int, path: RedemptionPath) -> LiquidSnapshot:
+    """Sum the ``liquidity()`` redemptions can use and read free iUSD and TVL at one block.
 
     Args:
         client: Ethereum RPC client.
         block_number: Block used for every read.
+        path: Farms redemptions draw on, read at the same block. Without a readable
+            list, every registered liquid farm is counted.
 
     Returns:
         Liquidity, free iUSD supply, and accounting TVL in dollars. Farms whose
@@ -144,12 +151,14 @@ def fetch_liquid_snapshot(client: Web3Client, block_number: int) -> LiquidSnapsh
         ],
         block_number,
     )
-    farms = list(raw_farms)
+    counted = set(raw_farms if path.farms is None else path.farms)
+    farms = list(dict.fromkeys([*(path.farms or ()), *path.paused_farms, *raw_farms]))
     contracts = [client.get_contract(farm, _FARM_ABI) for farm in farms]
     raw_liquidity = _liquidity_by_farm(client, farms, contracts, block_number)
     liquidity = Decimal(0)
     unpriced: list[str] = []
-    unreadable = [farm for farm, raw in raw_liquidity.items() if raw is None]
+    excluded: list[ExcludedFarm] = []
+    unreadable = [farm for farm, raw in raw_liquidity.items() if raw is None and farm in counted]
     readable = [
         (farm, contract, raw)
         for farm, contract, raw in (
@@ -169,14 +178,18 @@ def fetch_liquid_snapshot(client: Web3Client, block_number: int) -> LiquidSnapsh
             if str(symbol) in USD_STABLE_SYMBOLS
         ]
         for (farm, _contract, raw), asset, symbol in zip(readable, assets, symbols, strict=True):
-            if str(symbol) not in USD_STABLE_SYMBOLS:
+            if str(symbol) not in USD_STABLE_SYMBOLS and farm in counted:
                 unpriced.append(f"{symbol} farm {farm} asset {asset}")
         if priced:
             decimals = batch_call(
                 client, [token.functions.decimals() for _farm, _raw, _asset, token in priced], block_number
             )
-            for (_farm, raw, _asset, _token), places in zip(priced, decimals, strict=True):
-                liquidity += token_amount(int(raw), int(places))
+            for (farm, raw, _asset, _token), places in zip(priced, decimals, strict=True):
+                amount = token_amount(int(raw), int(places))
+                if farm in counted:
+                    liquidity += amount
+                else:
+                    excluded.append(ExcludedFarm(farm, amount, farm in path.paused_farms))
 
     return LiquidSnapshot(
         liquidity_usd=liquidity,
@@ -185,6 +198,7 @@ def fetch_liquid_snapshot(client: Web3Client, block_number: int) -> LiquidSnapsh
         block_number=block_number,
         unpriced=tuple(unpriced),
         unreadable=tuple(unreadable),
+        excluded=tuple(excluded),
     )
 
 
@@ -214,7 +228,7 @@ def _coverage_message(snapshot: LiquidSnapshot, coverage: Decimal) -> str:
         f"Free iUSD: {usd(snapshot.free_supply_usd)}\n"
         f"TVL: {usd(snapshot.tvl_usd)}\n"
         f"Block: {snapshot.block_number}\n"
-        f"Farms: {address_link(FARM_REGISTRY)}" + _unreadable_line(snapshot)
+        f"Farms: {address_link(FARM_REGISTRY)}" + _uncounted_lines(snapshot)
     )
 
 
@@ -228,16 +242,20 @@ def _critical_message(snapshot: LiquidSnapshot, coverage: Decimal) -> str:
         f"TVL: {usd(snapshot.tvl_usd)}\n"
         f"Block: {snapshot.block_number}\n"
         f"Farms: {address_link(FARM_REGISTRY)}"
-        + _unreadable_line(snapshot)
+        + _uncounted_lines(snapshot)
         + f"\n\nThis is the collapse line. It replaces the {COVERAGE_MIN:.0%} coverage alert while it lasts."
     )
 
 
-def _unreadable_line(snapshot: LiquidSnapshot) -> str:
-    if not snapshot.unreadable:
-        return ""
-    names = ", ".join(address_link(farm) for farm in snapshot.unreadable)
-    return f"\nFarms counted as zero because liquidity() reverted: {names}"
+def _uncounted_lines(snapshot: LiquidSnapshot) -> str:
+    """Name the farms left out of the liquidity figure, or return an empty string."""
+    lines = ""
+    if snapshot.unreadable:
+        names = ", ".join(address_link(farm) for farm in snapshot.unreadable)
+        lines += f"\nFarms counted as zero because liquidity() reverted: {names}"
+    if snapshot.excluded:
+        lines += "\nNot usable by redemptions:\n" + "\n".join(f"- {item.description}" for item in snapshot.excluded)
+    return lines
 
 
 def _tvl_message(snapshot: LiquidSnapshot, since: int) -> str:
