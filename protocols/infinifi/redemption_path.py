@@ -21,6 +21,7 @@ from utils.cache import (
 from utils.formatting import address_link
 from utils.logger import get_logger
 from utils.multicall import Call, aggregate3
+from utils.telegram import send_error_message
 from utils.web3_wrapper import Web3Client
 
 PROTOCOL = "infinifi"
@@ -45,13 +46,18 @@ class RedemptionPath:
     controller_paused: bool = False
     # None when the controller has no hook.
     hook: str | None = None
-    hook_paused: bool = False
+    # A pause is None when its getter could not be read.
+    hook_paused: bool | None = False
     rebalancer: str | None = None
-    rebalancer_paused: bool = False
+    rebalancer_paused: bool | None = False
     # Registered, unpaused farms on the hook's list. None when there is no list to read.
     farms: tuple[str, ...] | None = None
     # Registered farms on the list that are paused. The hook skips them.
     paused_farms: tuple[str, ...] = ()
+    # Members of farms whose pause could not be read.
+    unknown_farms: tuple[str, ...] = ()
+    # Contract and getter of every failed read, for the errors channel.
+    unreadable: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -78,10 +84,13 @@ def fetch_redemption_path(client: Web3Client, block_number: int) -> RedemptionPa
 
     Returns:
         The redemption path. ``farms`` is None when the controller has no hook, or
-        when the hook's list is empty or does not have the expected getters.
+        when the hook's list is empty or does not have the expected getters. A
+        failed getter on the hook or behind it is named in ``unreadable`` and does
+        not stop the other reads. A registered farm whose pause cannot be read
+        stays in ``farms``.
 
     Raises:
-        MulticallError: A pause or registry read reverted.
+        MulticallError: A RedeemController or FarmRegistry read reverted.
         ValueError: The hook lists more farms than this check reads.
     """
     controller = client.get_contract(REDEEM_CONTROLLER, _CONTROLLER_ABI)
@@ -107,30 +116,46 @@ def fetch_redemption_path(client: Web3Client, block_number: int) -> RedemptionPa
 
     registry = client.get_contract(FARM_REGISTRY, _REGISTRY_ABI)
     calls = [Call(registry, "isFarm", (farm,)) for farm in listed]
-    calls += [Call(client.get_contract(farm, [_PAUSED]), "paused") for farm in listed]
-    if rebalancer:
-        calls.append(Call(client.get_contract(rebalancer, [_PAUSED]), "paused"))
+    # The hook never calls paused() on an unregistered entry, which may have no code.
+    pausable = [*listed, rebalancer] if rebalancer else listed
+    calls += [Call(client.get_contract(address, [_PAUSED]), "paused", allow_failure=True) for address in pausable]
     flags = aggregate3(client, calls, block_number)
-    registered, paused = flags[: len(listed)], flags[len(listed) : 2 * len(listed)]
-    states = [(farm, stopped) for farm, known, stopped in zip(listed, registered, paused, strict=True) if known]
+    registered, paused = flags[: len(listed)], dict(zip(pausable, flags[len(listed) :], strict=True))
+    states = [(farm, paused[farm]) for farm, known in zip(listed, registered, strict=True) if known]
+    rebalancer_paused = paused[rebalancer] if rebalancer else None
+
+    unknown_farms = tuple(farm for farm, stopped in states if stopped is None)
+    unreadable = [f"{farm} paused()" for farm in unknown_farms]
+    if hook_paused is None:
+        unreadable.append(f"{hook} paused()")
+    if not rebalancer:
+        unreadable.append(f"{hook} manualRebalancer()")
+    elif rebalancer_paused is None:
+        unreadable.append(f"{rebalancer} paused()")
     return RedemptionPath(
         controller_paused=controller_paused,
         hook=hook,
-        hook_paused=bool(hook_paused),
+        hook_paused=hook_paused,
         rebalancer=rebalancer,
-        rebalancer_paused=bool(rebalancer and flags[-1]),
+        rebalancer_paused=rebalancer_paused,
         farms=tuple(farm for farm, stopped in states if not stopped) if listed else None,
         paused_farms=tuple(farm for farm, stopped in states if stopped),
+        unknown_farms=unknown_farms,
+        unreadable=tuple(unreadable),
     )
 
 
-def _alert_while(key: str, breached: bool, alert: Alert) -> None:
+def _alert_while(key: str, breached: bool | None, alert: Alert) -> None:
     """Alert once per breach and remind while it lasts.
 
+    An unknown state (None) sends nothing and keeps an open breach from expiring.
     A failed send is logged and retried on the next run. It must not stop the
     coverage check that follows.
     """
     last = int(get_fresh_last_value_for_key_from_file(cache_filename, key, HOURLY_CACHE_STALE_AFTER_SECONDS))
+    if breached is None:
+        write_last_value_with_timestamp_to_file(cache_filename, key, last)
+        return
     if breached and last == 0:
         try:
             delivered = send_alert(alert)
@@ -149,7 +174,8 @@ def check_redemption_path(path: RedemptionPath, block_number: int) -> None:
     """Alert HIGH while a pause or a missing farm list stops redemptions reaching the farms.
 
     These alerts do not emergency-dispatch, and they do not change the coverage
-    figure: a pause alone should not trigger a cap reduction.
+    figure: a pause alone should not trigger a cap reduction. A pause that cannot
+    be read goes to the errors channel and leaves its alert state unchanged.
 
     Args:
         path: The redemption path from one block.
@@ -190,15 +216,30 @@ def check_redemption_path(path: RedemptionPath, block_number: int) -> None:
         _alert_while(
             f"{PROTOCOL}_redemption_{name}", breached, Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False)
         )
+    if path.unreadable:
+        send_error_message(
+            f"Infinifi redemption path reads failed at block {block_number}, alert state left unchanged: "
+            + "; ".join(path.unreadable),
+            PROTOCOL,
+        )
 
 
-def check_excluded_farms(excluded: tuple[ExcludedFarm, ...], block_number: int) -> None:
-    """Alert MEDIUM, once per farm, when redemptions cannot reach its liquidity.
+def _excluded_key(farm: str) -> str:
+    return f"{PROTOCOL}_redemption_excluded_{farm.lower()}"
+
+
+def check_excluded_farms(excluded: tuple[ExcludedFarm, ...], reachable: tuple[str, ...], block_number: int) -> None:
+    """Alert MEDIUM, once per breach, when redemptions cannot reach a farm's liquidity.
+
+    MEDIUM alerts have no reminders, so a farm that recovers re-arms at once.
 
     Args:
         excluded: Farms left out of withdrawable liquidity.
+        reachable: Farms confirmed to be usable or empty.
         block_number: Block the farms were read at.
     """
+    for farm in reachable:
+        write_last_value_with_timestamp_to_file(cache_filename, _excluded_key(farm), 0)
     for item in excluded:
         message = (
             "⚠️ *Infinifi Farm Not Usable by Redemptions*\n\n"
@@ -207,7 +248,7 @@ def check_excluded_farms(excluded: tuple[ExcludedFarm, ...], block_number: int) 
             f"Block: {block_number}"
         )
         _alert_while(
-            f"{PROTOCOL}_redemption_excluded_{item.farm.lower()}",
+            _excluded_key(item.farm),
             item.liquidity_usd >= EXCLUDED_LIQUIDITY_MIN_USD,
             Alert(AlertSeverity.MEDIUM, message, PROTOCOL, dispatch=False),
         )

@@ -89,6 +89,8 @@ class LiquidSnapshot:
     unreadable: tuple[str, ...] = ()
     # Farms with liquidity that redemptions cannot use. Not part of liquidity_usd.
     excluded: tuple[ExcludedFarm, ...] = ()
+    # Farms confirmed to be empty or usable by redemptions at this block.
+    reachable: tuple[str, ...] = ()
 
     @property
     def coverage(self) -> Decimal | None:
@@ -159,6 +161,9 @@ def fetch_liquid_snapshot(client: Web3Client, block_number: int, path: Redemptio
     unpriced: list[str] = []
     excluded: list[ExcludedFarm] = []
     unreadable = [farm for farm, raw in raw_liquidity.items() if raw is None and farm in counted]
+    # A farm counted without a readable list or pause is not known to be usable.
+    usable = set(path.farms or ()) - set(path.unknown_farms)
+    reachable = [farm for farm, raw in raw_liquidity.items() if raw == 0 or (raw is not None and farm in usable)]
     readable = [
         (farm, contract, raw)
         for farm, contract, raw in (
@@ -199,6 +204,7 @@ def fetch_liquid_snapshot(client: Web3Client, block_number: int, path: Redemptio
         unpriced=tuple(unpriced),
         unreadable=tuple(unreadable),
         excluded=tuple(excluded),
+        reachable=tuple(reachable),
     )
 
 

@@ -271,7 +271,7 @@ def main():
             path = fetch_redemption_path(client, supply_block_number)
             check_redemption_path(path, supply_block_number)
             snapshot = fetch_liquid_snapshot(client, supply_block_number, path)
-            check_excluded_farms(snapshot.excluded, supply_block_number)
+            check_excluded_farms(snapshot.excluded, snapshot.reachable, supply_block_number)
             if snapshot.unpriced:
                 send_error_message(
                     "Infinifi liquid snapshot excluded farms with an unknown asset: "

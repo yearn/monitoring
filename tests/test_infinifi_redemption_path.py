@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from web3.exceptions import ContractLogicError
 
 from protocols.infinifi import liquidity, redemption_path
 from protocols.infinifi import main as infinifi
@@ -33,6 +34,13 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> list[Alert]:
     for module in (redemption_path, liquidity, infinifi):
         monkeypatch.setattr(module, "send_alert", lambda alert: alerts.append(alert) or True)
     return alerts
+
+
+@pytest.fixture
+def errors(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    messages: list[str] = []
+    monkeypatch.setattr(redemption_path, "send_error_message", lambda text, _protocol: messages.append(text))
+    return messages
 
 
 def _reads(farms: Sequence[str] = (MINT, SPARK, CAP), **changes: object) -> Reads:
@@ -81,6 +89,57 @@ def test_paused_and_deregistered_farms_are_not_usable(monkeypatch: pytest.Monkey
 
     assert path.farms == (SPARK,)
     assert path.paused_farms == (CAP,)
+
+
+def test_unregistered_entry_without_a_pause_getter_is_skipped(
+    monkeypatch: pytest.MonkeyPatch, sent: list[Alert]
+) -> None:
+    reads = _reads(controller_paused=True, cap_paused=None) | {(FARM_REGISTRY, f"isFarm{CAP}"): False}
+    path = _fetch(monkeypatch, reads)
+
+    assert path.farms == (MINT, SPARK)
+    assert path.unreadable == ()
+    redemption_path.check_redemption_path(path, BLOCK)
+    assert len(sent) == 1 and "The RedeemController is paused" in sent[0].message
+
+
+def test_registered_farm_without_a_pause_getter_is_reported_and_still_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _fetch(monkeypatch, _reads(cap_paused=None))
+    assert path.farms == (MINT, SPARK, CAP)
+    assert path.unknown_farms == (CAP,)
+    assert path.unreadable == (f"{CAP} paused()",)
+
+
+@pytest.mark.parametrize(
+    ("changes", "paused", "unreadable"),
+    [
+        ({"hook_paused": None}, {"hook_paused": True}, f"{HOOK} paused()"),
+        ({"hook_manualRebalancer": None}, {"rebalancer_paused": True}, f"{HOOK} manualRebalancer()"),
+        ({"rebalancer_paused": None}, {"rebalancer_paused": True}, f"{REBALANCER} paused()"),
+    ],
+)
+def test_unreadable_getter_is_reported_and_keeps_the_open_alert(
+    monkeypatch: pytest.MonkeyPatch,
+    sent: list[Alert],
+    errors: list[str],
+    changes: dict[str, object],
+    paused: dict[str, object],
+    unreadable: str,
+) -> None:
+    for state in (paused, changes, paused):
+        path = _fetch(monkeypatch, _reads((MINT, SPARK, CAP), **state))
+        assert path.farms == (MINT, SPARK, CAP)
+        redemption_path.check_redemption_path(path, BLOCK)
+
+    assert len(sent) == 1  # the blind run neither cleared nor repeated the alert
+    assert len(errors) == 1 and unreadable in errors[0]
+
+
+def test_unreadable_getter_does_not_open_an_alert(
+    monkeypatch: pytest.MonkeyPatch, sent: list[Alert], errors: list[str]
+) -> None:
+    redemption_path.check_redemption_path(_fetch(monkeypatch, _reads(hook_paused=None)), BLOCK)
+    assert sent == [] and len(errors) == 1
 
 
 def test_all_listed_farms_paused_is_not_an_unreadable_list(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -139,16 +198,16 @@ def test_undelivered_pause_alert_is_retried(monkeypatch: pytest.MonkeyPatch, fir
     assert send.call_count == 2
 
 
-def _snapshot(path: RedemptionPath) -> liquidity.LiquidSnapshot:
+def _snapshot(path: RedemptionPath, cap: object = 3_000_000 * 10**6) -> liquidity.LiquidSnapshot:
     """Spark $4M and Cap $3M are registered as liquid; the Mint Controller holds $1M."""
-    farms = {MINT: 1_000_000, SPARK: 4_000_000, CAP: 3_000_000}
+    farms = {MINT: 1_000_000 * 10**6, SPARK: 4_000_000 * 10**6, CAP: cap}
     client = contract_client(
         {
             FARM_REGISTRY: {"getTypeFarms": [SPARK, CAP]},
             IUSD: {"totalSupply": 50_000_000 * 10**18, "balanceOf": 0},
             ACCOUNTING: {"totalAssetsValue": 60_000_000 * 10**18},
             USDC: {"symbol": "USDC", "decimals": 6},
-            **{farm: {"liquidity": amount * 10**6, "assetToken": USDC} for farm, amount in farms.items()},
+            **{farm: {"liquidity": amount, "assetToken": USDC} for farm, amount in farms.items()},
         }
     )
     return liquidity.fetch_liquid_snapshot(client, BLOCK, path)
@@ -178,14 +237,39 @@ def test_unusable_farm_is_excluded_and_reported_once(
     assert snapshot.liquidity_usd == Decimal(5_000_000)
     assert snapshot.excluded == (ExcludedFarm(CAP, Decimal(3_000_000), paused),)
 
-    redemption_path.check_excluded_farms(snapshot.excluded, BLOCK)
-    redemption_path.check_excluded_farms(snapshot.excluded, BLOCK)
+    redemption_path.check_excluded_farms(snapshot.excluded, snapshot.reachable, BLOCK)
+    redemption_path.check_excluded_farms(snapshot.excluded, snapshot.reachable, BLOCK)
     assert [(alert.severity, alert.dispatch) for alert in sent] == [(AlertSeverity.MEDIUM, False)]
     assert CAP in sent[0].message and f"$3,000,000.00, {reason}" in sent[0].message
 
 
+UNLISTED = RedemptionPath(hook=HOOK, farms=(MINT, SPARK))
+
+
+@pytest.mark.parametrize(
+    ("between", "cap", "alerts"),
+    [
+        (HEALTHY, 3_000_000 * 10**6, 2),  # usable again
+        (UNLISTED, 0, 2),  # emptied
+        (UNLISTED, ContractLogicError("execution reverted"), 1),  # amount unknown
+        (
+            RedemptionPath(hook=HOOK, farms=(MINT, SPARK, CAP), unknown_farms=(CAP,)),
+            3_000_000 * 10**6,
+            1,
+        ),  # pause unknown
+        (RedemptionPath(hook=HOOK), 3_000_000 * 10**6, 1),  # list unreadable, so recovery is not confirmed
+    ],
+)
+def test_farm_alert_rearms_only_after_a_confirmed_recovery(
+    sent: list[Alert], between: RedemptionPath, cap: object, alerts: int
+) -> None:
+    for snapshot in (_snapshot(UNLISTED), _snapshot(between, cap), _snapshot(UNLISTED)):
+        redemption_path.check_excluded_farms(snapshot.excluded, snapshot.reachable, BLOCK)
+    assert len(sent) == alerts
+
+
 def test_dust_in_an_excluded_farm_is_quiet(sent: list[Alert]) -> None:
-    redemption_path.check_excluded_farms((ExcludedFarm(CAP, Decimal(9_999), False),), BLOCK)
+    redemption_path.check_excluded_farms((ExcludedFarm(CAP, Decimal(9_999), False),), (), BLOCK)
     assert sent == []
 
 

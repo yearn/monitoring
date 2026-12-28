@@ -233,12 +233,15 @@ Holders of `FARM_SWAP_CALLER` can change that list, and it is not the registry's
 - **Withdrawable liquidity** sums `liquidity()` over the registered, unpaused farms on the hook's
   list. It feeds the 8% and 3% coverage lines, the 5% of TVL line, and redemption pressure. A paused
   farm counts as zero because `withdraw` reverts for every caller.
-- **Excluded farm**: MEDIUM alert, once per farm, when a paused farm or a liquid farm missing from the
-  list reports at least $10k. The coverage alerts also name it.
+- **Excluded farm**: MEDIUM alert, once per breach, when a paused farm or a liquid farm missing from the
+  list reports at least $10k. It re-arms once a reading shows the farm usable or empty. The coverage
+  alerts also name it.
 - **Pauses**: HIGH alert, repeated every 24 hours, without emergency dispatch. A paused
   `RedeemController` blocks redemptions and claims. A paused `ManualRebalancer` makes redemptions that
   need farm liquidity revert. A paused or missing hook leaves only idle USDC, and the rest queues.
   Coverage keeps its value in these cases, so a pause alone does not zero Morpho caps.
+- **Unreadable pause**: reported on the errors channel. The alert state does not change, and coverage
+  still runs on the available farm list.
 - **No readable farm list**: HIGH alert. Coverage then counts every registered liquid farm.
 
 ## Governance Monitoring
