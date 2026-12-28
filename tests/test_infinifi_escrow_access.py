@@ -2,6 +2,7 @@ from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
+from eth_utils import to_checksum_address
 
 from protocols.infinifi import access, common, escrow
 from protocols.infinifi.access import role_hash, role_label, role_severity
@@ -15,6 +16,7 @@ from protocols.infinifi.escrow import (
 from protocols.infinifi.junior import EscrowBook
 from protocols.infinifi.live_risk import build_risk_alert
 from protocols.infinifi.redemptions import queue_message
+from tests.infinifi_fakes import contract_client
 from utils.alert import Alert, AlertSeverity
 
 ESCROW = "0x7912Eaff92B2f5Bc64Cdd21C76d79FFC12eA855E"
@@ -174,9 +176,89 @@ def test_escrow_check_without_funded_books_makes_no_calls() -> None:
     client.batch_requests.assert_not_called()
 
 
+def _gdadf_client(book: int, shares: int = 727_172 * 10**18, feed_age: int = 0) -> MagicMock:
+    """GDADF escrow at its 28 December 2026 holdings: mGLO plus 3F leveraged shares."""
+    check = escrow.ISSUER_CHECKS[0]
+    usdc = to_checksum_address("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48")
+    client = contract_client(
+        {
+            to_checksum_address(check.escrow): {"assetToken": usdc, "totalAssets": book},
+            usdc: {"decimals": 6},
+            to_checksum_address(check.token): {"decimals": 18, "balanceOf": 8_875_259 * 10**18},
+            to_checksum_address(check.feed): {
+                "latestRoundData": (8, 102_277_588, NOW - feed_age, NOW - feed_age, 8),
+                "decimals": 8,
+            },
+            check.position_managers[0]: {
+                "totalSupply": 1_100_627 * 10**18,
+                "totalAssets": 1_109_845 * 10**6,
+                "balanceOf": shares,
+            },
+        }
+    )
+    client.eth.get_block.return_value = {"timestamp": NOW}
+    return client
+
+
+def test_gdadf_counts_leveraged_shares_and_the_unadjusted_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[Alert] = []
+    monkeypatch.setattr(escrow, "ISSUER_CHECKS", escrow.ISSUER_CHECKS[:1])
+    monkeypatch.setattr(escrow, "send_alert", lambda alert: sent.append(alert) or True)
+
+    # $9.97M book against $9.08M of mGLO and $0.73M of leveraged shares: a 1.6% gap.
+    escrow.check_issuer_prices(_gdadf_client(9_967_985 * 10**6), 1)
+    assert sent == []
+
+    # The same book without the shares is 9.8% above the mGLO alone.
+    escrow.check_issuer_prices(_gdadf_client(9_967_985 * 10**6, shares=0), 1)
+    assert len(sent) == 1
+    assert "9.81% above" in sent[0].message
+
+
+def test_onre_is_valued_at_its_own_share_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    check = next(check for check in escrow.ISSUER_CHECKS if check.name == "OnRe Senior")
+    usdc = to_checksum_address("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48")
+    contracts: dict[str, dict[str, object]] = {
+        to_checksum_address(check.escrow): {"assetToken": usdc, "totalAssets": 5_018_162 * 10**6},
+        usdc: {"decimals": 6},
+        # msOnRe has 21 decimals and an 18-decimal share price.
+        to_checksum_address(check.token): {
+            "decimals": 21,
+            "balanceOf": 4_980_923 * 10**21,
+            "pricePerShare": 1_007_780_488_273_740_223,
+        },
+    }
+    sent: list[Alert] = []
+    monkeypatch.setattr(escrow, "ISSUER_CHECKS", (check,))
+    monkeypatch.setattr(escrow, "send_alert", lambda alert: sent.append(alert) or True)
+
+    escrow.check_issuer_prices(contract_client(contracts), 1)
+    assert sent == []
+
+    contracts[to_checksum_address(check.token)]["pricePerShare"] = 95 * 10**16
+    escrow.check_issuer_prices(contract_client(contracts), 1)
+    assert len(sent) == 1
+    assert "OnRe Senior" in sent[0].message
+    assert "6.05% above" in sent[0].message
+
+
+def test_position_manager_without_shares_is_worth_nothing() -> None:
+    manager = escrow.ISSUER_CHECKS[0].position_managers[0]
+    client = contract_client({manager: {"totalSupply": 0}})
+    assert escrow.position_manager_value(client, manager, ESCROW, 6, 1) == 0
+
+
+def test_stale_aggregator_price_is_rejected() -> None:
+    limit = escrow.AGGREGATOR_MAX_AGE_SECONDS
+    check = escrow.ISSUER_CHECKS[0]
+    assert escrow.feed_price(_gdadf_client(1, feed_age=limit), check, 1) == Decimal("1.02277588")
+    with pytest.raises(ValueError, match="GDADF feed .* is unusable"):
+        escrow.feed_price(_gdadf_client(1, feed_age=limit + 1), check, 1)
+
+
 def test_skipped_issuer_price_alert_is_sent_again(monkeypatch: pytest.MonkeyPatch) -> None:
     state: dict[str, object] = {}
-    monkeypatch.setattr(escrow, "ISSUER_CHECKS", escrow.ISSUER_CHECKS[:1])
+    monkeypatch.setattr(escrow, "ISSUER_CHECKS", escrow.ISSUER_CHECKS[1:2])
     monkeypatch.setattr(escrow, "price_gap", lambda *_: Decimal("0.5"))
     monkeypatch.setattr(escrow, "feed_price", lambda *_: Decimal(1))
     monkeypatch.setattr(escrow, "get_fresh_last_value_for_key_from_file", lambda _f, key, _age: state.get(key, 0))
