@@ -1,6 +1,7 @@
 """Behavior tests for Morpho v1/v2 market and liquidity monitoring."""
 
 import os
+import threading
 import unittest
 from collections.abc import Mapping
 from typing import Any
@@ -178,8 +179,12 @@ class TestMorphoV1Markets(MorphoApiTestCase):
         self.assertIn(f"no configuration for market {IDLE}", error)
 
     def test_rate_limit_stops_requests_and_fails_the_run(self) -> None:
-        self.api.routes[f"/v0/vaults-v1/1:{VAULT_A}"] = http_error(429, {"Retry-After": "60"})
-        messages, error = self._run(_config("A"), _config("B", VAULT_B))
+        # Vaults are read in parallel. With one request slot, the second read waits for the
+        # first 429 instead of already being in flight, whichever vault goes first.
+        for address in (VAULT_A, VAULT_B):
+            self.api.routes[f"/v0/vaults-v1/1:{address}"] = http_error(429, {"Retry-After": "60"})
+        with patch("protocols.morpho._read_api._request_slots", threading.BoundedSemaphore(1)):
+            messages, error = self._run(_config("A"), _config("B", VAULT_B))
         self.assertEqual(messages, [])
         self.assertEqual(len(self.api.requests), 1)
         self.assertIn("A on MAINNET: MorphoRateLimitError", error)
