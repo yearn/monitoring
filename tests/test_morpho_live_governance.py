@@ -526,6 +526,8 @@ def test_shadow_requests_are_delivered_in_order_and_failures_retried(tmp_path: P
         now=time.time,
     )
     other_vault = OTHER_VAULT
+    # Events from a second before the baseline are historical and never alert.
+    consumer.load_baseline()
     _observe(
         store,
         make_morpho_event(1, 10, ts=int(time.time())),
