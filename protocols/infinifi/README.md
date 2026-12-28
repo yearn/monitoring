@@ -197,9 +197,9 @@ price here, so the alerts could not tell a rebalance from a loss. Farm funding
 still shows up in the allocation-shift alert, and `setWhitelist` goes through the
 timelocks, which the timelock monitor reports when a call is scheduled. The gap
 is value leaving an escrow while its reported book stays the same. Only the
-issuer-price check below covers that, for GDADF, mF-ONE, and New Silver 2.
+issuer-price check below covers that, for GDADF, mF-ONE, New Silver 2, and OnRe Senior.
 
-`issuer_prices.py` runs daily. It values each escrow's position-token balance at the issuer feed and compares it with `totalAssets()`. GDADF alerts when the book is more than 5% above that value. mF-ONE and New Silver 2 alert when the two differ by more than 2% in either direction. HIGH, without emergency dispatch.
+`issuer_prices.py` runs daily. It values each escrow's position-token balance at the issuer feed and compares it with `totalAssets()`. GDADF holds mGLO, priced at Midas's unadjusted mGLO/USD feed, and shares of a 3F leveraged mGLO position (`0xA457aeAA567acf38Fe915E384Ae81bbBE38f78Bc`), valued at the position's collateral minus debt. GDADF alerts when the book is more than 5% above that value. Tokens sent to a redemption vault leave the balance before the USDC arrives, so a large pending redemption can alert until it settles. mF-ONE, New Silver 2, and OnRe Senior alert when the two differ by more than 2% in either direction. OnRe Senior uses msOnRe's own `pricePerShare()`, which is in MZUSD; the check takes MZUSD as $1 and does not detect it losing its peg. HIGH, without emergency dispatch. An escrow that cannot be valued is reported on the errors channel and keeps its alert state; the others are still checked.
 
 Before the live cutover, the hourly access job reads finalized events from Envio and decodes them from their receipts.
 After cutover, the Envio subscriber delivers access events at
