@@ -451,6 +451,21 @@ def test_healthy_upper_bound_keeps_open_breaches(reserve_state: dict[str, Any]) 
     assert reserve_state["values"] == open_state
 
 
+@pytest.mark.parametrize("amount", ["0", "20000000"])
+def test_unknown_farm_list_neither_opens_nor_clears_alerts(
+    monkeypatch: pytest.MonkeyPatch, reserve_state: dict[str, Any], amount: str
+) -> None:
+    pressure = f"{infinifi.PROTOCOL}_redemption_pressure_breach"
+    keys = (liquidity._COVERAGE_KEY, liquidity._CRITICAL_KEY, liquidity._TVL_BREACH_KEY, pressure)
+    queue = redemptions.RedemptionQueue(0, 0, 0, 6, 5_000_000 * 10**6)
+    snapshot = replace(_snapshot(amount), farms_known=False)
+    for stored in (0, 1):
+        reserve_state["values"].update(dict.fromkeys(keys, stored))
+        run_main(monkeypatch, {}, snapshot=snapshot, queue=queue)
+        assert [reserve_state["values"][key] for key in keys] == [stored] * 4
+    assert reserve_state["alerts"] == []
+
+
 def test_low_upper_bound_still_alerts_and_does_not_clear_critical(reserve_state: dict[str, Any]) -> None:
     reserve_state["values"][liquidity._CRITICAL_KEY] = 1
     check_liquid_coverage(_unconfirmed("2000000"))  # at most 4% of free iUSD

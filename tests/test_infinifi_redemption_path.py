@@ -223,7 +223,19 @@ def test_snapshot_counts_every_farm_on_the_hook_list() -> None:
 def test_snapshot_without_a_farm_list_counts_registered_liquid_farms() -> None:
     snapshot = _snapshot(RedemptionPath())
     assert snapshot.liquidity_usd == Decimal(7_000_000)
-    assert snapshot.unconfirmed == (SPARK, CAP)
+    assert snapshot.farms_known is False
+
+
+def test_unreadable_farm_list_does_not_dispatch_on_an_undercount(sent: list[Alert]) -> None:
+    # The $1M Mint Controller is only on the hook's list: 8.89% of free iUSD with it, 7.78% without.
+    known, unknown = (
+        replace(_snapshot(path), free_supply_usd=Decimal(90_000_000)) for path in (HEALTHY, RedemptionPath(hook=HOOK))
+    )
+    assert known.coverage and unknown.coverage
+    assert known.coverage > liquidity.COVERAGE_MIN > unknown.coverage
+    for snapshot in (known, unknown, replace(unknown, liquidity_usd=Decimal(0))):
+        liquidity.check_liquid_coverage(snapshot)
+    assert sent == []
 
 
 def test_farm_with_an_unknown_pause_is_counted_as_unconfirmed() -> None:

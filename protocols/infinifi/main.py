@@ -281,8 +281,9 @@ def main():
                     "pressure will not emergency-dispatch while the sum is only a lower bound.",
                     PROTOCOL,
                 )
-                # Redemption pressure uses this sum as the denominator. An undercount
-                # can only raise the ratio, so leave an open breach unchanged.
+            if snapshot.unpriced or not snapshot.farms_known:
+                # Redemption pressure uses this sum as the denominator. It may be an
+                # undercount, which raises the ratio, so leave an open breach unchanged.
                 onchain_liquidity = None
                 _refresh_breach(f"{PROTOCOL}_redemption_pressure_breach")
             else:

@@ -91,9 +91,12 @@ class LiquidSnapshot:
     excluded: tuple[ExcludedFarm, ...] = ()
     # Farms confirmed to be empty or usable by redemptions at this block.
     reachable: tuple[str, ...] = ()
-    # Farms in liquidity_usd that redemptions may not be able to use, because the
-    # farm list or the farm's pause could not be read. They make it an upper bound.
+    # Farms in liquidity_usd whose pause could not be read. Redemptions may not be
+    # able to use them, so they make it an upper bound.
     unconfirmed: tuple[str, ...] = ()
+    # False when the hook's farm list could not be read. liquidity_usd is then the
+    # registered liquid farms, which can be above or below what redemptions can use.
+    farms_known: bool = True
 
     @property
     def coverage(self) -> Decimal | None:
@@ -134,7 +137,7 @@ def fetch_liquid_snapshot(client: Web3Client, block_number: int, path: Redemptio
         client: Ethereum RPC client.
         block_number: Block used for every read.
         path: Farms redemptions draw on, read at the same block. Without a readable
-            list, every registered liquid farm is counted.
+            list, every registered liquid farm is counted and ``farms_known`` is False.
 
     Returns:
         Liquidity, free iUSD supply, and accounting TVL in dollars. Farms whose
@@ -197,7 +200,7 @@ def fetch_liquid_snapshot(client: Web3Client, block_number: int, path: Redemptio
                 amount = token_amount(int(raw), int(places))
                 if farm in counted:
                     liquidity += amount
-                    if farm not in usable:
+                    if farm in path.unknown_farms:
                         unconfirmed.append(farm)
                 else:
                     excluded.append(ExcludedFarm(farm, amount, farm in path.paused_farms))
@@ -212,6 +215,7 @@ def fetch_liquid_snapshot(client: Web3Client, block_number: int, path: Redemptio
         excluded=tuple(excluded),
         reachable=tuple(reachable),
         unconfirmed=tuple(unconfirmed),
+        farms_known=path.farms is not None,
     )
 
 
@@ -338,7 +342,8 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
     unpriced farm makes the liquidity figure a lower bound, so a low reading is not
     dispatched and does not latch; a healthy lower bound still clears an open
     coverage breach. An unconfirmed farm makes it an upper bound, so a low reading
-    alerts as usual and a healthy one leaves every open breach as it is.
+    alerts as usual and a healthy one leaves every open breach as it is. Without
+    the hook's farm list the figure is not a bound either way, so nothing changes.
 
     Args:
         snapshot: Liquidity, free supply, and TVL from one block.
@@ -354,6 +359,10 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
             "Infinifi free iUSD supply is zero; liquid coverage check skipped",
             PROTOCOL,
         )
+    elif not snapshot.farms_known:
+        logger.warning("Liquid coverage left unchanged; the redemption farm list could not be read")
+        _refresh_stored(_COVERAGE_KEY)
+        _refresh_stored(_CRITICAL_KEY)
     elif snapshot.unpriced and coverage >= COVERAGE_MIN and not overstated:
         # Excluded liquidity can only raise coverage, so this lower bound is healthy.
         write_last_value_with_timestamp_to_file(cache_filename, _COVERAGE_KEY, 0)
@@ -397,7 +406,7 @@ def check_liquid_coverage(snapshot: LiquidSnapshot, now: int | None = None) -> N
             else:
                 _raise_latched(_CRITICAL_KEY, _CRITICAL_DISPATCH_KEY, False)
 
-    if snapshot.unpriced:
+    if snapshot.unpriced or not snapshot.farms_known:
         return
 
     below_tvl = snapshot.tvl_usd > 0 and snapshot.liquidity_usd < snapshot.tvl_usd * TVL_RATIO_MIN

@@ -183,6 +183,8 @@ def check_redemption_path(path: RedemptionPath, block_number: int) -> None:
     """
     hook = address_link(path.hook) if path.hook else "none"
     rebalancer = address_link(path.rebalancer) if path.rebalancer else "unknown"
+    held = "Coverage, 5% of TVL, and redemption pressure alerts are on hold until the farm list can be read."
+    not_reflected = "The liquid coverage figure does not reflect this."
     queued = "Redemptions are paid only from idle USDC in the RedeemController, and the rest joins the queue."
     problems = [
         (
@@ -211,7 +213,7 @@ def check_redemption_path(path: RedemptionPath, block_number: int) -> None:
             f"RedeemController: {address_link(REDEEM_CONTROLLER)}\n"
             f"Hook: {hook}\n"
             f"Block: {block_number}\n\n"
-            "The liquid coverage figure does not reflect this."
+            f"{held if path.farms is None else not_reflected}"
         )
         _alert_while(
             f"{PROTOCOL}_redemption_{name}", breached, Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False)

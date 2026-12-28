@@ -242,10 +242,12 @@ Holders of `FARM_SWAP_CALLER` can change that list, and it is not the registry's
   Coverage keeps its value in these cases, so a pause alone does not zero Morpho caps.
 - **Unreadable pause**: reported on the errors channel. The alert state does not change, and coverage
   still runs on the available farm list.
-- **Unconfirmed farm**: when a farm's pause or the farm list cannot be read, the farm still counts, so
-  liquidity is an upper bound. A low reading alerts as usual. A healthy one does not clear an open
+- **Unconfirmed farm**: when a farm's pause cannot be read, the farm still counts, so liquidity is an
+  upper bound. A low reading alerts as usual. A healthy one does not clear an open
   coverage, 5% of TVL, or redemption pressure alert.
-- **No readable farm list**: HIGH alert. Coverage then counts every registered liquid farm.
+- **No readable farm list**: HIGH alert. The registered liquid farms can hold more or less than
+  redemptions can use, so the coverage, 5% of TVL, and redemption pressure alerts neither open nor
+  clear until the list can be read. No emergency dispatch is sent from them meanwhile.
 
 ## Governance Monitoring
 
