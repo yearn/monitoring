@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from protocols.infinifi import escrow, junior, liquidity, losses
+from protocols.infinifi import escrow, junior, liquidity, losses, redemption_path
 from protocols.lido.steth.quotes import CROSS_CHECK_SIZE, CURVE, EXIT_SIZE, UNISWAP, WEI_PER_ETH, Quotes
 from protocols.unibtc import main as unibtc
 from tests.test_3jane import load_3jane_module
@@ -93,6 +93,12 @@ def _thin_tvl(harness: Harness) -> Run:
     return run
 
 
+def _redemption_pause(harness: Harness) -> Run:
+    harness.capture(redemption_path)
+    path = redemption_path.RedemptionPath(hook="0xhook", farms=(), hook_paused=True)
+    return lambda _now: redemption_path.check_redemption_path(path, 1)
+
+
 def _oracle(harness: Harness) -> Run:
     harness.capture(losses)
     return lambda _now: losses.check_oracle_price(losses.WAD - 1, 1)
@@ -136,6 +142,7 @@ HIGH_CHECKS = {
     "infinifi-breach": _latch("protocols.infinifi.main"),
     "infinifi-coverage": _coverage("6000000", "100000000"),
     "infinifi-tvl": _thin_tvl,
+    "infinifi-redemption-pause": _redemption_pause,
     "infinifi-wave": _wave,
     "lido-exit": _lido,
     "unibtc-paused": _unibtc("check_paused", make_state(vault_paused=True)),

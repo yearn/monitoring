@@ -32,6 +32,7 @@ Live delivery begins at the Envio cutover. Scheduled state checks continue.
 | --- | --- |
 | Backing and price | iUSD backing below 0.999, iUSD oracle below $1, or any siUSD share-price drop. |
 | Liquidity and redemptions | Withdrawable liquidity falls below 8% (HIGH) or 3% (CRITICAL) of free iUSD (supply outside locks and unwinds), or below 5% of TVL for seven days. Unfunded redemptions exceed 80% of liquidity (any demand at zero liquidity), or the on-chain queue or funded claims are nonempty. A liquid farm whose asset is not USDC, USDT, DAI, or USDS and that still holds liquidity is excluded and named on the errors channel. Coverage and redemption pressure do not emergency-dispatch while that sum is only a lower bound. |
+| Redemption path | The RedeemController, its hook, or the ManualRebalancer is paused, or the hook or its farm list is missing (HIGH). A farm reports at least $10k of liquidity that redemptions cannot use (MEDIUM). Neither emergency-dispatches. |
 | Junior cover | Four-week slashable junior falls below 20% of the RWA book (LOW, silent, no emergency dispatch). |
 | Supply and allocation | iUSD supply grows over 5%, an eligible farm's allocation moves over 30%, or a farm with zero previous allocation rises above 3% of TVL. |
 | Escrow and Outland | A funded escrow goes over 48 hours without an update, an Outland report is stale over 50 hours, or a watched escrow's book diverges from its issuer price. |
@@ -222,6 +223,31 @@ timelock monitor. INFI mints use their own 90-day timelock and are outside the
 access event stream.
 
 `main.py` also alerts MEDIUM, once per breach, when `RedeemController.queueLength()` or `totalPendingClaims()` is non-zero. The 80% pressure ratio compares unfunded queued iUSD, converted with `receiptToAsset`, to withdrawable liquidity at the same block. Funded but unclaimed collateral is shown separately.
+
+### Redemption path
+
+`redemption_path.py` runs inside the hourly `main.py` job. `RedeemController.redeem` calls its
+`beforeRedeemHook`, which walks its own farm list and moves USDC through the `ManualRebalancer`.
+Holders of `FARM_SWAP_CALLER` can change that list, and it is not the registry's list of liquid farms.
+
+- **Withdrawable liquidity** sums `liquidity()` over the registered, unpaused farms on the hook's
+  list. It feeds the 8% and 3% coverage lines, the 5% of TVL line, and redemption pressure. A paused
+  farm counts as zero because `withdraw` reverts for every caller.
+- **Excluded farm**: MEDIUM alert, once per breach, when a paused farm or a liquid farm missing from the
+  list reports at least $10k. It re-arms once a reading shows the farm usable or empty. The coverage
+  alerts also name it.
+- **Pauses**: HIGH alert, repeated every 24 hours, without emergency dispatch. A paused
+  `RedeemController` blocks redemptions and claims. A paused `ManualRebalancer` makes redemptions that
+  need farm liquidity revert. A paused or missing hook leaves only idle USDC, and the rest queues.
+  Coverage keeps its value in these cases, so a pause alone does not zero Morpho caps.
+- **Unreadable pause**: reported on the errors channel. The alert state does not change, and coverage
+  still runs on the available farm list.
+- **Unconfirmed farm**: when a farm's pause cannot be read, the farm still counts, so liquidity is an
+  upper bound. A low reading alerts as usual. A healthy one does not clear an open
+  coverage, 5% of TVL, or redemption pressure alert.
+- **No readable farm list**: HIGH alert. The registered liquid farms can hold more or less than
+  redemptions can use, so the coverage, 5% of TVL, and redemption pressure alerts neither open nor
+  clear until the list can be read. No emergency dispatch is sent from them meanwhile.
 
 ## Governance Monitoring
 

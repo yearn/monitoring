@@ -5,6 +5,7 @@ from uuid import uuid4
 from web3 import Web3
 
 from protocols.infinifi.liquidity import check_liquid_coverage, fetch_liquid_snapshot
+from protocols.infinifi.redemption_path import check_excluded_farms, check_redemption_path, fetch_redemption_path
 from protocols.infinifi.redemptions import check_redemption_queue, fetch_redemption_queue
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity, send_alert
@@ -128,7 +129,7 @@ def clear_breach_state(cache_key):
 
 
 def _refresh_breach(cache_key: str) -> None:
-    """Keep an open latch from expiring while the liquidity sum is only a lower bound."""
+    """Keep an open latch from expiring while the liquidity sum is only a bound."""
     stored = get_last_value_for_key_from_file(cache_filename, cache_key)
     write_last_value_with_timestamp_to_file(cache_filename, cache_key, 0 if stored == 0 else stored)
 
@@ -262,11 +263,16 @@ def main():
         write_last_value_with_timestamp_to_file(cache_filename, cache_key_large_mints, iusd_supply_raw)
 
         # Alert 1: withdrawable liquidity, not the API's booked liquid figure.
-        # The API counts farms whose liquidity() is zero. Redemption pressure uses the
+        # The API counts farms whose liquidity() is zero. Only farms the redemption
+        # hook can use are summed. Redemption pressure uses the
         # same on-chain sum so the ratio is not diluted by that book value.
         onchain_liquidity: Decimal | None = None
+        liquidity_overstated = False
         try:
-            snapshot = fetch_liquid_snapshot(client, supply_block_number)
+            path = fetch_redemption_path(client, supply_block_number)
+            check_redemption_path(path, supply_block_number)
+            snapshot = fetch_liquid_snapshot(client, supply_block_number, path)
+            check_excluded_farms(snapshot.excluded, snapshot.reachable, supply_block_number)
             if snapshot.unpriced:
                 send_error_message(
                     "Infinifi liquid snapshot excluded farms with an unknown asset: "
@@ -275,12 +281,14 @@ def main():
                     "pressure will not emergency-dispatch while the sum is only a lower bound.",
                     PROTOCOL,
                 )
-                # Redemption pressure uses this sum as the denominator. An undercount
-                # can only raise the ratio, so leave an open breach unchanged.
+            if snapshot.unpriced or not snapshot.farms_known:
+                # Redemption pressure uses this sum as the denominator. It may be an
+                # undercount, which raises the ratio, so leave an open breach unchanged.
                 onchain_liquidity = None
                 _refresh_breach(f"{PROTOCOL}_redemption_pressure_breach")
             else:
                 onchain_liquidity = snapshot.liquidity_usd
+                liquidity_overstated = bool(snapshot.unconfirmed)
             if snapshot.unreadable:
                 send_error_message(
                     "Infinifi liquid snapshot counted farms as zero because liquidity() reverted: "
@@ -297,7 +305,7 @@ def main():
             logger.error("Liquid snapshot failed: %s", error)
             send_error_message(
                 f"Infinifi liquid snapshot failed at block {supply_block_number}; "
-                f"coverage and redemption checks skipped: {error}",
+                f"redemption path, coverage, and redemption pressure checks may be incomplete: {error}",
                 PROTOCOL,
             )
 
@@ -378,10 +386,13 @@ def main():
                         f"Withdrawable liquidity: ${onchain_liquidity:,.2f}"
                     ),
                 )
+            elif liquidity_overstated:
+                # The true ratio may be higher, so this reading does not show a recovery.
+                _refresh_breach(cache_key_redemption)
             else:
                 clear_breach_state(cache_key_redemption)
 
-        # Alert 6: Farm allocation ratio changed by more than 10% since last run.
+        # Alert 6: Farm allocation ratio changed by more than FARM_RATIO_CHANGE_ALERT_THRESHOLD since last run.
         # ratio = farm assets / total TVL
         if total_backing > 0 and farms:
             moved_farms = []
@@ -442,7 +453,8 @@ def main():
                     Alert(
                         AlertSeverity.LOW,
                         "*Infinifi Farm Allocation Shift Alert*\n\n"
-                        "Farm allocation ratio changed by more than 10% vs previous run:\n" + "\n".join(moved_lines),
+                        f"Farm allocation ratio changed by more than {FARM_RATIO_CHANGE_ALERT_THRESHOLD:.0%} "
+                        "vs previous run:\n" + "\n".join(moved_lines),
                         PROTOCOL,
                     )
                 )
@@ -458,7 +470,8 @@ def main():
                     Alert(
                         AlertSeverity.LOW,
                         "*Infinifi Farm Activation Alert*\n\n"
-                        "Farms previously at 0 ratio are now above 5% of TVL:\n" + "\n".join(activated_lines),
+                        f"Farms previously at 0 ratio are now above {FARM_RATIO_ACTIVATION_ALERT_THRESHOLD:.0%} "
+                        "of TVL:\n" + "\n".join(activated_lines),
                         PROTOCOL,
                     )
                 )
