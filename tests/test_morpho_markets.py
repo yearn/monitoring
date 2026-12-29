@@ -332,7 +332,7 @@ class TestMorphoV2Markets(MorphoApiTestCase):
 
     def _rate_cbbtc(self, risk_level: int) -> None:
         """Make ``MARKET_REF`` the variable-rate cbBTC/USDC market, at the given tier."""
-        self.api.add_token(1, CBBTC, "cbBTC", 8)
+        self.api.add_token(1, Web3.to_checksum_address(CBBTC), "cbBTC", 8)
         references = {Chain.MAINNET: {(USDC.lower(), CBBTC): MARKET_REF}}
         self.enterContext(patch.object(risk, "MIDNIGHT_REFERENCE_MARKETS", references))
         self.enterContext(patch.dict(risk._MARKET_RISK_LEVELS, {(Chain.MAINNET, MARKET_REF): risk_level}))
@@ -389,7 +389,7 @@ class TestMorphoV2Markets(MorphoApiTestCase):
         self.assertIn("- Midnight cbBTC/USDC (risk 3): 30.0% (max: 10.0%)", message)
 
     def test_midnight_credit_against_an_unlisted_collateral_is_tier_five(self) -> None:
-        self.api.add_token(1, CBBTC, "cbBTC", 8)
+        self.api.add_token(1, Web3.to_checksum_address(CBBTC), "cbBTC", 8)
         self._vault_with_midnight(3 * 10**11, [midnight_family_cap([CBBTC], allocated=3 * 10**11)])
 
         messages, error = self._run(_config())
@@ -397,6 +397,39 @@ class TestMorphoV2Markets(MorphoApiTestCase):
         self.assertEqual(error, "")
         self.assertIn("- Midnight cbBTC/USDC (risk 5): 30.0% (max: 1.0%)", messages[0])
         self.assertIn("Risk level: 1.50 (max: 1.30)", messages[1])
+
+    def test_midnight_collateral_morpho_does_not_know_is_named_by_its_address(self) -> None:
+        # No token route for cbBTC: the API answers 404. The vault is still scored.
+        self._vault_with_midnight(3 * 10**11, [midnight_family_cap([CBBTC], allocated=3 * 10**11)])
+
+        messages, error = self._run(_config())
+
+        self.assertEqual(error, "")
+        self.assertIn(f"- Midnight {Web3.to_checksum_address(CBBTC)}/USDC (risk 5): 30.0% (max: 1.0%)", messages[0])
+        self.assertIn("Risk level: 1.50 (max: 1.30)", messages[1])
+
+    def test_midnight_collateral_without_a_symbol_is_named_by_its_address(self) -> None:
+        self.api.add_token(1, Web3.to_checksum_address(CBBTC), "", 8)
+        self._vault_with_midnight(3 * 10**11, [midnight_family_cap([CBBTC], allocated=3 * 10**11)])
+
+        vault = load_v2_vault(Chain.MAINNET, _config())
+
+        self.assertEqual(vault.fixed_rate_exposures[0].label, f"Midnight {Web3.to_checksum_address(CBBTC)}/USDC")
+
+    def test_failed_midnight_collateral_symbol_request_keeps_the_vaults_checks_and_fails_the_run(self) -> None:
+        self.api.routes[f"/v0/tokens/1:{Web3.to_checksum_address(CBBTC)}"] = http_error(503)
+        # 1% withdrawable, so the liquidity check has something to say too.
+        self._healthy_market(MARKET_A)
+        self.api.add_v2_vault(
+            1, VAULT_A, total=10**12, idle=10**10, allocations={MARKET_A: 10**9}, liquidity_market=MARKET_A
+        )
+        self._add_midnight_adapter(3 * 10**11, [midnight_family_cap([CBBTC], allocated=3 * 10**11)])
+
+        messages, error = self._run(_config())
+
+        self.assertIn(f"- Midnight {Web3.to_checksum_address(CBBTC)}/USDC (risk 5): 30.0% (max: 1.0%)", messages[0])
+        self.assertTrue(any("Low liquidity" in message for message in messages), messages)
+        self.assertIn(f"metadata of token {CBBTC}", error)
 
     def test_midnight_credit_in_no_family_is_tier_five(self) -> None:
         # The adapter is worth something, but no family cap accounts for it.
@@ -468,7 +501,7 @@ class TestMidnightBadDebt(MorphoApiTestCase):
 
     def setUp(self) -> None:
         super().setUp()
-        self.api.add_token(1, CBBTC, "cbBTC", 8)
+        self.api.add_token(1, Web3.to_checksum_address(CBBTC), "cbBTC", 8)
         # cbBTC credit is tier 1, so holding some raises no allocation alert of its own.
         references = {Chain.MAINNET: {(USDC.lower(), CBBTC): MARKET_REF}}
         self.enterContext(patch.object(risk, "MIDNIGHT_REFERENCE_MARKETS", references))

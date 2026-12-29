@@ -34,9 +34,9 @@ from protocols.morpho import _midnight
 from protocols.morpho._market_data import (
     MarketConfigs,
     PricedToken,
+    fetch_asset_metadata,
     fetch_market_state,
     fetch_markets,
-    fetch_token,
     format_market_link,
     price_vault_asset,
     take_metadata_failures,
@@ -248,8 +248,21 @@ def _family_label(chain: Chain, asset: PricedToken, family: MidnightFamily) -> s
     The loan token is left out of the collaterals: posting it adds no risk.
     """
     loan = asset.token.address.lower()
-    symbols = [fetch_token(chain, c.token).symbol for c in family.collaterals if c.token != loan]
-    return f"Midnight {'+'.join(symbols) or asset.token.symbol}/{asset.token.symbol}"
+    names = [_token_name(chain, c.token) for c in family.collaterals if c.token.lower() != loan]
+    return f"Midnight {'+'.join(names) or asset.token.symbol}/{asset.token.symbol}"
+
+
+def _token_name(chain: Chain, address: str) -> str:
+    """Return a token's symbol, or its full checksummed address when Morpho cannot name it.
+
+    A name is only for display, so a token the API does not know, or a failed
+    request, must not stop the vault's checks. ``fetch_asset_metadata`` keeps a failed
+    request for ``take_metadata_failures``, which fails the run after its checks.
+    """
+    metadata = fetch_asset_metadata(address, chain)
+    symbol = metadata.get("symbol") if metadata else None
+    # "?" is what ``fetch_token`` returns for a token the API lists without a symbol.
+    return symbol if symbol and symbol != "?" else str(Web3.to_checksum_address(address))
 
 
 def _fixed_rate_exposures(
