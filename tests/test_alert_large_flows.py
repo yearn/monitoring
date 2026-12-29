@@ -18,11 +18,11 @@ from utils.telegram import TelegramError
 
 USDC_MAINNET = "0xbe53a109b494e5c9f97b9cd39fe969be68bf6204"
 WETH_MAINNET = "0xc56413869c6cdf96496f2b1ef801fedbdfa7ddb0"
-USDC_ARBITRUM = "0xb739ae19620f7ecb4fb84727f205453aa5bc1ad2"
+USDC_KATANA = "0x80c34bd3a3569e126e7055831036aa7b212cb159"
 ENVIO_URL = "https://envio.example/graphql"
 NOW = 1_800_000_000
 HOUR = 3600
-ALL_STREAMS = [(chain_id, flow) for chain_id in (1, 8453, 42161, 747474) for flow in monitor.FLOW_ENTITY]
+ALL_STREAMS = [(chain_id, flow) for chain_id in (1, 8453, 747474) for flow in monitor.FLOW_ENTITY]
 
 
 def make_event(
@@ -216,7 +216,7 @@ def test_one_request_reads_every_stream_filtered_to_monitored_vaults(
     assert "vaultAddress: { _in: $addresses_1 }" in query
     assert f"blockTimestamp: {{ _gte: {NOW - 2 * HOUR} }}" in query
     assert USDC_MAINNET in variables["addresses_1"]
-    assert USDC_ARBITRUM not in variables["addresses_1"]
+    assert USDC_KATANA not in variables["addresses_1"]
 
 
 def test_skipped_runs_are_recovered_without_duplicates(harness: Harness, envio: FakeEnvio) -> None:
@@ -253,10 +253,10 @@ def test_stream_without_events_keeps_its_first_lookback_floor(harness: Harness, 
 
 
 def test_alert_on_one_chain_does_not_hide_a_flow_on_another(harness: Harness, envio: FakeEnvio) -> None:
-    envio.events.append(make_event("0xA", vault=USDC_ARBITRUM, block_number=400_000_000))
+    envio.events.append(make_event("0xA", vault=USDC_KATANA, block_number=50_000_000))
     harness.run()
 
-    # Mainnet block numbers are far below Arbitrum's; the flow is still new.
+    # Mainnet block numbers are far below Katana's; the flow is still new.
     envio.events.append(make_event("0xB", block_number=24_000_000, timestamp=NOW + 600))
     harness.now += HOUR
     harness.run()
@@ -271,7 +271,7 @@ def test_backlog_is_paged_and_only_unfinished_streams_are_read_again(harness: Ha
     harness.run("--page-size=2")
 
     assert harness.alerted_txs() == ["0xA", "0xB", "0xC", "0xD", "0xE"]
-    assert [len(call) for call in envio.calls] == [8, 1, 1]
+    assert [len(call) for call in envio.calls] == [6, 1, 1]
     assert load_cursor(monitor.STATE_NAMESPACE, "1:deposit") == EventCursor(104, 0)
 
 
@@ -280,7 +280,7 @@ def test_flows_below_threshold_and_ignored_senders_advance_without_alerting(harn
     ignored["transactionFrom"] = monitor.IGNORED_FROM_ADDRESS
     envio.events += [ignored, make_event("0xB", usd=499_999, block_number=101)]
     # L2 vaults alert from 200k.
-    envio.events.append(make_event("0xC", vault=USDC_ARBITRUM, usd=200_000, flow_type="withdraw"))
+    envio.events.append(make_event("0xC", vault=USDC_KATANA, usd=200_000, flow_type="withdraw"))
 
     harness.run()
 
