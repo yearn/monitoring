@@ -11,6 +11,12 @@ that market's free cash, checked against ``V2_LIQUIDITY_THRESHOLD`` for every
 monitored vault (YV-collateral vaults also get the coverage check in
 ``markets.py``).
 
+A Midnight adapter lends at a fixed rate outside Morpho Blue, so it has no market
+for the Blue checks. Its credit is split by market family and scored with the tier
+of the variable-rate market that has the same collateral (see
+``get_midnight_risk_level``). It counts toward the vault's total assets and is not
+withdrawable before maturity.
+
 A vault, market, or chain that cannot be read does not stop the other checks: the
 run raises once they are done.
 """
@@ -23,6 +29,7 @@ from web3 import Web3
 from protocols.morpho._market_data import (
     MarketConfigs,
     PricedToken,
+    fetch_asset_metadata,
     fetch_market_state,
     fetch_markets,
     format_market_link,
@@ -41,8 +48,10 @@ from protocols.morpho._shared import (
 )
 from protocols.morpho._vault_data import (
     MARKET_ADAPTER_KINDS,
+    AdapterKind,
+    MidnightFamily,
     V2Adapter,
-    fetch_v2_adapters,
+    fetch_v2_allocations,
     fetch_v2_config,
     fetch_v2_state,
 )
@@ -54,6 +63,7 @@ from protocols.morpho.risk import (
     V2_LIQUIDITY_THRESHOLD,
     assess_exposure,
     get_market_risk_level,
+    get_midnight_risk_level,
     is_low_liquidity,
 )
 from utils.alert import Alert, AlertSeverity, send_alert
@@ -79,6 +89,15 @@ class LiquidityMarket:
         return min(self.vault_supply_usd, self.available_usd)
 
 
+@dataclass(frozen=True)
+class FixedRateExposure:
+    """The vault's credit in one Midnight market family, with the family's risk tier."""
+
+    label: str
+    usd: float
+    risk_level: int
+
+
 @dataclass
 class V2Vault:
     """Yearn-curated V2 vault declared in ``VAULTS_V2_BY_CHAIN``.
@@ -98,6 +117,10 @@ class V2Vault:
     liquidity_market: Optional[LiquidityMarket] = None
     # market_id (lowercase) -> vault supply USD across its market adapters
     market_allocations_usd: Dict[str, float] = field(default_factory=dict)
+    # Credit held through Midnight adapters, locked until maturity, and its split by
+    # market family. The split adds up to ``fixed_rate_usd``.
+    fixed_rate_usd: float = 0.0
+    fixed_rate_exposures: tuple[FixedRateExposure, ...] = ()
 
     @property
     def liquidity_usd(self) -> float:
@@ -125,13 +148,15 @@ def load_v2_vault(chain: Chain, config: VaultConfig) -> V2Vault:
 
     Raises:
         MorphoApiError: If any part cannot be read or valued, or if the vault uses an
-            adapter that does not supply to Morpho Blue markets.
+            adapter that is neither a Morpho Blue market adapter nor a Midnight adapter.
     """
     context = f"vault V2 {config.address} on {chain.name}"
     vault = fetch_v2_config(chain, config.address)
     state = fetch_v2_state(chain, config.address)
-    adapters = fetch_v2_adapters(chain, config.address)
+    allocations = fetch_v2_allocations(chain, config.address)
+    adapters = allocations.adapters
     asset = price_vault_asset(chain, vault, context)
+    credit = _fixed_rate_assets(adapters)
     liquidity_adapter = require_key(vault, "liquidity_adapter", context)
     return V2Vault(
         name=config.name,
@@ -146,6 +171,8 @@ def load_v2_vault(chain: Chain, config: VaultConfig) -> V2Vault:
             chain, asset, adapters, liquidity_adapter, require_key(vault, "liquidity_data", context)
         ),
         market_allocations_usd=_market_allocations_usd(asset, adapters),
+        fixed_rate_usd=asset.usd(credit),
+        fixed_rate_exposures=_fixed_rate_exposures(chain, asset, credit, allocations.midnight_families),
     )
 
 
@@ -170,13 +197,97 @@ def _market_positions(adapter: V2Adapter) -> Dict[str, int]:
 
 
 def _market_allocations_usd(asset: PricedToken, adapters: tuple[V2Adapter, ...]) -> Dict[str, float]:
-    """Aggregate the vault's non-zero supply by market ID across its adapters."""
+    """Aggregate the vault's non-zero supply by market ID across its market adapters.
+
+    A Midnight adapter is left out: it holds no Morpho Blue market, and
+    ``_fixed_rate_usd`` values what it holds.
+
+    Raises:
+        MorphoApiError: On any other adapter that does not supply to Morpho Blue markets.
+    """
     allocations: Dict[str, float] = {}
     for adapter in adapters:
+        if adapter.kind == AdapterKind.MIDNIGHT:
+            continue
         for market_id, supply in _market_positions(adapter).items():
             if supply > 0:
                 allocations[market_id] = allocations.get(market_id, 0.0) + asset.usd(supply)
     return allocations
+
+
+def _fixed_rate_assets(adapters: tuple[V2Adapter, ...]) -> int:
+    """Return the credit the vault holds through its Midnight adapters, in raw asset units.
+
+    Raises:
+        MorphoApiError: If the API cannot value a Midnight adapter. Treating it as
+            zero would hide its exposure.
+    """
+    total = 0
+    for adapter in adapters:
+        if adapter.kind != AdapterKind.MIDNIGHT:
+            continue
+        if adapter.real_assets is None:
+            raise MorphoApiError(f"Morpho API returned no real_assets for Midnight adapter {adapter.address}")
+        total += adapter.real_assets
+    return total
+
+
+def _family_label(chain: Chain, asset: PricedToken, family: MidnightFamily) -> str:
+    """Name a Midnight family by its collaterals, such as ``Midnight cbBTC/USDC``.
+
+    The loan token is left out of the collaterals: posting it adds no risk.
+    """
+    loan = asset.token.address.lower()
+    names = [_token_name(chain, c.token) for c in family.collaterals if c.token.lower() != loan]
+    return f"Midnight {'+'.join(names) or asset.token.symbol}/{asset.token.symbol}"
+
+
+def _token_name(chain: Chain, address: str) -> str:
+    """Return a token's symbol, or its full checksummed address when Morpho cannot name it.
+
+    A name is only for display, so a token the API does not know, or a failed
+    request, must not stop the vault's checks. ``fetch_asset_metadata`` keeps a failed
+    request for ``take_metadata_failures``, which fails the run after its checks.
+    """
+    metadata = fetch_asset_metadata(address, chain)
+    symbol = metadata.get("symbol") if metadata else None
+    # "?" is what ``fetch_token`` returns for a token the API lists without a symbol.
+    return symbol if symbol and symbol != "?" else str(Web3.to_checksum_address(address))
+
+
+def _fixed_rate_exposures(
+    chain: Chain, asset: PricedToken, credit: int, families: tuple[MidnightFamily, ...]
+) -> tuple[FixedRateExposure, ...]:
+    """Split the vault's Midnight credit by market family, each with its risk tier.
+
+    The adapters are valued as a whole (``real_assets``). The vault's accounting gives
+    each family's share of that value: ``allocated_assets`` leaves out the interest
+    earned since the last trade, so it is used as a weight, not as an amount.
+
+    Args:
+        chain: The vault's chain.
+        asset: The vault's asset.
+        credit: Value of the vault's Midnight adapters, in raw asset units.
+        families: The vault's Midnight market family caps.
+
+    Returns:
+        One exposure per family the vault holds credit in. Credit that no family
+        accounts for is one tier-5 exposure, like an unlisted market.
+    """
+    if credit == 0:
+        return ()
+    held = [family for family in families if family.allocated_assets > 0]
+    allocated = sum(family.allocated_assets for family in held)
+    if allocated == 0:
+        return (FixedRateExposure("Midnight credit in no known market family", asset.usd(credit), 5),)
+    return tuple(
+        FixedRateExposure(
+            label=_family_label(chain, asset, family),
+            usd=asset.usd(credit * family.allocated_assets // allocated),
+            risk_level=get_midnight_risk_level(chain, asset.token.address, (c.token for c in family.collaterals)),
+        )
+        for family in held
+    )
 
 
 def _load_liquidity_market(
@@ -259,7 +370,7 @@ def score_market_allocations(
             scored as an unknown risk-5 market.
     """
     # TVL floor is enforced in load_vaults; empty allocations are a no-op.
-    if not vault.market_allocations_usd:
+    if not vault.market_allocations_usd and not vault.fixed_rate_exposures:
         return []
 
     total_risk_score = 0.0
@@ -275,6 +386,16 @@ def score_market_allocations(
             allocation_violations.append(assessment.allocation_violation)
         if assessment.bad_debt_alert is not None:
             bad_debt_alerts.append(assessment.bad_debt_alert)
+
+    # Midnight credit is scored like a market of its collateral's tier.
+    for exposure in vault.fixed_rate_exposures:
+        scored = assess_exposure(exposure.usd / vault.total_assets_usd, exposure.risk_level, vault.risk_level)
+        total_risk_score += scored.risk_score
+        if scored.allocation_exceeded:
+            allocation_violations.append(
+                f"- {exposure.label} (risk {exposure.risk_level}): {scored.allocation_ratio:.1%} "
+                f"(max: {scored.allocation_threshold:.1%})"
+            )
 
     undelivered = _send_market_assessment_alerts(vault, allocation_violations, bad_debt_alerts)
     total_risk_score = round(total_risk_score, 2)
@@ -371,6 +492,15 @@ def analyze_v2_vault(
     ``failures`` and does not stop the remaining checks.
     """
     label = f"{vault.name} on {vault.chain.name}"
+    for exposure in vault.fixed_rate_exposures:
+        logger.info(
+            "V2 vault %s holds $%s (%.1f%% of assets) of %s credit, scored as risk %d",
+            label,
+            f"{exposure.usd:,.2f}",
+            100 * exposure.usd / vault.total_assets_usd,
+            exposure.label,
+            exposure.risk_level,
+        )
     undelivered: List[str] = []
     with failures.guard(f"{label} allocations"):
         undelivered += score_market_allocations(vault, markets, bad_debts)
@@ -412,6 +542,8 @@ def _format_liquidity_source(vault: V2Vault) -> str:
     market = vault.liquidity_market
     adapter_usd = market.withdrawable_usd if market else 0.0
     lines = f"💵 Idle: ${vault.idle_assets_usd:,.2f} | via liquidity adapter: ${adapter_usd:,.2f}\n"
+    if vault.fixed_rate_usd > 0:
+        lines += f"🔒 Midnight fixed-rate credit, locked until maturity: ${vault.fixed_rate_usd:,.2f}\n"
     if vault.liquidity_adapter is None or market is None:
         return lines + "🔌 No liquidity adapter set: only idle assets are withdrawable\n"
 
