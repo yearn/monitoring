@@ -6,8 +6,11 @@ from typing import Any
 from unittest.mock import patch
 
 import requests
+from eth_abi import encode as abi_encode
+from web3 import Web3
 
 from protocols.morpho import _read_api
+from protocols.morpho._vault_data import MIDNIGHT_FAMILY_TAG, MIDNIGHT_FAMILY_TYPES
 
 USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
 WETH = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
@@ -15,6 +18,48 @@ ZERO_ADDRESS = "0x" + "00" * 20
 ADAPTER = "0x" + "33" * 20
 OWNER = "0x" + "44" * 20
 NOW = 1_800_000_000
+MIDNIGHT_ADAPTER = "0x" + "77" * 20
+MIDNIGHT_RCF_THRESHOLD = 3 * 10**9
+
+
+def midnight_collaterals(tokens: list[str]) -> list[dict[str, str]]:
+    """Collaterals of a Midnight USDC market: USDC itself at 98% LLTV, then each token at 86%.
+
+    Every token has its own oracle, derived from its address.
+    """
+    return [
+        {
+            "token": token,
+            "lltv": str(lltv),
+            "liquidation_cursor": str(3 * 10**17),
+            "oracle": "0x0c" + token[4:],
+        }
+        for token, lltv in [(USDC, 98 * 10**16), *((token, 86 * 10**16) for token in tokens)]
+    ]
+
+
+def midnight_family_cap(
+    tokens: list[str],
+    *,
+    allocated: int = 0,
+    absolute_cap: int = 10**13,
+    rcf_threshold: int = MIDNIGHT_RCF_THRESHOLD,
+) -> dict[str, Any]:
+    """A vault's cap for the Midnight market family with these collaterals, as ``unscoped_caps`` lists it."""
+    params = [
+        (c["token"], int(c["lltv"]), int(c["liquidation_cursor"]), c["oracle"]) for c in midnight_collaterals(tokens)
+    ]
+    id_data = abi_encode(
+        MIDNIGHT_FAMILY_TYPES, [MIDNIGHT_FAMILY_TAG, params, rcf_threshold, ZERO_ADDRESS, ZERO_ADDRESS]
+    )
+    return {
+        "cap_id": "0x" + Web3.keccak(id_data).hex().removeprefix("0x"),
+        "cap_data": "0x" + id_data.hex(),
+        "cap_type": "unknown",
+        "allocated_assets": str(allocated),
+        "absolute_cap": str(absolute_cap),
+        "relative_cap_wad": str(10**18),
+    }
 
 
 def http_error(status: int, headers: dict[str, str] | None = None) -> requests.HTTPError:
@@ -84,6 +129,61 @@ class FakeMorphoApi:
         self.pages[f"{path}/borrow-positions"] = [
             [{"borrow_assets": str(debt), "collateral_assets": str(held)} for debt, held in page]
             for page in (positions if positions is not None else [[]])
+        ]
+
+    def add_midnight_market(
+        self,
+        chain_id: int,
+        market_id: str,
+        tokens: list[str],
+        *,
+        units: int,
+        positions: list[list[tuple[int, dict[str, int]]]] | None = None,
+        loss_factor: int = 0,
+        maturity: int = NOW + 30 * 86_400,
+        active: bool = True,
+        rcf_threshold: int = MIDNIGHT_RCF_THRESHOLD,
+    ) -> None:
+        """Serve a Midnight USDC market with ``units`` of credit and pages of ``(debt, collateral)`` positions.
+
+        A market that is not ``active`` has matured: it is served by its id but left out of the list.
+        """
+        row = {
+            "chain_id": chain_id,
+            "market_id": market_id,
+            "market_family_id": "0x" + "fa" * 32,
+            "loan_token": USDC,
+            "collaterals": midnight_collaterals(tokens),
+            "maturity": maturity,
+            "rcf_threshold": str(rcf_threshold),
+            "enter_gate": ZERO_ADDRESS,
+            "liquidator_gate": ZERO_ADDRESS,
+        }
+        listed = self.pages.setdefault("/v0/midnight/markets", [[]])[0]
+        if active:
+            listed.append({**row, "total_units": str(units)})
+        path = f"/v0/midnight/markets/{market_id}"
+        self.routes[path] = {"data": row}
+        self.routes[f"{path}/state"] = {"data": {"total_units": str(units)}}
+        self.pages[f"{path}/positions"] = [
+            [
+                {
+                    "debt": str(debt),
+                    "loss_factor": str(loss_factor),
+                    "collaterals": [{"token": token, "amount": str(amount)} for token, amount in held.items()],
+                }
+                for debt, held in page
+            ]
+            for page in (positions if positions is not None else [[]])
+        ]
+
+    def add_midnight_credit(self, chain_id: int, adapter: str, credit: dict[str, int]) -> None:
+        """Serve the Midnight positions of an adapter: its credit by market ID."""
+        self.pages[f"/v0/midnight/users/{adapter}/positions"] = [
+            [
+                {"chain_id": chain_id, "market_id": market_id, "credit": str(units)}
+                for market_id, units in credit.items()
+            ]
         ]
 
     def add_v1_vault(
