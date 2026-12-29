@@ -136,19 +136,30 @@ def _parse_market(row: dict[str, Any], chain: Chain, context: str, total_units: 
     )
 
 
-def fetch_active_markets(chain: Chain, loan_token: str) -> list[MidnightMarket]:
-    """Fetch every Midnight market of one loan token that has not matured.
+def iter_active_markets(chain: Chain, loan_token: str) -> Iterator[MidnightMarket]:
+    """Yield every Midnight market of one loan token that has not matured, page by page.
 
     One request covers up to 1,000 markets. Most hold no credit: a market exists for
     each maturity as soon as an offer is signed for it.
+
+    Raises:
+        MorphoApiError: When a page cannot be read or parsed, after the markets of the
+            pages before it were yielded.
     """
     context = f"Midnight markets of {loan_token} on {chain.name}"
     params = {"chain_ids": chain.chain_id, "loan_assets": loan_token, "active_only": "true"}
-    return [
-        _parse_market(row, chain, context, require_int(row, "total_units", context))
-        for rows in iter_pages(f"{MIDNIGHT_ROUTE}/markets", context, params)
-        for row in rows
-    ]
+    for rows in iter_pages(f"{MIDNIGHT_ROUTE}/markets", context, params):
+        # A page is parsed whole before any of it is yielded.
+        yield from [_parse_market(row, chain, context, require_int(row, "total_units", context)) for row in rows]
+
+
+def fetch_active_markets(chain: Chain, loan_token: str) -> list[MidnightMarket]:
+    """Fetch every Midnight market of one loan token that has not matured.
+
+    Raises:
+        MorphoApiError: When any page cannot be read or parsed.
+    """
+    return list(iter_active_markets(chain, loan_token))
 
 
 def fetch_market(chain: Chain, market_id: str) -> MidnightMarket:

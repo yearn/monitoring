@@ -101,6 +101,10 @@ class FixedRateExposure:
     label: str
     usd: float
     risk_level: int
+    # The family's cap id, lowercase: what identifies it. The label is for display, and
+    # families that differ only in their LLTVs, RCF threshold or gates share one.
+    # None for credit that no family accounts for.
+    cap_id: Optional[str] = None
 
 
 @dataclass
@@ -295,6 +299,7 @@ def _fixed_rate_exposures(
             label=_family_label(chain, asset, family),
             usd=asset.usd(credit * family.allocated_assets // allocated),
             risk_level=get_midnight_risk_level(chain, asset.token.address, (c.token for c in family.collaterals)),
+            cap_id=family.cap_id,
         )
         for family in held
     )
@@ -532,7 +537,9 @@ def check_midnight_bad_debt(vault: V2Vault, bad_debts: Iterable[_midnight.Midnig
     A market counts when the vault has its family's cap, whether or not the vault
     holds credit there: bad debt in a market the vault may buy next is worth knowing
     before the purchase. The alert is HIGH when the vault holds credit in an affected
-    family and MEDIUM otherwise.
+    family and MEDIUM otherwise. Credit is matched to a family by its cap id, never by
+    its name, which several families can share. Credit that no family accounts for may
+    be in an affected one, so it makes the alert HIGH too.
 
     Args:
         vault: The vault, with its Midnight family caps.
@@ -542,7 +549,13 @@ def check_midnight_bad_debt(vault: V2Vault, bad_debts: Iterable[_midnight.Midnig
         The alert, if it could not be delivered.
     """
     families = {family.cap_id: family for family in vault.midnight_families}
-    held_usd = {exposure.label: exposure.usd for exposure in vault.fixed_rate_exposures}
+    held_usd: dict[str, float] = {}
+    unattributed_usd = 0.0
+    for exposure in vault.fixed_rate_exposures:
+        if exposure.cap_id is None:
+            unattributed_usd += exposure.usd
+        else:
+            held_usd[exposure.cap_id] = held_usd.get(exposure.cap_id, 0.0) + exposure.usd
     lines: list[str] = []
     holds_credit = False
     for bad_debt in bad_debts:
@@ -551,7 +564,7 @@ def check_midnight_bad_debt(vault: V2Vault, bad_debts: Iterable[_midnight.Midnig
         if family is None or not bad_debt.is_excessive:
             continue
         label = _family_label(vault.chain, vault.asset, family)
-        held = held_usd.get(label, 0.0)
+        held = held_usd.get(family.cap_id, 0.0)
         holds_credit = holds_credit or held > 0
         qualifier = "" if bad_debt.is_complete else "at least "
         lines.append(
@@ -562,10 +575,15 @@ def check_midnight_bad_debt(vault: V2Vault, bad_debts: Iterable[_midnight.Midnig
         )
     if not lines:
         return []
+    if unattributed_usd > 0:
+        lines.append(
+            f"The vault also holds ${unattributed_usd:,.2f} of Midnight credit that no market family accounts for, "
+            "which may be in a market above."
+        )
 
     vault_url = get_vault_url(vault.address, vault.chain)
     message = f"🚨 V2 bad debt in Midnight markets of [{vault.name}]({vault_url}) on {vault.chain.name}\n"
-    severity = AlertSeverity.HIGH if holds_credit else AlertSeverity.MEDIUM
+    severity = AlertSeverity.HIGH if holds_credit or unattributed_usd > 0 else AlertSeverity.MEDIUM
     failure = _send_vault_alert(Alert(severity, message + "\n".join(lines), PROTOCOL))
     return [failure] if failure else []
 
@@ -667,16 +685,20 @@ def load_chain(chain: Chain, failures: FailureLog) -> ChainData:
         bad_debts = load_bad_debt(chain, (markets[m] for m in sorted(material) if m in markets), failures)
     midnight_bad_debts: list[_midnight.MidnightBadDebt] = []
     with failures.guard(f"Midnight markets on {chain.name}"):
-        midnight_bad_debts = _midnight.load_bad_debt(chain, _load_midnight_markets(chain, vaults), failures)
+        midnight_bad_debts = _midnight.load_bad_debt(chain, _load_midnight_markets(chain, vaults, failures), failures)
     return ChainData(vaults, markets, bad_debts, tuple(midnight_bad_debts))
 
 
-def _load_midnight_markets(chain: Chain, vaults: List[V2Vault]) -> List[_midnight.MidnightMarket]:
+def _load_midnight_markets(chain: Chain, vaults: List[V2Vault], failures: FailureLog) -> List[_midnight.MidnightMarket]:
     """Return the Midnight markets with credit that the chain's vaults can buy or hold credit in.
 
     Each loan token's unmatured markets are read once and kept when a vault has an
     enabled cap for their family. A market a Midnight adapter still holds credit in is
     added even when matured, since that credit is at risk until it is redeemed.
+
+    Every request is guarded on its own: a failed one is recorded on ``failures`` and
+    the markets the other requests found are still returned, so their bad debt is
+    checked. One failed request must not silence the chain's bad debt alerts.
     """
     enabled: dict[str, set[str]] = {}  # loan token -> cap ids of the enabled families
     for vault in vaults:
@@ -686,12 +708,22 @@ def _load_midnight_markets(chain: Chain, vaults: List[V2Vault]) -> List[_midnigh
 
     markets: dict[str, _midnight.MidnightMarket] = {}
     for loan_token, cap_ids in sorted(enabled.items()):
-        for market in _midnight.fetch_active_markets(chain, loan_token):
-            if market.cap_id in cap_ids and market.total_units > 0:
-                markets[market.market_id] = market
+        # The markets of the pages read before a failed one are kept.
+        with failures.guard(f"Midnight markets of {loan_token} on {chain.name}"):
+            for market in _midnight.iter_active_markets(chain, loan_token):
+                if market.total_units <= 0:
+                    continue
+                # A market whose family cannot be hashed is recorded without hiding the rest.
+                with failures.guard(f"Midnight market {market.market_id} on {chain.name}"):
+                    if market.cap_id in cap_ids:
+                        markets[market.market_id] = market
     for adapter in sorted({adapter for vault in vaults for adapter in vault.midnight_adapters}):
-        for market_id in sorted(_midnight.fetch_held_market_ids(chain, adapter) - markets.keys()):
-            markets[market_id] = _midnight.fetch_market(chain, market_id)
+        held: set[str] = set()
+        with failures.guard(f"Midnight positions of adapter {adapter} on {chain.name}"):
+            held = _midnight.fetch_held_market_ids(chain, adapter)
+        for market_id in sorted(held - markets.keys()):
+            with failures.guard(f"Midnight market {market_id} on {chain.name}"):
+                markets[market_id] = _midnight.fetch_market(chain, market_id)
     return list(markets.values())
 
 

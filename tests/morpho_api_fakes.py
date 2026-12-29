@@ -38,13 +38,19 @@ def midnight_collaterals(tokens: list[str]) -> list[dict[str, str]]:
     ]
 
 
-def midnight_family_cap(tokens: list[str], *, allocated: int = 0, absolute_cap: int = 10**13) -> dict[str, Any]:
+def midnight_family_cap(
+    tokens: list[str],
+    *,
+    allocated: int = 0,
+    absolute_cap: int = 10**13,
+    rcf_threshold: int = MIDNIGHT_RCF_THRESHOLD,
+) -> dict[str, Any]:
     """A vault's cap for the Midnight market family with these collaterals, as ``unscoped_caps`` lists it."""
     params = [
         (c["token"], int(c["lltv"]), int(c["liquidation_cursor"]), c["oracle"]) for c in midnight_collaterals(tokens)
     ]
     id_data = abi_encode(
-        MIDNIGHT_FAMILY_TYPES, [MIDNIGHT_FAMILY_TAG, params, MIDNIGHT_RCF_THRESHOLD, ZERO_ADDRESS, ZERO_ADDRESS]
+        MIDNIGHT_FAMILY_TYPES, [MIDNIGHT_FAMILY_TAG, params, rcf_threshold, ZERO_ADDRESS, ZERO_ADDRESS]
     )
     return {
         "cap_id": "0x" + Web3.keccak(id_data).hex().removeprefix("0x"),
@@ -136,6 +142,7 @@ class FakeMorphoApi:
         loss_factor: int = 0,
         maturity: int = NOW + 30 * 86_400,
         active: bool = True,
+        rcf_threshold: int = MIDNIGHT_RCF_THRESHOLD,
     ) -> None:
         """Serve a Midnight USDC market with ``units`` of credit and pages of ``(debt, collateral)`` positions.
 
@@ -148,7 +155,7 @@ class FakeMorphoApi:
             "loan_token": USDC,
             "collaterals": midnight_collaterals(tokens),
             "maturity": maturity,
-            "rcf_threshold": str(MIDNIGHT_RCF_THRESHOLD),
+            "rcf_threshold": str(rcf_threshold),
             "enter_gate": ZERO_ADDRESS,
             "liquidator_gate": ZERO_ADDRESS,
         }

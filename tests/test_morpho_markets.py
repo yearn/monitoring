@@ -342,15 +342,16 @@ class TestMorphoV2Markets(MorphoApiTestCase):
         self._healthy_market(MARKET_A, borrow=900 * M, supply=1_000 * M)
         self.api.add_v2_vault(1, VAULT_A, total=10**12, allocations={MARKET_A: 500 * M}, liquidity_market=MARKET_A)
         # The accounting holds 200 in the family; with interest the adapter is worth 250.
-        self._add_midnight_adapter(
-            250 * M, [midnight_family_cap([CBBTC], allocated=200 * M), midnight_family_cap([WETH])]
-        )
+        held = midnight_family_cap([CBBTC], allocated=200 * M)
+        self._add_midnight_adapter(250 * M, [held, midnight_family_cap([WETH])])
 
         vault = load_v2_vault(Chain.MAINNET, _config())
 
         self.assertEqual(vault.market_allocations_usd, {MARKET_A: 500.0})
         self.assertEqual(vault.fixed_rate_usd, 250.0)
-        self.assertEqual(vault.fixed_rate_exposures, (FixedRateExposure("Midnight cbBTC/USDC", 250.0, 1),))
+        self.assertEqual(
+            vault.fixed_rate_exposures, (FixedRateExposure("Midnight cbBTC/USDC", 250.0, 1, held["cap_id"]),)
+        )
         # Credit is locked until maturity: it is not withdrawable liquidity.
         self.assertEqual(vault.liquidity_usd, 100.0)
 
@@ -704,6 +705,97 @@ class TestMidnightBadDebt(MorphoApiTestCase):
 
         self.assertEqual(messages, [])
         self.assertIn("price() failed: ValueError: execution reverted", error)
+
+    def _market_with_bad_debt(self, market_id: str, **market: Any) -> None:
+        """Serve a cbBTC market in which $10,000 of debt, 1% of the credit, is not covered."""
+        positions = [[(10**11, {CBBTC: 9 * 10**10})]]
+        self.api.add_midnight_market(1, market_id, [CBBTC], units=self.CREDIT, positions=positions, **market)
+
+    def test_failed_adapter_positions_request_still_checks_the_markets_found(self) -> None:
+        self._vault()
+        self._market_with_bad_debt(self.MARKET)
+        self.api.pages[f"/v0/midnight/users/{MIDNIGHT_ADAPTER}/positions"] = [http_error(503)]
+
+        (alert,), error = self._run()
+
+        self.assertIn(f"(`{self.MARKET}`): $10,000.00 of debt not covered", alert.message)
+        self.assertIn(f"Midnight positions of adapter {MIDNIGHT_ADAPTER} on MAINNET", error)
+
+    def test_failed_market_list_still_checks_the_markets_the_adapter_holds(self) -> None:
+        self._vault([midnight_family_cap([CBBTC], allocated=10**11)], real_assets=10**11)
+        self._market_with_bad_debt(self.MARKET, active=False)
+        self.api.add_midnight_credit(1, MIDNIGHT_ADAPTER, {self.MARKET: 10**11})
+        self.api.pages["/v0/midnight/markets"] = [http_error(503)]
+
+        (alert,), error = self._run()
+
+        self.assertEqual(alert.severity, AlertSeverity.HIGH)
+        self.assertIn(f"(`{self.MARKET}`): $10,000.00 of debt not covered", alert.message)
+        self.assertIn(f"Midnight markets of {USDC.lower()} on MAINNET", error)
+
+    def test_failed_page_of_the_market_list_keeps_the_markets_of_the_pages_before(self) -> None:
+        self._vault()
+        self._market_with_bad_debt(self.MARKET)
+        self.api.pages["/v0/midnight/markets"].append(http_error(503))
+
+        (alert,), error = self._run()
+
+        self.assertIn(f"(`{self.MARKET}`)", alert.message)
+        self.assertIn(f"Midnight markets of {USDC.lower()} on MAINNET", error)
+
+    def test_one_unreadable_held_market_does_not_hide_the_others(self) -> None:
+        self._vault([midnight_family_cap([CBBTC], allocated=10**11)], real_assets=10**11)
+        self._market_with_bad_debt(self.MARKET, active=False)
+        # The adapter also holds credit in a matured market the API no longer serves.
+        self.api.add_midnight_credit(1, MIDNIGHT_ADAPTER, {self.MARKET: 10**11, self.OTHER: 10**11})
+
+        (alert,), error = self._run()
+
+        self.assertIn(f"(`{self.MARKET}`)", alert.message)
+        self.assertIn(f"Midnight market {self.OTHER} on MAINNET", error)
+
+    def test_market_with_a_malformed_family_does_not_hide_the_others(self) -> None:
+        self._vault()
+        self._market_with_bad_debt(self.MARKET)
+        self.api.add_midnight_market(1, self.OTHER, [CBBTC], units=self.CREDIT)
+        listed = self.api.pages["/v0/midnight/markets"][0]
+        # Listed before the market with bad debt, with a collateral token that is not an address.
+        broken = listed.pop()
+        broken["collaterals"] = [{**broken["collaterals"][0], "token": "0x1234"}]
+        listed.insert(0, broken)
+
+        (alert,), error = self._run()
+
+        self.assertIn(f"(`{self.MARKET}`)", alert.message)
+        self.assertIn(f"Midnight market {self.OTHER} on MAINNET", error)
+
+    def test_held_credit_is_matched_to_its_family_by_cap_id_not_by_name(self) -> None:
+        # Two cbBTC/USDC families that differ only in their RCF threshold, so they share a name.
+        other_rcf = 5 * 10**9
+        held = midnight_family_cap([CBBTC], allocated=10**11)
+        empty = midnight_family_cap([CBBTC], rcf_threshold=other_rcf)
+        self._vault([held, empty], real_assets=10**11)
+        # The bad debt is in the family the vault holds nothing in.
+        self._market_with_bad_debt(self.MARKET, rcf_threshold=other_rcf)
+
+        (alert,), error = self._run()
+
+        self.assertEqual(error, "")
+        self.assertEqual(alert.severity, AlertSeverity.MEDIUM)
+        self.assertIn("vault holds $0.00 in this market family", alert.message)
+
+    def test_bad_debt_with_credit_no_family_accounts_for_is_high(self) -> None:
+        # The adapter is worth $100,000, but no family cap says where: it may be in the affected family.
+        self._vault(real_assets=10**11)
+        self._market_with_bad_debt(self.MARKET)
+
+        # The unattributed credit is scored at tier 5, which raises alerts of its own.
+        alerts, _ = self._run()
+
+        alert = next(alert for alert in alerts if "bad debt in Midnight markets" in alert.message)
+        self.assertEqual(alert.severity, AlertSeverity.HIGH)
+        self.assertIn("vault holds $0.00 in this market family", alert.message)
+        self.assertIn("$100,000.00 of Midnight credit that no market family accounts for", alert.message)
 
     def test_vault_without_a_midnight_adapter_reads_no_midnight_route(self) -> None:
         self._healthy_market(MARKET_A)
