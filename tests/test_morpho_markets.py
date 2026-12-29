@@ -37,6 +37,7 @@ VAULT_B = "0x" + "55" * 20
 MARKET_A = "0x" + "aa" * 32
 MARKET_B = "0x" + "bb" * 32
 IDLE = "0x" + "dd" * 32
+MIDNIGHT_ADAPTER = "0x" + "77" * 20
 ASSET = PricedToken(Token(USDC, "USDC", 6), 1.0)
 
 
@@ -278,6 +279,69 @@ class TestMorphoV2Markets(MorphoApiTestCase):
                 with self.assertRaises(MorphoApiError):
                     load_v2_vault(Chain.MAINNET, _config())
 
+    def _add_midnight_adapter(self, real_assets: int | None) -> None:
+        """Give the vault a second adapter of kind ``midnight``, as the Read API lists one."""
+        (rows,) = (self.api.routes[f"/v0/vaults-v2/1:{VAULT_A}/allocations"]["data"]["allocations"],)
+        cap = {
+            "cap_type": "adapter",
+            "real_assets": None if real_assets is None else str(real_assets),
+            "allocated_assets": "0",
+        }
+        rows.append({"adapter_address": MIDNIGHT_ADAPTER, "adapter_kind": "midnight", "caps": [cap]})
+
+    def test_midnight_adapter_is_valued_and_left_out_of_the_market_checks(self) -> None:
+        self._healthy_market(MARKET_A, borrow=900 * M, supply=1_000 * M)
+        self.api.add_v2_vault(1, VAULT_A, total=10**12, allocations={MARKET_A: 500 * M}, liquidity_market=MARKET_A)
+        self._add_midnight_adapter(250 * M)
+
+        vault = load_v2_vault(Chain.MAINNET, _config())
+
+        self.assertEqual(vault.market_allocations_usd, {MARKET_A: 500.0})
+        self.assertEqual(vault.fixed_rate_usd, 250.0)
+        # Credit is locked until maturity: it is not withdrawable liquidity.
+        self.assertEqual(vault.liquidity_usd, 100.0)
+
+    def test_vault_with_an_empty_midnight_adapter_passes_its_checks(self) -> None:
+        # The adapter is registered before the first purchase and holds nothing.
+        self._healthy_market(MARKET_A)
+        self.api.add_v2_vault(
+            1, VAULT_A, total=10**12, idle=10**12, allocations={MARKET_A: 10**9}, liquidity_market=MARKET_A
+        )
+        self._add_midnight_adapter(0)
+
+        self.assertEqual(self._run(_config()), ([], ""))
+
+    def test_funded_midnight_adapter_is_logged_and_does_not_fail_the_run(self) -> None:
+        self._healthy_market(MARKET_A)
+        self.api.add_v2_vault(
+            1, VAULT_A, total=10**12, idle=10**12, allocations={MARKET_A: 10**9}, liquidity_market=MARKET_A
+        )
+        self._add_midnight_adapter(10**11)
+
+        with self.assertLogs("morpho.markets_v2", level="INFO") as logs:
+            self.assertEqual(self._run(_config()), ([], ""))
+
+        self.assertTrue(
+            any("holds $100,000.00 (10.0% of assets) of Midnight fixed-rate credit" in line for line in logs.output),
+            logs.output,
+        )
+
+    def test_midnight_adapter_without_a_value_fails_the_vault(self) -> None:
+        self._healthy_market(MARKET_A)
+        self.api.add_v2_vault(1, VAULT_A, total=10**12, idle=10**12, allocations={MARKET_A: 10**9})
+        self._add_midnight_adapter(None)
+
+        messages, error = self._run(_config())
+
+        self.assertEqual(messages, [])
+        self.assertIn(f"no real_assets for Midnight adapter {MIDNIGHT_ADAPTER}", error)
+
+    def test_midnight_adapter_cannot_be_the_liquidity_adapter(self) -> None:
+        # Withdrawals deallocate from a Morpho Blue market; Midnight credit has none.
+        self.api.add_v2_vault(1, VAULT_A, total=10**12, kind="midnight", liquidity_market=MARKET_A)
+        with self.assertRaisesRegex(MorphoApiError, "of kind midnight has no Morpho Blue markets"):
+            load_v2_vault(Chain.MAINNET, _config())
+
     def test_liquidity_market_uses_the_active_adapters_position(self) -> None:
         self._healthy_market(MARKET_A, borrow=900 * M, supply=1_000 * M)
         allocations = {MARKET_A: 500 * M, MARKET_B: 9_999 * M}
@@ -347,6 +411,12 @@ class TestMorphoV2Liquidity(MorphoApiTestCase):
         self.assertIn(f"https://etherscan.io/address/{ADAPTER}", message)
         self.assertIn(f"[WETH/USDC](https://app.morpho.org/ethereum/market/{MARKET_A}", message)
         self.assertIn("vault supply $90,000.00, market cash $900.00 (98.0% utilized)", message)
+
+    def test_low_liquidity_alert_shows_locked_midnight_credit(self) -> None:
+        vault = self._vault(1_000)
+        self.assertNotIn("Midnight", self._alerts(vault)[0])
+        vault.fixed_rate_usd = 40_000
+        self.assertIn("Midnight fixed-rate credit, locked until maturity: $40,000.00", self._alerts(vault)[0])
 
     def test_low_liquidity_alert_flags_missing_liquidity_adapter(self) -> None:
         self.assertIn("No liquidity adapter set", self._alerts(self._vault(1_000))[0])

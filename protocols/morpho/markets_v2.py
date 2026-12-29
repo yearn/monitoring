@@ -11,6 +11,10 @@ that market's free cash, checked against ``V2_LIQUIDITY_THRESHOLD`` for every
 monitored vault (YV-collateral vaults also get the coverage check in
 ``markets.py``).
 
+A Midnight adapter lends at a fixed rate outside Morpho Blue, so it has no market
+for these checks. Its credit is valued and reported, never scored: it counts
+toward the vault's total assets and is not withdrawable before maturity.
+
 A vault, market, or chain that cannot be read does not stop the other checks: the
 run raises once they are done.
 """
@@ -41,6 +45,7 @@ from protocols.morpho._shared import (
 )
 from protocols.morpho._vault_data import (
     MARKET_ADAPTER_KINDS,
+    AdapterKind,
     V2Adapter,
     fetch_v2_adapters,
     fetch_v2_config,
@@ -98,6 +103,9 @@ class V2Vault:
     liquidity_market: Optional[LiquidityMarket] = None
     # market_id (lowercase) -> vault supply USD across its market adapters
     market_allocations_usd: Dict[str, float] = field(default_factory=dict)
+    # Credit held through Midnight adapters: locked until maturity and outside the
+    # Morpho Blue market checks.
+    fixed_rate_usd: float = 0.0
 
     @property
     def liquidity_usd(self) -> float:
@@ -125,7 +133,7 @@ def load_v2_vault(chain: Chain, config: VaultConfig) -> V2Vault:
 
     Raises:
         MorphoApiError: If any part cannot be read or valued, or if the vault uses an
-            adapter that does not supply to Morpho Blue markets.
+            adapter that is neither a Morpho Blue market adapter nor a Midnight adapter.
     """
     context = f"vault V2 {config.address} on {chain.name}"
     vault = fetch_v2_config(chain, config.address)
@@ -146,6 +154,7 @@ def load_v2_vault(chain: Chain, config: VaultConfig) -> V2Vault:
             chain, asset, adapters, liquidity_adapter, require_key(vault, "liquidity_data", context)
         ),
         market_allocations_usd=_market_allocations_usd(asset, adapters),
+        fixed_rate_usd=_fixed_rate_usd(asset, adapters),
     )
 
 
@@ -170,13 +179,39 @@ def _market_positions(adapter: V2Adapter) -> Dict[str, int]:
 
 
 def _market_allocations_usd(asset: PricedToken, adapters: tuple[V2Adapter, ...]) -> Dict[str, float]:
-    """Aggregate the vault's non-zero supply by market ID across its adapters."""
+    """Aggregate the vault's non-zero supply by market ID across its market adapters.
+
+    A Midnight adapter is left out: it holds no Morpho Blue market, and
+    ``_fixed_rate_usd`` values what it holds.
+
+    Raises:
+        MorphoApiError: On any other adapter that does not supply to Morpho Blue markets.
+    """
     allocations: Dict[str, float] = {}
     for adapter in adapters:
+        if adapter.kind == AdapterKind.MIDNIGHT:
+            continue
         for market_id, supply in _market_positions(adapter).items():
             if supply > 0:
                 allocations[market_id] = allocations.get(market_id, 0.0) + asset.usd(supply)
     return allocations
+
+
+def _fixed_rate_usd(asset: PricedToken, adapters: tuple[V2Adapter, ...]) -> float:
+    """Value the credit the vault holds through its Midnight adapters.
+
+    Raises:
+        MorphoApiError: If the API cannot value a Midnight adapter. Treating it as
+            zero would hide its exposure.
+    """
+    total = 0
+    for adapter in adapters:
+        if adapter.kind != AdapterKind.MIDNIGHT:
+            continue
+        if adapter.real_assets is None:
+            raise MorphoApiError(f"Morpho API returned no real_assets for Midnight adapter {adapter.address}")
+        total += adapter.real_assets
+    return asset.usd(total)
 
 
 def _load_liquidity_market(
@@ -371,6 +406,13 @@ def analyze_v2_vault(
     ``failures`` and does not stop the remaining checks.
     """
     label = f"{vault.name} on {vault.chain.name}"
+    if vault.fixed_rate_usd > 0:
+        logger.info(
+            "V2 vault %s holds $%s (%.1f%% of assets) of Midnight fixed-rate credit, outside the market risk checks",
+            label,
+            f"{vault.fixed_rate_usd:,.2f}",
+            100 * vault.fixed_rate_usd / vault.total_assets_usd,
+        )
     undelivered: List[str] = []
     with failures.guard(f"{label} allocations"):
         undelivered += score_market_allocations(vault, markets, bad_debts)
@@ -412,6 +454,8 @@ def _format_liquidity_source(vault: V2Vault) -> str:
     market = vault.liquidity_market
     adapter_usd = market.withdrawable_usd if market else 0.0
     lines = f"💵 Idle: ${vault.idle_assets_usd:,.2f} | via liquidity adapter: ${adapter_usd:,.2f}\n"
+    if vault.fixed_rate_usd > 0:
+        lines += f"🔒 Midnight fixed-rate credit, locked until maturity: ${vault.fixed_rate_usd:,.2f}\n"
     if vault.liquidity_adapter is None or market is None:
         return lines + "🔌 No liquidity adapter set: only idle assets are withdrawable\n"
 
