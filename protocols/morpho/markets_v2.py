@@ -11,6 +11,9 @@ that market's free cash, checked against ``V2_LIQUIDITY_THRESHOLD`` for every
 monitored vault (YV-collateral vaults also get the coverage check in
 ``markets.py``).
 
+Bad debt of the Midnight markets a vault can buy (its family caps), or holds credit
+in, is checked whether or not the vault holds any: see ``_midnight.py``.
+
 A Midnight adapter lends at a fixed rate outside Morpho Blue, so it has no market
 for the Blue checks. Its credit is split by market family and scored with the tier
 of the variable-rate market that has the same collateral (see
@@ -21,11 +24,13 @@ A vault, market, or chain that cannot be read does not stop the other checks: th
 run raises once they are done.
 """
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 from web3 import Web3
 
+from protocols.morpho import _midnight
 from protocols.morpho._market_data import (
     MarketConfigs,
     PricedToken,
@@ -121,6 +126,9 @@ class V2Vault:
     # market family. The split adds up to ``fixed_rate_usd``.
     fixed_rate_usd: float = 0.0
     fixed_rate_exposures: tuple[FixedRateExposure, ...] = ()
+    # The vault's Midnight adapters and the market families it has a cap for.
+    midnight_adapters: tuple[str, ...] = ()
+    midnight_families: tuple[MidnightFamily, ...] = ()
 
     @property
     def liquidity_usd(self) -> float:
@@ -173,6 +181,8 @@ def load_v2_vault(chain: Chain, config: VaultConfig) -> V2Vault:
         market_allocations_usd=_market_allocations_usd(asset, adapters),
         fixed_rate_usd=asset.usd(credit),
         fixed_rate_exposures=_fixed_rate_exposures(chain, asset, credit, allocations.midnight_families),
+        midnight_adapters=tuple(a.address for a in adapters if a.kind == AdapterKind.MIDNIGHT),
+        midnight_families=allocations.midnight_families,
     )
 
 
@@ -471,7 +481,11 @@ def _alert_vault_risk(vault: V2Vault, total_risk_score: float) -> List[str]:
 
 
 def analyze_v2_vault(
-    vault: V2Vault, markets: MarketConfigs, bad_debts: Dict[str, BadDebt], failures: FailureLog
+    vault: V2Vault,
+    markets: MarketConfigs,
+    bad_debts: Dict[str, BadDebt],
+    failures: FailureLog,
+    midnight_bad_debts: tuple[_midnight.MidnightBadDebt, ...] = (),
 ) -> None:
     """Run all v2 monitoring checks for a single vault above the TVL minimum.
 
@@ -493,8 +507,54 @@ def analyze_v2_vault(
         undelivered += score_market_allocations(vault, markets, bad_debts)
     with failures.guard(f"{label} liquidity"):
         undelivered += check_low_liquidity(vault)
+    with failures.guard(f"{label} Midnight bad debt"):
+        undelivered += check_midnight_bad_debt(vault, midnight_bad_debts)
     for failure in undelivered:
         failures.record(f"{label} undelivered alert", failure)
+
+
+def check_midnight_bad_debt(vault: V2Vault, bad_debts: Iterable[_midnight.MidnightBadDebt]) -> List[str]:
+    """Alert on bad debt in the Midnight markets a vault can buy or holds credit in.
+
+    A market counts when the vault has its family's cap, whether or not the vault
+    holds credit there: bad debt in a market the vault may buy next is worth knowing
+    before the purchase. The alert is HIGH when the vault holds credit in an affected
+    family and MEDIUM otherwise.
+
+    Args:
+        vault: The vault, with its Midnight family caps.
+        bad_debts: Bad debt of the chain's Midnight markets, from ``load_chain``.
+
+    Returns:
+        The alert, if it could not be delivered.
+    """
+    families = {family.cap_id: family for family in vault.midnight_families}
+    held_usd = {exposure.label: exposure.usd for exposure in vault.fixed_rate_exposures}
+    lines: list[str] = []
+    holds_credit = False
+    for bad_debt in bad_debts:
+        market = bad_debt.market
+        family = families.get(market.cap_id)
+        if family is None or not bad_debt.is_excessive:
+            continue
+        label = _family_label(vault.chain, vault.asset, family)
+        held = held_usd.get(label, 0.0)
+        holds_credit = holds_credit or held > 0
+        qualifier = "" if bad_debt.is_complete else "at least "
+        lines.append(
+            f"- [{label}, matures {market.maturity_date}]({market.url}) (`{market.market_id}`): "
+            f"{qualifier}${vault.asset.usd(bad_debt.assets):,.2f} of debt not covered by collateral "
+            f"({bad_debt.unrealized_ratio:.2%} of credit), {bad_debt.realized_ratio:.2%} of credit written off; "
+            f"vault holds ${held:,.2f} in this market family"
+        )
+    if not lines:
+        return []
+
+    vault_url = get_vault_url(vault.address, vault.chain)
+    message = f"🚨 V2 bad debt in Midnight markets of [{vault.name}]({vault_url}) on {vault.chain.name}\n"
+    severity = AlertSeverity.HIGH if holds_credit else AlertSeverity.MEDIUM
+    failure = _send_vault_alert(Alert(severity, message + "\n".join(lines), PROTOCOL))
+    return [failure] if failure else []
 
 
 def check_low_liquidity(vault: V2Vault) -> List[str]:
@@ -554,6 +614,7 @@ class ChainData:
     vaults: List[V2Vault]
     markets: MarketConfigs
     bad_debts: Dict[str, BadDebt]
+    midnight_bad_debts: tuple[_midnight.MidnightBadDebt, ...] = ()
 
 
 def load_vaults(chain: Chain, failures: FailureLog) -> List[V2Vault]:
@@ -591,7 +652,34 @@ def load_chain(chain: Chain, failures: FailureLog) -> ChainData:
         material = {market_id for market_id, supply_usd in supplied if supply_usd >= MIN_BAD_DEBT_POSITION_USD}
         # A market without configuration fails the vaults that hold it, in score_market_allocations.
         bad_debts = load_bad_debt(chain, (markets[m] for m in sorted(material) if m in markets), failures)
-    return ChainData(vaults, markets, bad_debts)
+    midnight_bad_debts: list[_midnight.MidnightBadDebt] = []
+    with failures.guard(f"Midnight markets on {chain.name}"):
+        midnight_bad_debts = _midnight.load_bad_debt(chain, _load_midnight_markets(chain, vaults), failures)
+    return ChainData(vaults, markets, bad_debts, tuple(midnight_bad_debts))
+
+
+def _load_midnight_markets(chain: Chain, vaults: List[V2Vault]) -> List[_midnight.MidnightMarket]:
+    """Return the Midnight markets with credit that the chain's vaults can buy or hold credit in.
+
+    Each loan token's unmatured markets are read once and kept when a vault has an
+    enabled cap for their family. A market a Midnight adapter still holds credit in is
+    added even when matured, since that credit is at risk until it is redeemed.
+    """
+    enabled: dict[str, set[str]] = {}  # loan token -> cap ids of the enabled families
+    for vault in vaults:
+        cap_ids = {family.cap_id for family in vault.midnight_families if family.is_enabled}
+        if cap_ids:
+            enabled.setdefault(vault.asset.token.address.lower(), set()).update(cap_ids)
+
+    markets: dict[str, _midnight.MidnightMarket] = {}
+    for loan_token, cap_ids in sorted(enabled.items()):
+        for market in _midnight.fetch_active_markets(chain, loan_token):
+            if market.cap_id in cap_ids and market.total_units > 0:
+                markets[market.market_id] = market
+    for adapter in sorted({adapter for vault in vaults for adapter in vault.midnight_adapters}):
+        for market_id in sorted(_midnight.fetch_held_market_ids(chain, adapter) - markets.keys()):
+            markets[market_id] = _midnight.fetch_market(chain, market_id)
+    return list(markets.values())
 
 
 def main() -> None:
@@ -600,7 +688,7 @@ def main() -> None:
     failures = FailureLog()
     for _, data in load_chains(load_chain, VAULTS_V2_BY_CHAIN, failures):
         for vault in data.vaults:
-            analyze_v2_vault(vault, data.markets, data.bad_debts, failures)
+            analyze_v2_vault(vault, data.markets, data.bad_debts, failures, data.midnight_bad_debts)
 
     logger.info("Morpho V2 markets run used %d API requests", guard.requests_in_window)
     failures.failures.extend(take_metadata_failures())

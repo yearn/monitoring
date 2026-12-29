@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 from eth_abi import encode as abi_encode
 from web3 import Web3
 
-from protocols.morpho import markets, markets_v2, risk
+from protocols.morpho import _midnight, markets, markets_v2, risk
 from protocols.morpho._market_data import Market, MarketConfigs, PricedToken, Token
 from protocols.morpho._positions import BadDebt
 from protocols.morpho._read_api import MorphoApiError
@@ -21,7 +21,6 @@ from protocols.morpho._shared import (
     MorphoV2MonitoringError,
     get_vault_url,
 )
-from protocols.morpho._vault_data import MIDNIGHT_FAMILY_TAG, MIDNIGHT_FAMILY_TYPES
 from protocols.morpho.config import (
     MORPHO_BLUE_BY_CHAIN,
     YV_COLLATERAL_MARKETS_BY_ASSET,
@@ -30,7 +29,18 @@ from protocols.morpho.config import (
 )
 from protocols.morpho.markets_v2 import FixedRateExposure, LiquidityMarket, V2Vault, load_v2_vault
 from protocols.morpho.risk import MARKETS_RISK_2, get_market_risk_level, get_midnight_risk_level
-from tests.morpho_api_fakes import ADAPTER, USDC, WETH, ZERO_ADDRESS, FakeMorphoApi, http_error
+from tests.morpho_api_fakes import (
+    ADAPTER,
+    MIDNIGHT_ADAPTER,
+    NOW,
+    USDC,
+    WETH,
+    ZERO_ADDRESS,
+    FakeMorphoApi,
+    http_error,
+    midnight_family_cap,
+)
+from utils.alert import AlertSeverity
 from utils.chains import Chain
 from utils.telegram import CURATION_CHANNEL, TelegramError
 
@@ -41,25 +51,9 @@ VAULT_B = "0x" + "55" * 20
 MARKET_A = "0x" + "aa" * 32
 MARKET_B = "0x" + "bb" * 32
 IDLE = "0x" + "dd" * 32
-MIDNIGHT_ADAPTER = "0x" + "77" * 20
 CBBTC = "0x" + "cb" * 20
 MARKET_REF = "0x" + "ee" * 32
 ASSET = PricedToken(Token(USDC, "USDC", 6), 1.0)
-
-
-def _family_cap(collaterals: list[str], *, allocated: int = 0, absolute_cap: int = 10**13) -> dict[str, Any]:
-    """A Midnight market family cap of a vault that also accepts USDC, the loan token, as collateral."""
-    params = [(USDC, 98 * 10**16, 3 * 10**17, "0x" + "0c" * 20)]
-    params += [(token, 86 * 10**16, 3 * 10**17, "0x" + "0b" * 20) for token in collaterals]
-    id_data = abi_encode(MIDNIGHT_FAMILY_TYPES, [MIDNIGHT_FAMILY_TAG, params, 3 * 10**9, ZERO_ADDRESS, ZERO_ADDRESS])
-    return {
-        "cap_id": "0x" + Web3.keccak(id_data).hex().removeprefix("0x"),
-        "cap_data": "0x" + id_data.hex(),
-        "cap_type": "unknown",
-        "allocated_assets": str(allocated),
-        "absolute_cap": str(absolute_cap),
-        "relative_cap_wad": str(10**18),
-    }
 
 
 def _collateral_token_cap() -> dict[str, Any]:
@@ -324,6 +318,9 @@ class TestMorphoV2Markets(MorphoApiTestCase):
         data["allocations"].append({"adapter_address": MIDNIGHT_ADAPTER, "adapter_kind": "midnight", "caps": [cap]})
         # The API lists caps of every kind here; only the family caps matter.
         data["unscoped_caps"] = [_collateral_token_cap(), *(families or [])]
+        # No Midnight market has credit, and the adapter holds none, unless a test adds some.
+        self.api.pages.setdefault("/v0/midnight/markets", [[]])
+        self.api.add_midnight_credit(1, MIDNIGHT_ADAPTER, {})
 
     def _vault_with_midnight(self, real_assets: int | None, families: list[dict[str, Any]] | None = None) -> None:
         """A $1M vault that is all idle but $1,000 in a healthy market, plus a Midnight adapter."""
@@ -345,7 +342,9 @@ class TestMorphoV2Markets(MorphoApiTestCase):
         self._healthy_market(MARKET_A, borrow=900 * M, supply=1_000 * M)
         self.api.add_v2_vault(1, VAULT_A, total=10**12, allocations={MARKET_A: 500 * M}, liquidity_market=MARKET_A)
         # The accounting holds 200 in the family; with interest the adapter is worth 250.
-        self._add_midnight_adapter(250 * M, [_family_cap([CBBTC], allocated=200 * M), _family_cap([WETH])])
+        self._add_midnight_adapter(
+            250 * M, [midnight_family_cap([CBBTC], allocated=200 * M), midnight_family_cap([WETH])]
+        )
 
         vault = load_v2_vault(Chain.MAINNET, _config())
 
@@ -357,7 +356,7 @@ class TestMorphoV2Markets(MorphoApiTestCase):
 
     def test_vault_with_an_empty_midnight_adapter_passes_its_checks(self) -> None:
         # The adapter and its caps are set up before the first purchase.
-        self._vault_with_midnight(0, [_family_cap([CBBTC])])
+        self._vault_with_midnight(0, [midnight_family_cap([CBBTC])])
 
         self.assertEqual(self._run(_config()), ([], ""))
 
@@ -365,7 +364,7 @@ class TestMorphoV2Markets(MorphoApiTestCase):
         # 30% of the vault in cbBTC credit, in a risk-1 vault: fine at tier 1, as the
         # same share of the variable cbBTC market would be.
         self._rate_cbbtc(1)
-        self._vault_with_midnight(3 * 10**11, [_family_cap([CBBTC], allocated=3 * 10**11)])
+        self._vault_with_midnight(3 * 10**11, [midnight_family_cap([CBBTC], allocated=3 * 10**11)])
 
         with self.assertLogs("morpho.markets_v2", level="INFO") as logs:
             self.assertEqual(self._run(_config()), ([], ""))
@@ -381,7 +380,7 @@ class TestMorphoV2Markets(MorphoApiTestCase):
 
     def test_midnight_credit_follows_its_reference_market_to_a_higher_tier(self) -> None:
         self._rate_cbbtc(3)
-        self._vault_with_midnight(3 * 10**11, [_family_cap([CBBTC], allocated=3 * 10**11)])
+        self._vault_with_midnight(3 * 10**11, [midnight_family_cap([CBBTC], allocated=3 * 10**11)])
 
         (message,), error = self._run(_config())
 
@@ -391,7 +390,7 @@ class TestMorphoV2Markets(MorphoApiTestCase):
 
     def test_midnight_credit_against_an_unlisted_collateral_is_tier_five(self) -> None:
         self.api.add_token(1, CBBTC, "cbBTC", 8)
-        self._vault_with_midnight(3 * 10**11, [_family_cap([CBBTC], allocated=3 * 10**11)])
+        self._vault_with_midnight(3 * 10**11, [midnight_family_cap([CBBTC], allocated=3 * 10**11)])
 
         messages, error = self._run(_config())
 
@@ -401,7 +400,7 @@ class TestMorphoV2Markets(MorphoApiTestCase):
 
     def test_midnight_credit_in_no_family_is_tier_five(self) -> None:
         # The adapter is worth something, but no family cap accounts for it.
-        self._vault_with_midnight(10**11, [_family_cap([CBBTC])])
+        self._vault_with_midnight(10**11, [midnight_family_cap([CBBTC])])
 
         vault = load_v2_vault(Chain.MAINNET, _config())
 
@@ -410,7 +409,7 @@ class TestMorphoV2Markets(MorphoApiTestCase):
         )
 
     def test_midnight_adapter_without_a_value_fails_the_vault(self) -> None:
-        self._vault_with_midnight(None, [_family_cap([CBBTC])])
+        self._vault_with_midnight(None, [midnight_family_cap([CBBTC])])
 
         messages, error = self._run(_config())
 
@@ -427,7 +426,7 @@ class TestMorphoV2Markets(MorphoApiTestCase):
         self.assertIn("Morpho API omitted unscoped_caps", error)
 
     def test_midnight_family_cap_that_cannot_be_decoded_fails_the_vault(self) -> None:
-        cap = _family_cap([CBBTC])
+        cap = midnight_family_cap([CBBTC])
         cap["cap_data"] = cap["cap_data"][:-64]  # the enter gate is cut off
         self._vault_with_midnight(10**11, [cap])
 
@@ -458,6 +457,238 @@ class TestMorphoV2Markets(MorphoApiTestCase):
         self.api.routes[f"/v0/vaults-v2/1:{VAULT_A}/allocations"] = {"data": {"allocations": []}}
         with self.assertRaisesRegex(MorphoApiError, "missing from the vault's adapters"):
             load_v2_vault(Chain.MAINNET, _config())
+
+
+class TestMidnightBadDebt(MorphoApiTestCase):
+    """Bad debt of the Midnight markets a vault has a family cap for, or holds credit in."""
+
+    MARKET = "0x" + "a1" * 32
+    OTHER = "0x" + "b2" * 32
+    CREDIT = 10**12  # $1M of credit; the alert threshold is 0.5% of it, $5,000
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.api.add_token(1, CBBTC, "cbBTC", 8)
+        # cbBTC credit is tier 1, so holding some raises no allocation alert of its own.
+        references = {Chain.MAINNET: {(USDC.lower(), CBBTC): MARKET_REF}}
+        self.enterContext(patch.object(risk, "MIDNIGHT_REFERENCE_MARKETS", references))
+        self.enterContext(patch.dict(risk._MARKET_RISK_LEVELS, {(Chain.MAINNET, MARKET_REF): 1}))
+
+    def _vault(self, families: list[dict[str, Any]] | None = None, real_assets: int = 0) -> None:
+        """A healthy $1M vault with a Midnight adapter and a cap for the cbBTC family."""
+        self._healthy_market(MARKET_A)
+        self.api.add_v2_vault(
+            1, VAULT_A, total=10**12, idle=10**12, allocations={MARKET_A: 10**9}, liquidity_market=MARKET_A
+        )
+        data = self.api.routes[f"/v0/vaults-v2/1:{VAULT_A}/allocations"]["data"]
+        cap = {"cap_type": "adapter", "real_assets": str(real_assets), "allocated_assets": "0"}
+        data["allocations"].append({"adapter_address": MIDNIGHT_ADAPTER, "adapter_kind": "midnight", "caps": [cap]})
+        data["unscoped_caps"] = [midnight_family_cap([CBBTC])] if families is None else families
+        self.api.pages.setdefault("/v0/midnight/markets", [[]])
+        self.api.add_midnight_credit(1, MIDNIGHT_ADAPTER, {})
+
+    def _run(self, side_effect: Any = None) -> tuple[list[Any], str]:
+        """Run the V2 job; return the alerts sent and the error raised at its end."""
+        error = ""
+        with (
+            patch.object(markets_v2, "VAULTS_V2_BY_CHAIN", {Chain.MAINNET: (_config(),)}),
+            patch.object(markets_v2, "send_alert", side_effect=side_effect) as send,
+        ):
+            try:
+                markets_v2.main()
+            except MorphoV2MonitoringError as e:
+                error = str(e)
+        return [call.args[0] for call in send.call_args_list], error
+
+    def _positions_read(self, market_id: str) -> int:
+        return self.api.requests.count(f"/v0/midnight/markets/{market_id}/positions")
+
+    def test_covered_debt_does_not_alert(self) -> None:
+        self._vault()
+        self.api.add_midnight_market(
+            1, self.MARKET, [CBBTC], units=self.CREDIT, positions=[[(self.CREDIT, {CBBTC: 2 * self.CREDIT})]]
+        )
+
+        self.assertEqual(self._run(), ([], ""))
+        self.assertEqual(self._positions_read(self.MARKET), 1)
+
+    def test_uncovered_debt_above_the_threshold_alerts(self) -> None:
+        self._vault()
+        # One borrower owes $100,000 against $90,000 of collateral: 1% of the credit.
+        positions = [[(9 * 10**11, {CBBTC: 2 * 10**12}), (10**11, {CBBTC: 9 * 10**10})]]
+        self.api.add_midnight_market(1, self.MARKET, [CBBTC], units=self.CREDIT, positions=positions, maturity=NOW)
+
+        (alert,), error = self._run()
+
+        self.assertEqual(error, "")
+        # The vault holds no credit there yet: a warning before the next purchase.
+        self.assertEqual(alert.severity, AlertSeverity.MEDIUM)
+        self.assertIn("V2 bad debt in Midnight markets of [Example]", alert.message)
+        self.assertIn(
+            f"[Midnight cbBTC/USDC, matures 2027-01-15](https://markets.morpho.org/markets/ethereum/0x{'fa' * 32}/{NOW})"
+            f" (`{self.MARKET}`): $10,000.00 of debt not covered by collateral (1.00% of credit), "
+            "0.00% of credit written off; vault holds $0.00 in this market family",
+            alert.message,
+        )
+
+    def test_bad_debt_in_a_family_the_vault_holds_is_high(self) -> None:
+        self._vault([midnight_family_cap([CBBTC], allocated=10**11)], real_assets=10**11)
+        positions = [[(10**11, {CBBTC: 9 * 10**10})]]
+        self.api.add_midnight_market(1, self.MARKET, [CBBTC], units=self.CREDIT, positions=positions)
+
+        (alert,), _ = self._run()
+
+        self.assertEqual(alert.severity, AlertSeverity.HIGH)
+        self.assertIn("vault holds $100,000.00 in this market family", alert.message)
+
+    def test_debt_at_the_threshold_does_not_alert(self) -> None:
+        self._vault()
+        # Exactly 0.5% of the credit is uncovered.
+        positions = [[(10**11, {CBBTC: 10**11 - 5 * 10**9})]]
+        self.api.add_midnight_market(1, self.MARKET, [CBBTC], units=self.CREDIT, positions=positions)
+
+        self.assertEqual(self._run(), ([], ""))
+
+    def test_written_off_credit_alerts_after_the_borrower_is_gone(self) -> None:
+        self._vault()
+        # A liquidation wrote off 2% of the credit; only lenders are left in the market.
+        loss_factor = _midnight.MAX_LOSS_FACTOR // 50
+        self.api.add_midnight_market(
+            1, self.MARKET, [CBBTC], units=self.CREDIT, positions=[[(0, {})]], loss_factor=loss_factor
+        )
+
+        (alert,), _ = self._run()
+
+        self.assertIn(
+            "$0.00 of debt not covered by collateral (0.00% of credit), 2.00% of credit written off", alert.message
+        )
+
+    def test_debt_is_covered_by_the_sum_of_its_collaterals(self) -> None:
+        self._vault([midnight_family_cap([CBBTC, WETH])])
+        # $100,000 of debt against $60,000 of cbBTC and $50,000 of the loan token itself.
+        positions = [[(10**11, {CBBTC: 6 * 10**10, USDC: 5 * 10**10})]]
+        self.api.add_midnight_market(1, self.MARKET, [CBBTC, WETH], units=self.CREDIT, positions=positions)
+
+        self.assertEqual(self._run(), ([], ""))
+
+    def test_each_collateral_is_valued_at_its_own_oracle(self) -> None:
+        self._vault()
+        cheap = Web3.to_checksum_address("0x0c" + CBBTC[4:])
+        prices = lambda _chain, oracles: {oracle: PAR // 2 if oracle == cheap else PAR for oracle in oracles}  # noqa: E731
+        positions = [[(10**11, {CBBTC: 10**11, USDC: 4 * 10**10})]]
+        self.api.add_midnight_market(1, self.MARKET, [CBBTC], units=self.CREDIT, positions=positions)
+
+        with patch("protocols.morpho._positions.read_oracle_prices", side_effect=prices):
+            (alert,), _ = self._run()
+
+        # cbBTC is worth $50,000 at half price; with $40,000 of USDC, $10,000 is uncovered.
+        self.assertIn("$10,000.00 of debt not covered by collateral (1.00% of credit)", alert.message)
+
+    def test_markets_without_a_cap_or_without_credit_are_not_read(self) -> None:
+        self._vault([midnight_family_cap([CBBTC]), midnight_family_cap([WETH], absolute_cap=0)])
+        bad = [[(10**11, {CBBTC: 1})]]
+        self.api.add_midnight_market(1, self.MARKET, [CBBTC], units=0, positions=bad)  # no credit
+        self.api.add_midnight_market(1, self.OTHER, [WETH], units=self.CREDIT, positions=bad)  # zero cap
+        self.api.add_midnight_market(1, MARKET_B, [CBBTC, WETH], units=self.CREDIT, positions=bad)  # no cap
+
+        self.assertEqual(self._run(), ([], ""))
+        for market_id in (self.MARKET, self.OTHER, MARKET_B):
+            self.assertEqual(self._positions_read(market_id), 0, market_id)
+
+    def test_matured_market_the_adapter_still_holds_is_checked(self) -> None:
+        self._vault([midnight_family_cap([CBBTC], allocated=10**11)], real_assets=10**11)
+        positions = [[(10**11, {CBBTC: 9 * 10**10})]]
+        self.api.add_midnight_market(
+            1, self.MARKET, [CBBTC], units=self.CREDIT, positions=positions, maturity=NOW - 86_400, active=False
+        )
+        self.api.add_midnight_credit(1, MIDNIGHT_ADAPTER, {self.MARKET: 10**11})
+
+        (alert,), error = self._run()
+
+        self.assertEqual(error, "")
+        self.assertEqual(alert.severity, AlertSeverity.HIGH)
+        self.assertIn(f"(`{self.MARKET}`): $10,000.00 of debt not covered", alert.message)
+
+    def test_reading_stops_once_the_threshold_cannot_be_reached(self) -> None:
+        self._vault()
+        # The first page holds 99.9% of the credit, all covered: the rest cannot reach 0.5%.
+        pages = [[(999 * 10**9, {CBBTC: 2 * 10**12})], [(10**9, {CBBTC: 1})]]
+        self.api.add_midnight_market(1, self.MARKET, [CBBTC], units=self.CREDIT, positions=pages)
+
+        self.assertEqual(self._run(), ([], ""))
+        self.assertEqual(self._positions_read(self.MARKET), 1)
+
+    def test_every_page_is_read_while_the_threshold_can_be_reached(self) -> None:
+        self._vault()
+        pages = [[(9 * 10**11, {CBBTC: 2 * 10**12})], [(10**11, {CBBTC: 9 * 10**10})]]
+        self.api.add_midnight_market(1, self.MARKET, [CBBTC], units=self.CREDIT, positions=pages)
+
+        (alert,), _ = self._run()
+
+        self.assertEqual(self._positions_read(self.MARKET), 2)
+        self.assertIn("$10,000.00 of debt not covered", alert.message)
+
+    def test_failed_page_after_the_threshold_reports_at_least_what_was_found(self) -> None:
+        self._vault()
+        pages: list[Any] = [[(10**11, {CBBTC: 9 * 10**10})], http_error(503)]
+        self.api.add_midnight_market(1, self.MARKET, [CBBTC], units=self.CREDIT, positions=[pages[0]])
+        self.api.pages[f"/v0/midnight/markets/{self.MARKET}/positions"].append(pages[1])
+
+        (alert,), error = self._run()
+
+        self.assertEqual(error, "")
+        self.assertIn("at least $10,000.00 of debt not covered", alert.message)
+
+    def test_unreadable_market_fails_the_run_without_hiding_the_others(self) -> None:
+        self._vault()
+        self.api.add_midnight_market(1, self.MARKET, [CBBTC], units=self.CREDIT)
+        self.api.pages[f"/v0/midnight/markets/{self.MARKET}/positions"] = [http_error(503)]
+        self.api.add_midnight_market(
+            1, self.OTHER, [CBBTC], units=self.CREDIT, positions=[[(10**11, {CBBTC: 9 * 10**10})]]
+        )
+
+        (alert,), error = self._run()
+
+        self.assertIn(f"(`{self.OTHER}`)", alert.message)
+        self.assertIn(f"bad debt of Midnight market {self.MARKET} on MAINNET", error)
+
+    def test_collateral_the_market_does_not_list_fails_the_market(self) -> None:
+        self._vault()
+        self.api.add_midnight_market(1, self.MARKET, [CBBTC], units=self.CREDIT, positions=[[(10**11, {WETH: 10**11})]])
+
+        messages, error = self._run()
+
+        self.assertEqual(messages, [])
+        self.assertIn("which the market does not accept as collateral", error)
+
+    def test_failed_oracle_fails_the_market(self) -> None:
+        self._vault()
+        self.api.add_midnight_market(1, self.MARKET, [CBBTC], units=self.CREDIT, positions=[[(10**11, {CBBTC: 1})]])
+        broken = lambda _chain, oracles: dict.fromkeys(oracles, ValueError("execution reverted"))  # noqa: E731
+
+        with patch("protocols.morpho._positions.read_oracle_prices", side_effect=broken):
+            messages, error = self._run()
+
+        self.assertEqual(messages, [])
+        self.assertIn("price() failed: ValueError: execution reverted", error)
+
+    def test_vault_without_a_midnight_adapter_reads_no_midnight_route(self) -> None:
+        self._healthy_market(MARKET_A)
+        self.api.add_v2_vault(
+            1, VAULT_A, total=10**12, idle=10**12, allocations={MARKET_A: 10**9}, liquidity_market=MARKET_A
+        )
+
+        self.assertEqual(self._run(), ([], ""))
+        self.assertFalse([path for path in self.api.requests if "midnight" in path])
+
+    def test_market_cap_id_matches_the_vaults_family_cap(self) -> None:
+        self._vault()
+        self.api.add_midnight_market(1, self.MARKET, [CBBTC], units=self.CREDIT)
+
+        (market,) = _midnight.fetch_active_markets(Chain.MAINNET, USDC)
+
+        self.assertEqual(market.cap_id, midnight_family_cap([CBBTC])["cap_id"])
+        self.assertNotEqual(market.cap_id, midnight_family_cap([WETH])["cap_id"])
 
 
 class TestMorphoV2Liquidity(MorphoApiTestCase):
