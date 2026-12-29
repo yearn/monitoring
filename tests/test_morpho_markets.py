@@ -544,11 +544,11 @@ class TestMidnightBadDebt(MorphoApiTestCase):
         self.api.pages.setdefault("/v0/midnight/markets", [[]])
         self.api.add_midnight_credit(1, MIDNIGHT_ADAPTER, {})
 
-    def _run(self, side_effect: Any = None) -> tuple[list[Any], str]:
+    def _run(self, side_effect: Any = None, configs: tuple[VaultConfig, ...] | None = None) -> tuple[list[Any], str]:
         """Run the V2 job; return the alerts sent and the error raised at its end."""
         error = ""
         with (
-            patch.object(markets_v2, "VAULTS_V2_BY_CHAIN", {Chain.MAINNET: (_config(),)}),
+            patch.object(markets_v2, "VAULTS_V2_BY_CHAIN", {Chain.MAINNET: configs or (_config(),)}),
             patch.object(markets_v2, "send_alert", side_effect=side_effect) as send,
         ):
             try:
@@ -665,6 +665,57 @@ class TestMidnightBadDebt(MorphoApiTestCase):
         self.assertEqual(error, "")
         self.assertEqual(alert.severity, AlertSeverity.HIGH)
         self.assertIn(f"(`{self.MARKET}`): $10,000.00 of debt not covered", alert.message)
+
+    def test_held_market_without_a_family_cap_is_reported(self) -> None:
+        # The API lists no cap for the family the adapter holds credit in.
+        self._vault([midnight_family_cap([WETH])], real_assets=10**11)
+        self._market_with_bad_debt(self.MARKET)
+        self.api.add_midnight_credit(1, MIDNIGHT_ADAPTER, {self.MARKET: 10**11})
+
+        # The unattributed credit is scored at tier 5, which raises alerts of its own.
+        alerts, _ = self._run()
+
+        alert = next(alert for alert in alerts if "bad debt in Midnight markets" in alert.message)
+        self.assertEqual(alert.severity, AlertSeverity.HIGH)
+        self.assertIn(f"(`{self.MARKET}`): $10,000.00 of debt not covered", alert.message)
+        self.assertIn("vault holds credit in this market, which none of its family caps covers", alert.message)
+
+    def test_vault_that_disabled_a_family_is_not_warned_about_another_vaults_market(self) -> None:
+        self._vault()
+        self._market_with_bad_debt(self.MARKET)
+        self.api.add_v2_vault(
+            1, VAULT_B, total=10**12, idle=10**12, allocations={MARKET_A: 10**9}, liquidity_market=MARKET_A
+        )
+        other_adapter = "0x" + "78" * 20
+        data = self.api.routes[f"/v0/vaults-v2/1:{VAULT_B}/allocations"]["data"]
+        cap = {"cap_type": "adapter", "real_assets": "0", "allocated_assets": "0"}
+        data["allocations"].append({"adapter_address": other_adapter, "adapter_kind": "midnight", "caps": [cap]})
+        data["unscoped_caps"] = [midnight_family_cap([CBBTC], absolute_cap=0)]
+        self.api.add_midnight_credit(1, other_adapter, {})
+
+        (alert,), error = self._run(configs=(_config(), _config("Other", VAULT_B)))
+
+        self.assertEqual(error, "")
+        self.assertIn("[Example]", alert.message)
+
+    def test_credit_in_a_family_disabled_since_still_alerts(self) -> None:
+        self._vault([midnight_family_cap([CBBTC], allocated=10**11, absolute_cap=0)], real_assets=10**11)
+        self._market_with_bad_debt(self.MARKET)
+        self.api.add_midnight_credit(1, MIDNIGHT_ADAPTER, {self.MARKET: 10**11})
+
+        (alert,), _ = self._run()
+
+        self.assertEqual(alert.severity, AlertSeverity.HIGH)
+        self.assertIn("vault holds $100,000.00 in this market family", alert.message)
+
+    def test_market_with_credit_but_no_positions_fails_the_run(self) -> None:
+        self._vault()
+        self.api.add_midnight_market(1, self.MARKET, [CBBTC], units=self.CREDIT, positions=[[]])
+
+        alerts, error = self._run()
+
+        self.assertEqual(alerts, [])
+        self.assertIn(f"Morpho API returned no positions of Midnight market {self.MARKET}", error)
 
     def test_reading_stops_once_the_threshold_cannot_be_reached(self) -> None:
         self._vault()

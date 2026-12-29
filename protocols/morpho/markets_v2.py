@@ -133,6 +133,8 @@ class V2Vault:
     # The vault's Midnight adapters and the market families it has a cap for.
     midnight_adapters: tuple[str, ...] = ()
     midnight_families: tuple[MidnightFamily, ...] = ()
+    # Midnight markets the adapters hold credit in, filled in by ``load_chain``.
+    midnight_market_ids: set[str] = field(default_factory=set)
 
     @property
     def liquidity_usd(self) -> float:
@@ -246,7 +248,7 @@ def _fixed_rate_assets(adapters: tuple[V2Adapter, ...]) -> int:
     return total
 
 
-def _family_label(chain: Chain, asset: PricedToken, family: MidnightFamily) -> str:
+def _family_label(chain: Chain, asset: PricedToken, family: MidnightFamily | _midnight.MidnightMarket) -> str:
     """Name a Midnight family by its collaterals, such as ``Midnight cbBTC/USDC``.
 
     The loan token is left out of the collaterals: posting it adds no risk.
@@ -534,12 +536,14 @@ def analyze_v2_vault(
 def check_midnight_bad_debt(vault: V2Vault, bad_debts: Iterable[_midnight.MidnightBadDebt]) -> List[str]:
     """Alert on bad debt in the Midnight markets a vault can buy or holds credit in.
 
-    A market counts when the vault has its family's cap, whether or not the vault
-    holds credit there: bad debt in a market the vault may buy next is worth knowing
-    before the purchase. The alert is HIGH when the vault holds credit in an affected
-    family and MEDIUM otherwise. Credit is matched to a family by its cap id, never by
-    its name, which several families can share. Credit that no family accounts for may
-    be in an affected one, so it makes the alert HIGH too.
+    ``bad_debts`` covers every vault of the chain. A market counts for this one when it
+    can buy there (its family's caps are above zero), holds credit in the family, or its
+    adapters hold credit in the market itself, with or without a family cap. Bad debt in
+    a market the vault may buy next is worth knowing before the purchase. The alert is
+    HIGH when the vault holds credit in an affected market or family and MEDIUM
+    otherwise. Credit is matched to a family by its cap id, never by its name, which
+    several families can share. Credit that no family accounts for may be in an affected
+    one, so it makes the alert HIGH too.
 
     Args:
         vault: The vault, with its Midnight family caps.
@@ -560,18 +564,25 @@ def check_midnight_bad_debt(vault: V2Vault, bad_debts: Iterable[_midnight.Midnig
     holds_credit = False
     for bad_debt in bad_debts:
         market = bad_debt.market
-        family = families.get(market.cap_id)
-        if family is None or not bad_debt.is_excessive:
+        if not bad_debt.is_excessive:
             continue
-        label = _family_label(vault.chain, vault.asset, family)
-        held = held_usd.get(family.cap_id, 0.0)
-        holds_credit = holds_credit or held > 0
+        family = families.get(market.cap_id)
+        held = held_usd.get(market.cap_id, 0.0)
+        in_market = market.market_id in vault.midnight_market_ids
+        can_buy = family is not None and family.is_enabled
+        if not (can_buy or held > 0 or in_market):
+            continue
+        label = _family_label(vault.chain, vault.asset, market)
+        holds_credit = holds_credit or held > 0 or in_market
+        holding = f"vault holds ${held:,.2f} in this market family"
+        if in_market and family is None:
+            holding = "vault holds credit in this market, which none of its family caps covers"
         qualifier = "" if bad_debt.is_complete else "at least "
         lines.append(
             f"- [{label}, matures {market.maturity_date}]({market.url}) (`{market.market_id}`): "
             f"{qualifier}${vault.asset.usd(bad_debt.assets):,.2f} of debt not covered by collateral "
             f"({bad_debt.unrealized_ratio:.2%} of credit), {bad_debt.realized_ratio:.2%} of credit written off; "
-            f"vault holds ${held:,.2f} in this market family"
+            f"{holding}"
         )
     if not lines:
         return []
@@ -694,7 +705,9 @@ def _load_midnight_markets(chain: Chain, vaults: List[V2Vault], failures: Failur
 
     Each loan token's unmatured markets are read once and kept when a vault has an
     enabled cap for their family. A market a Midnight adapter still holds credit in is
-    added even when matured, since that credit is at risk until it is redeemed.
+    added even when matured, since that credit is at risk until it is redeemed. It is
+    also noted on the vault (``midnight_market_ids``), so its bad debt is reported there
+    whatever the vault's caps are.
 
     Every request is guarded on its own: a failed one is recorded on ``failures`` and
     the markets the other requests found are still returned, so their bad debt is
@@ -717,11 +730,11 @@ def _load_midnight_markets(chain: Chain, vaults: List[V2Vault], failures: Failur
                 with failures.guard(f"Midnight market {market.market_id} on {chain.name}"):
                     if market.cap_id in cap_ids:
                         markets[market.market_id] = market
-    for adapter in sorted({adapter for vault in vaults for adapter in vault.midnight_adapters}):
-        held: set[str] = set()
-        with failures.guard(f"Midnight positions of adapter {adapter} on {chain.name}"):
-            held = _midnight.fetch_held_market_ids(chain, adapter)
-        for market_id in sorted(held - markets.keys()):
+    for vault in vaults:
+        for adapter in vault.midnight_adapters:
+            with failures.guard(f"Midnight positions of adapter {adapter} on {chain.name}"):
+                vault.midnight_market_ids |= _midnight.fetch_held_market_ids(chain, adapter)
+        for market_id in sorted(vault.midnight_market_ids - markets.keys()):
             with failures.guard(f"Midnight market {market_id} on {chain.name}"):
                 markets[market_id] = _midnight.fetch_market(chain, market_id)
     return list(markets.values())

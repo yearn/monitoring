@@ -226,7 +226,8 @@ def fetch_bad_debt(market: MidnightMarket, oracle_prices: dict[str, int | Except
 
     Raises:
         MorphoApiError: If an oracle or a page cannot be read before bad debt above the
-            threshold is found or ruled out.
+            threshold is found or ruled out, or if no position is returned: someone
+            holds the market's credit, so an empty list is not the market's.
     """
     context = f"positions of Midnight market {market.market_id} on {market.chain.name}"
     prices: dict[str, int] = {}
@@ -244,7 +245,9 @@ def fetch_bad_debt(market: MidnightMarket, oracle_prices: dict[str, int | Except
     realized_ratio = 0.0
     try:
         for page, rows in enumerate(_iter_positions(market)):
-            if rows and page == 0:
+            if page == 0:
+                if not rows:
+                    raise MorphoApiError(f"Morpho API returned no {context}, which has {market.total_units} of credit")
                 # Every position of a market reports the market's current loss factor.
                 realized_ratio = require_int(rows[0], "loss_factor", context) / MAX_LOSS_FACTOR
             borrowers = [row for row in rows if require_int(row, "debt", context) > 0]
