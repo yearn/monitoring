@@ -666,7 +666,7 @@ class TestMorphoV2PendingVerification(unittest.TestCase):
             patch("protocols.morpho.governance_v2.adapter_timelocks_v2.load_adapter_states", return_value=[]),
             patch(
                 "protocols.morpho.governance_v2.diff_and_alert",
-                side_effect=lambda vault, states: diffed.append(vault),
+                side_effect=lambda vault, states, midnight_states: diffed.append(vault),
             ),
             self.assertRaisesRegex(MorphoV2MonitoringError, "pending operations on MAINNET: receipt batch timed out"),
         ):
@@ -827,7 +827,7 @@ class TestMorphoV2GovernanceMainAdapters(unittest.TestCase):
             ) as load,
             patch(
                 "protocols.morpho.governance_v2.diff_and_alert",
-                side_effect=lambda vault, states: diffed.append((vault, states)),
+                side_effect=lambda vault, states, midnight_states: diffed.append((vault, states)),
             ),
             self.assertRaisesRegex(MorphoV2MonitoringError, "adapters on MAINNET: ValueError"),
         ):

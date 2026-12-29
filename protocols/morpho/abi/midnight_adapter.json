@@ -1,0 +1,142 @@
+[
+    {
+        "type": "function",
+        "name": "parentVault",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [
+            {
+                "name": "",
+                "type": "address"
+            }
+        ]
+    },
+    {
+        "type": "function",
+        "name": "maxTtm",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [
+            {
+                "name": "",
+                "type": "uint128"
+            }
+        ]
+    },
+    {
+        "type": "function",
+        "name": "maxMarkets",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [
+            {
+                "name": "",
+                "type": "uint256"
+            }
+        ]
+    },
+    {
+        "type": "function",
+        "name": "marketIdsLength",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [
+            {
+                "name": "",
+                "type": "uint256"
+            }
+        ]
+    },
+    {
+        "type": "function",
+        "name": "marketIds",
+        "stateMutability": "view",
+        "inputs": [
+            {
+                "name": "index",
+                "type": "uint256"
+            }
+        ],
+        "outputs": [
+            {
+                "name": "",
+                "type": "bytes32"
+            }
+        ]
+    },
+    {
+        "type": "function",
+        "name": "marketData",
+        "stateMutability": "view",
+        "inputs": [
+            {
+                "name": "marketId",
+                "type": "bytes32"
+            }
+        ],
+        "outputs": [
+            {
+                "name": "netCredit",
+                "type": "uint128"
+            },
+            {
+                "name": "netRate",
+                "type": "uint64"
+            },
+            {
+                "name": "maturity",
+                "type": "uint40"
+            },
+            {
+                "name": "index",
+                "type": "uint8"
+            },
+            {
+                "name": "forceSellable",
+                "type": "bool"
+            },
+            {
+                "name": "forceRemoved",
+                "type": "bool"
+            },
+            {
+                "name": "minNetForceSellPrice",
+                "type": "uint256"
+            }
+        ]
+    },
+    {
+        "type": "function",
+        "name": "timelock",
+        "stateMutability": "view",
+        "inputs": [
+            {
+                "name": "selector",
+                "type": "bytes4"
+            }
+        ],
+        "outputs": [
+            {
+                "name": "",
+                "type": "uint256"
+            }
+        ]
+    },
+    {
+        "type": "function",
+        "name": "executableAt",
+        "stateMutability": "view",
+        "inputs": [
+            {
+                "name": "data",
+                "type": "bytes"
+            }
+        ],
+        "outputs": [
+            {
+                "name": "",
+                "type": "uint256"
+            }
+        ]
+    }
+]

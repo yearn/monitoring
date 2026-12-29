@@ -25,6 +25,8 @@ left out of the diff, the others are still diffed, and the run raises at the end
 
 ``MorphoMarketV1AdapterV2``'s own timelock (``burnShares``) is not exposed by the
 Morpho API; ``adapter_timelocks_v2`` reads it on-chain with a few batched calls.
+``midnight_adapter_timelocks_v2`` does the same for a ``MidnightAdapter``
+(``forceRemove``, ``setForceSellable`` and its buying limits).
 """
 
 from __future__ import annotations
@@ -36,7 +38,7 @@ from typing import Any, Dict, List
 
 from web3 import Web3
 
-from protocols.morpho import adapter_timelocks_v2
+from protocols.morpho import adapter_timelocks_v2, midnight_adapter_timelocks_v2
 from protocols.morpho._alerts import LiveExpectation, VaultDiff, due_loss_notice, governance_lock, send_vault_alerts
 from protocols.morpho._market_data import take_metadata_failures
 from protocols.morpho._parallel import read_parallel
@@ -63,6 +65,7 @@ from protocols.morpho._vault_data import (
 from protocols.morpho.adapter_timelocks_v2 import AdapterTimelockState
 from protocols.morpho.config import VAULTS_V2_BY_CHAIN, VaultConfig, iter_vaults
 from protocols.morpho.live_audit import record_daily_findings
+from protocols.morpho.midnight_adapter_timelocks_v2 import MidnightAdapterState
 from protocols.morpho.v2_decoders import (
     decode_call,
     decode_submit,
@@ -156,6 +159,11 @@ class V2GovernanceSnapshot:
     def market_v1_adapters(self) -> List[str]:
         """Adapters with their own timelock (``MorphoMarketV1AdapterV2``)."""
         return sorted(a for a, kind in self.adapter_kinds.items() if kind in MARKET_ADAPTER_KINDS)
+
+    @property
+    def midnight_adapters(self) -> List[str]:
+        """Midnight adapters, which have their own timelock too (``MidnightAdapter``)."""
+        return sorted(a for a, kind in self.adapter_kinds.items() if kind == AdapterKind.MIDNIGHT)
 
 
 # ----------------------------------------------------------------------------
@@ -777,6 +785,7 @@ def diff_set(snapshot: V2GovernanceSnapshot, set_name: str, current: List[str] |
 def diff_and_alert(
     snapshot: V2GovernanceSnapshot,
     adapter_states: List[AdapterTimelockState] | None = None,
+    midnight_states: List[MidnightAdapterState] | None = None,
 ) -> None:
     """Diff a vault's snapshot against persisted state and emit one grouped alert.
 
@@ -793,6 +802,7 @@ def diff_and_alert(
 
     ``adapter_states`` are the on-chain adapter timelock reads; ``None`` skips the
     adapter diff (e.g. when the RPC read failed) so its cache is left untouched.
+    ``midnight_states`` are the same for the vault's Midnight adapters.
     """
     # The lock keeps the live consumer from alerting the same change in between.
     with governance_lock(snapshot.address):
@@ -807,6 +817,15 @@ def diff_and_alert(
         diff_set(snapshot, "adapters", snapshot.adapters, diff)
         for state in adapter_states or []:
             adapter_timelocks_v2.diff_adapter(snapshot.chain, snapshot.total_assets, state, diff)
+        for midnight_state in midnight_states or []:
+            midnight_adapter_timelocks_v2.diff_adapter(
+                snapshot.chain,
+                snapshot.total_assets,
+                snapshot.asset_decimals,
+                snapshot.asset_symbol or None,
+                midnight_state,
+                diff,
+            )
         send_vault_alerts(vault_header(snapshot), diff.alerts, PROTOCOL)
         diff.commit()
         record_daily_findings(snapshot.chain, snapshot.address, diff.alerts)
@@ -832,8 +851,13 @@ def main() -> None:
             # A failed read still runs the snapshot diff; the adapter cache is left untouched until one succeeds.
             with failures.guard(f"{vault.name} adapters on {chain.name}"):
                 adapter_states = adapter_timelocks_v2.load_adapter_states(vault.chain, vault.market_v1_adapters)
+            midnight_states: List[MidnightAdapterState] | None = None
+            with failures.guard(f"{vault.name} Midnight adapters on {chain.name}"):
+                midnight_states = midnight_adapter_timelocks_v2.load_adapter_states(
+                    vault.chain, vault.midnight_adapters
+                )
             with failures.guard(label):
-                diff_and_alert(vault, adapter_states)
+                diff_and_alert(vault, adapter_states, midnight_states)
 
     failures.failures.extend(take_metadata_failures())
     failures.raise_if_any("Failed Morpho Vault V2 governance checks", MorphoV2MonitoringError)
