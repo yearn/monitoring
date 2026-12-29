@@ -2,6 +2,7 @@ import importlib.util
 import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import MagicMock, Mock
@@ -11,7 +12,7 @@ from web3.exceptions import ContractLogicError
 
 from utils import paths, store
 from utils.alert import Alert
-from utils.defillama_verified import DefiLlamaVerifiedError, parse_report
+from utils.defillama_verified import DefiLlamaVerifiedError, VerifiedLoan, VerifiedLoanReport, parse_report
 from utils.telegram import TelegramError
 
 
@@ -946,15 +947,22 @@ def test_main_keeps_withdrawal_and_shutdown_alerts_when_liquidity_check_fails(
     assert module.CACHE_KEY_IDLE_LIQUIDITY_ALERTED not in cache
 
 
+def load_current_verified_report(module: ModuleType, now: datetime) -> VerifiedLoanReport:
+    """Parse the captured record and add WTDS, which DefiLlama listed after the capture."""
+    path = Path(__file__).with_name("fixtures") / "defillama_verified_3jane.json"
+    report = parse_report(json.loads(path.read_text()), module.VERIFIED_FEED, now)
+    wtds = VerifiedLoan(principal_usd=Decimal(1_560_321), report_date=now.date(), collateral_usd=Decimal(2_744_279))
+    return replace(report, loans={**report.loans, ("Warehouse Loans", "WTDS"): wtds})
+
+
 def test_verified_availability_escalates_and_rearms(monkeypatch: pytest.MonkeyPatch) -> None:
     """Persist and escalate consecutive failures, then re-arm on a valid response."""
     module = load_3jane_module()
     cache = stub_cache(monkeypatch, module)
     alerts: list[Alert] = []
     monkeypatch.setattr(module, "send_alert", alerts.append)
-    path = Path(__file__).with_name("fixtures") / "defillama_verified_3jane.json"
     now = datetime(2026, 11, 23, 14, 30, tzinfo=timezone.utc)
-    report = parse_report(json.loads(path.read_text()), module.VERIFIED_FEED, now)
+    report = load_current_verified_report(module, now)
     clock = Mock(wraps=datetime)
     clock.now.return_value = now
     monkeypatch.setattr(module, "datetime", clock)
@@ -985,9 +993,8 @@ def test_verified_issues_dedupe_and_rearm(monkeypatch: pytest.MonkeyPatch) -> No
     cache = stub_cache(monkeypatch, module)
     alerts: list[Alert] = []
     monkeypatch.setattr(module, "send_alert", alerts.append)
-    path = Path(__file__).with_name("fixtures") / "defillama_verified_3jane.json"
     now = datetime(2026, 11, 23, 14, 30, tzinfo=timezone.utc)
-    report = parse_report(json.loads(path.read_text()), module.VERIFIED_FEED, now)
+    report = load_current_verified_report(module, now)
     degraded = replace(report, up_to_date=False, balances={})
     cache[module.CACHE_KEY_VERIFIED_FAILURE_STREAK] = "5"
     clock = Mock(wraps=datetime)
@@ -1014,9 +1021,8 @@ def test_verified_stale_data_is_low_and_deduped_apart_from_provider_state(monkey
     cache = stub_cache(monkeypatch, module)
     alerts: list[Alert] = []
     monkeypatch.setattr(module, "send_alert", alerts.append)
-    path = Path(__file__).with_name("fixtures") / "defillama_verified_3jane.json"
     now = datetime(2026, 11, 23, 14, 30, tzinfo=timezone.utc)
-    report = parse_report(json.loads(path.read_text()), module.VERIFIED_FEED, now)
+    report = load_current_verified_report(module, now)
     gigfi = ("Warehouse Loans", "GigFi")
     loans = dict(report.loans)
     loans[gigfi] = replace(loans[gigfi], report_date=now.date() - timedelta(days=30))
@@ -1037,6 +1043,35 @@ def test_verified_stale_data_is_low_and_deduped_apart_from_provider_state(monkey
     assert "GigFi" not in alerts[1].message
     assert cache[module.CACHE_KEY_VERIFIED_ISSUES] == ""
     assert "GigFi" in cache[module.CACHE_KEY_VERIFIED_STALE_ISSUES]
+
+
+def test_verified_wtds_document_goes_stale_after_ten_days(monkeypatch: pytest.MonkeyPatch) -> None:
+    """WTDS reports weekly, so its document alerts at LOW once it is more than 10 days old."""
+    module = load_3jane_module()
+    stub_cache(monkeypatch, module)
+    alerts: list[Alert] = []
+    monkeypatch.setattr(module, "send_alert", alerts.append)
+    now = datetime(2026, 11, 23, 14, 30, tzinfo=timezone.utc)
+    report = load_current_verified_report(module, now)
+    wtds = ("Warehouse Loans", "WTDS")
+    aged = [
+        replace(
+            report,
+            loans={**report.loans, wtds: replace(report.loans[wtds], report_date=now.date() - timedelta(days=days))},
+        )
+        for days in (10, 11)
+    ]
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = now
+    monkeypatch.setattr(module, "datetime", clock)
+    monkeypatch.setattr(module, "fetch_report", Mock(side_effect=aged))
+
+    module.check_defillama_verified()
+    assert alerts == []
+
+    module.check_defillama_verified()
+    assert [alert.severity.value for alert in alerts] == ["LOW"]
+    assert "WTDS (Warehouse Loans) document dated 2026-11-12" in alerts[0].message
 
 
 def test_main_checks_verified_even_when_onchain_reads_fail(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1108,9 +1143,8 @@ def test_verified_issue_alert_send_failure_is_not_an_outage(monkeypatch: pytest.
     """A failed source-issue alert retries next run without counting toward the outage streak."""
     module = load_3jane_module()
     cache = stub_cache(monkeypatch, module)
-    path = Path(__file__).with_name("fixtures") / "defillama_verified_3jane.json"
     now = datetime(2026, 11, 23, 14, 30, tzinfo=timezone.utc)
-    report = parse_report(json.loads(path.read_text()), module.VERIFIED_FEED, now)
+    report = load_current_verified_report(module, now)
     degraded = replace(report, up_to_date=False)
     clock = Mock(wraps=datetime)
     clock.now.return_value = now

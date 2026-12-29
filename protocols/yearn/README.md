@@ -9,8 +9,8 @@ Where each script in this folder sends its alerts. "Yearn" is the public channel
 | Script | Alerts | Telegram destination | Fallback when unset | DB tag |
 |---|---|---|---|---|
 | `lender_borrower.py` | LTV, spread, coverage warnings and monitor errors | Yearn maintenance (`TELEGRAM_CHAT_ID_YEARN_MAINTENANCE`) | Yearn | `yearn-internal` |
-| `check_strategy_keepers.py` | Looper and lender-borrower keeper wallets low on gas, keeper contracts with no known wallet caller | Yearn maintenance (`TELEGRAM_CHAT_ID_YEARN_MAINTENANCE`) | Yearn | `yearn-internal` |
 | `alert_small_parent_flows.py` | Aggregated small parent-vault flows | Yearn maintenance (`TELEGRAM_CHAT_ID_YEARN_MAINTENANCE`) | Yearn | `yearn-internal` |
+| `check_keeper_gas.py` | Keeper bots low on gas or no longer authorized | Yearn maintenance (`TELEGRAM_CHAT_ID_YEARN_MAINTENANCE`) | Yearn | `yearn-internal` |
 | `alert_large_flows.py` | Large deposits/withdrawals | Yearn | — | `yearn` |
 | `check_shadow_debt.py` | Shadow debt | Yearn | — | `yearn` |
 | `check_stuck_triggers.py` | Stuck TKS triggers | Yearn | — | `yearn` |
@@ -67,22 +67,6 @@ uv run protocols/yearn/lender_borrower.py --checks=rates-and-coverage --dry-run
 
 Omit `--dry-run` to persist rate samples and send configured alerts.
 
-## Strategy Keeper Gas
-
-The script `yearn/check_strategy_keepers.py` makes sure every funded looper and lender-borrower strategy has a funded wallet to keep it running. It runs hourly.
-
-1. **Discovery**: one Kong request lists every strategy on every chain. A strategy is checked when its name contains "Looper" or "Lender Borrower" and it is not shut down. Only mainnet, Base and Katana are monitored; strategies on other chains are logged and skipped.
-2. **Keepers**: `keeper()` and `totalAssets()` are read on-chain for every strategy; strategies with zero assets are skipped, since they need no keeper. A keeper with no code is a wallet and is checked directly. A keeper contract (`LooperKeeper`, `PublicAllocatorTendExecutor`, `yHaaSRelayer`, `TKSRelayer`) never holds ETH: its allow-listed wallets pass `msg.value` and pay gas. The wallets come from one `eth_getLogs` over all keeper contracts for `AllowedSet(address,bool)` (replayed in order, so revoked callers drop out), plus `EXTRA_KEEPER_CALLERS` for callers that emit no event (yHaaSRelayer and TKSRelayer keepers, governance allow-listed in the constructor). Callers with code (multisigs) are dropped.
-3. **Balances**: every address is collected into one deduplicated map before any RPC call, so a wallet shared by many strategies is read once. `keeper()` with `totalAssets()`, `eth_getCode` and `eth_getBalance` each run as a single JSON-RPC batch per chain. Native token prices come from DeFiLlama in one request.
-
-An alert fires when a wallet holds less than **$10** of the native gas token on mainnet or **$2** on Base/Katana, or when a keeper contract has no known wallet caller (add its bots to `EXTRA_KEEPER_CALLERS`); the no-caller check does not depend on prices, so it still fires during a DeFiLlama outage. All issues from a run go into one `MEDIUM` message to the internal Yearn maintenance chat, stored as `yearn-internal`; crashes go through `run_with_alert` with the same internal key. The same set of issues is re-sent only once every 24 hours; any change in the set alerts right away.
-
-### Usage
-
-```bash
-uv run protocols/yearn/check_strategy_keepers.py --dry-run
-```
-
 ## Large Flows
 
 The script `yearn/alert_large_flows.py` checks new deposit and withdrawal events and sends a Telegram alert when a single flow exceeds a USD threshold. It runs hourly via the [monitoring runner](../automation/jobs.yaml).
@@ -95,13 +79,15 @@ The script `yearn/alert_large_flows.py` checks new deposit and withdrawal events
 
 ### Alerts
 
-An alert is emitted when a single deposit or withdrawal for a tracked vault is greater than the configured USD threshold (default: `500,000`, applied to mainnet). L2 vaults (Base, Arbitrum, Katana) use a fixed threshold of `200,000` for both deposits and withdrawals. For stables, USD value is assumed to be the raw amount. For non-stables, if pricing fails, an alert triggers when the flow is >= 10% of the vault totalSupply. Alerts are sent in block order within each chain and include vault and tx links.
+An alert is emitted when a single deposit or withdrawal for a tracked vault is greater than the configured USD threshold (default: `500,000`, applied to mainnet). L2 vaults (Base, Katana) use a fixed threshold of `200,000` for both deposits and withdrawals. For stables, USD value is assumed to be the raw amount. For non-stables, if pricing fails, an alert triggers when the flow is >= 10% of the vault totalSupply. Alerts are sent in block order within each chain and include vault and tx links.
+
+Tracked vaults are listed in `VAULTS`. Retired and shut-down vaults are left out, so no Arbitrum vault is tracked. Flows in transactions sent by the Yearn keeper bots [0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca](https://etherscan.io/address/0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca) and [0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9](https://etherscan.io/address/0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9) (listed in `keeper_bots.py`) are vault rebalances and never alert.
 
 ### State and failed runs
 
 Each chain and flow type is one stream with its own cursor (block number, log index, block timestamp), stored in the monitor state database under the `yearn.large_flows` namespace. Block numbers are only comparable within a chain, so cursors are never compared across chains. A cursor moves past an event only after the event was judged and any alert for it was sent. A stream that has never seen an event keeps the lookback floor of its first run (`--since-seconds`).
 
-Every run also re-reads the blocks just below each cursor: 64 on Mainnet, 600 on Base, 4,800 on Arbitrum and 1,200 on Katana, the event subscriber's reorg overlap of 15 to 20 minutes. A reorg, or a row the indexer commits late, can add a flow at or before a position the cursor already passed, and a cursor alone would never read it. The flows processed in that overlap are stored next to the cursor (`<chain>:<flow>:seen`), each as its event id, transaction hash and amount, so a re-read flow is skipped and only one that is new there is judged. A reorg that puts another transaction at the same block and log index keeps the event id but changes the transaction, so that flow is judged too. Requests that only re-read processed flows do not count against the 20-page limit of a run. The stored flows are written before the cursor and trimmed only after it, so a run stopped between the writes repeats no alert. If the stored flows are lost, flows in the overlap can alert once more. A reorg that moves a flow to another block gives it a new id, so it can also alert twice.
+Every run also re-reads the blocks just below each cursor: 64 on Mainnet, 600 on Base and 1,200 on Katana, the event subscriber's reorg overlap of 15 to 20 minutes. A reorg, or a row the indexer commits late, can add a flow at or before a position the cursor already passed, and a cursor alone would never read it. The flows processed in that overlap are stored next to the cursor (`<chain>:<flow>:seen`), each as its event id, transaction hash and amount, so a re-read flow is skipped and only one that is new there is judged. A reorg that puts another transaction at the same block and log index keeps the event id but changes the transaction, so that flow is judged too. Requests that only re-read processed flows do not count against the 20-page limit of a run. The stored flows are written before the cursor and trimmed only after it, so a run stopped between the writes repeats no alert. If the stored flows are lost, flows in the overlap can alert once more. A reorg that moves a flow to another block gives it a new id, so it can also alert twice.
 
 A run ends in one of three ways, each named in its outcome log line:
 
@@ -127,8 +113,30 @@ Optional flags:
 - `--threshold-usd` (default: `500000`; mainnet only, L2s use a fixed `200000`)
 - `--page-size` (default: `1000`; events read per stream and request)
 - `--since-seconds` (default: `7200`; lookback of a stream with no saved cursor)
-- `--chain-ids` (default: all vault chain IDs — `1,8453,42161,747474`)
+- `--chain-ids` (default: all vault chain IDs — `1,8453,747474`)
 - `--no-cache` (ignore and do not save cursors or seen ids; reads the `--since-seconds` window)
+
+## Keeper Bot Gas
+
+The script `yearn/check_keeper_gas.py` checks the wallets that send Yearn's reports, tends and debt updates. It runs hourly. The bots and their chains are listed in `keeper_bots.py`, which the large-flow monitor also uses.
+
+| Bot | Chains |
+|---|---|
+| [0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca](https://etherscan.io/address/0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca) | Mainnet, Base, Arbitrum, Katana |
+| [0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9](https://etherscan.io/address/0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9) | Mainnet, Katana |
+
+Each run makes one RPC batch per chain and reads no logs. An alert fires when:
+
+- a bot holds less than **$10** of ETH on mainnet or **$2** on another chain. The ETH price comes from DeFiLlama.
+- `keepers(bot)` is false on `TKSRelayerMulticall` ([0x4E440bbC8D0a63fb53791fCb0375DF8E58f41567](https://etherscan.io/address/0x4E440bbC8D0a63fb53791fCb0375DF8E58f41567)). The bot was probably replaced, so update `keeper_bots.py`. Its gas is not checked while it is unauthorized.
+
+The contract has no keeper list to read, so a bot added on-chain is not found until it is entered in `keeper_bots.py`.
+
+Alerts are `HIGH` without emergency dispatch. Each bot and issue alerts once and repeats every 24 hours while it lasts. A chain or price that cannot be read does not stop the other checks, and is reported to the errors channel at the end of the run.
+
+```bash
+uv run protocols/yearn/check_keeper_gas.py --dry-run
+```
 
 ## Small Parent Vault Flows
 
