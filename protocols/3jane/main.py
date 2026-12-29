@@ -100,6 +100,7 @@ VERIFIED_FEED = VerifiedFeedConfig(
     loan_max_ages={
         ("Warehouse Loans", "LendSwift"): timedelta(days=10),
         ("Warehouse Loans", "GigFi"): timedelta(days=10),
+        ("Warehouse Loans", "WTDS"): timedelta(days=10),
         ("Forward Flows", "Slope"): timedelta(days=10),
         ("Forward Flows", "Settle"): timedelta(days=38),
     },
