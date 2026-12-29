@@ -41,6 +41,7 @@ def _state(
     timelocks: dict[str, int] | None = None,
     max_ttm: int = 95 * DAY,
     max_markets: int = 100,
+    settled: dict[str, bool] | None = None,
 ) -> MidnightAdapterState:
     return MidnightAdapterState(
         adapter=ADAPTER,
@@ -48,7 +49,13 @@ def _state(
         max_ttm=max_ttm,
         max_markets=max_markets,
         pending=pending or [],
+        settled=settled or {},
     )
+
+
+def _ended(function: str = FORCE_REMOVE, *, in_effect: bool) -> dict[str, bool]:
+    """What the loader reports for a tracked call on ``MARKET_A`` whose ``executableAt`` is back to zero."""
+    return {midnight.call_item(function, MARKET_A_HEX): in_effect}
 
 
 def _call(function: str = FORCE_REMOVE, net_credit: int = 0, executable_at: int = EXECUTABLE_AT) -> PendingMarketCall:
@@ -72,6 +79,13 @@ class _Cache:
                 side_effect=lambda _f, key, value: self.values.__setitem__(key, str(value)),
             ),
         )
+
+
+def midnight_tracked(cache: _Cache) -> list[tuple[str, bytes]]:
+    """Return the calls the loader would keep reading for ``ADAPTER``, from the cache."""
+    read, write = cache.patches()
+    with read, write:
+        return midnight.tracked_calls(ADAPTER)
 
 
 class TestMidnightAdapterDiff(unittest.TestCase):
@@ -152,17 +166,89 @@ class TestMidnightAdapterDiff(unittest.TestCase):
 
     def test_resolved_call_reports_executed_or_revoked_and_clears_its_cursor(self) -> None:
         self._run(_state([_call(net_credit=5)]), now=EXECUTABLE_AT - 3 * DAY)
-        executed = self._run(_state(), now=EXECUTABLE_AT + 60)
+        executed = self._run(_state(settled=_ended(in_effect=True)), now=EXECUTABLE_AT + 60)
 
         (alert,) = executed.alerts
         self.assertEqual(alert.severity, AlertSeverity.LOW)
-        self.assertIn(f"Pending `forceRemove` on market `{MARKET_A_HEX}`", alert.body)
-        self.assertIn("was executed", alert.body)
-        # A re-submit with the same executableAt alerts again, and one that disappears early was revoked.
+        self.assertIn(f"pending `forceRemove` on market `{MARKET_A_HEX}`", alert.body)
+        self.assertIn("Executed, the market is now force-removed", alert.body)
+        # A re-submit with the same executableAt alerts again.
         again = self._run(_state([_call(net_credit=5)]), now=EXECUTABLE_AT - 3 * DAY)
-        revoked = self._run(_state(), now=EXECUTABLE_AT - 2 * DAY)
+        revoked = self._run(_state(settled=_ended(in_effect=False)), now=EXECUTABLE_AT - 2 * DAY)
+        quiet = self._run(_state(), now=EXECUTABLE_AT - DAY)
         self.assertEqual(again.alerts[0].severity, AlertSeverity.HIGH)
-        self.assertIn("was revoked", revoked.alerts[0].body)
+        self.assertIn("🛑 Revoked: pending `forceRemove`", revoked.alerts[0].body)
+        self.assertEqual(quiet.alerts, [])
+
+    def test_outcome_is_read_from_the_market_not_from_the_clock(self) -> None:
+        # Revoked after it became executable: the market is not force-removed.
+        self._run(_state([_call(net_credit=5)]), now=EXECUTABLE_AT - 3 * DAY)
+        late_revoke = self._run(_state(settled=_ended(in_effect=False)), now=EXECUTABLE_AT + DAY)
+        # Executed between two runs, before the monitor's clock reached executableAt.
+        self._run(_state([_call(net_credit=5)]), now=EXECUTABLE_AT - 3 * DAY)
+        executed = self._run(_state(settled=_ended(in_effect=True)), now=EXECUTABLE_AT - 60)
+
+        self.assertIn("🛑 Revoked", late_revoke.alerts[0].body)
+        self.assertIn("✅ Executed", executed.alerts[0].body)
+
+    def test_force_sellable_that_ended_without_its_flag_does_not_claim_a_revocation(self) -> None:
+        self._run(_state([_call(SET_FORCE_SELLABLE, net_credit=5)]))
+        executed = self._run(_state(settled=_ended(SET_FORCE_SELLABLE, in_effect=True)))
+        self._run(_state([_call(SET_FORCE_SELLABLE, net_credit=5)]))
+        unclear = self._run(_state(settled=_ended(SET_FORCE_SELLABLE, in_effect=False)))
+
+        self.assertIn("Executed, the market is now force-sellable", executed.alerts[0].body)
+        self.assertIn("Revoked, or executed and unset since (the market is not force-sellable)", unclear.alerts[0].body)
+
+    def test_call_that_was_not_read_is_never_reported_as_resolved(self) -> None:
+        # The adapter no longer lists the market, and the call was not read either.
+        self._run(_state([_call(net_credit=5)]), now=EXECUTABLE_AT - 3 * DAY)
+        with self.assertLogs("morpho.midnight_adapter_timelocks_v2", level="WARNING") as logs:
+            before = self._run(_state(), now=EXECUTABLE_AT - 2 * DAY)
+            after = self._run(_state(), now=EXECUTABLE_AT + DAY)
+
+        self.assertEqual((before.alerts, after.alerts), ([], []))
+        self.assertIn("were not read and stay tracked", logs.output[0])
+        # It is still tracked, with its cursors, so the loader keeps reading it.
+        self.assertEqual(midnight_tracked(self.cache), [(FORCE_REMOVE, MARKET_A)])
+        resolved = self._run(_state(settled=_ended(in_effect=False)), now=EXECUTABLE_AT + 2 * DAY)
+        self.assertIn("🛑 Revoked", resolved.alerts[0].body)
+        self.assertEqual(midnight_tracked(self.cache), [])
+
+    def test_call_stays_pending_and_silent_while_the_adapter_holds_no_credit(self) -> None:
+        # The credit is sold or redeemed, so the adapter drops the market from marketIds,
+        # but the call is still queued. When credit returns it is the same call.
+        held = _state([_call(net_credit=2_500_000 * 10**6)])
+        empty = _state([PendingMarketCall(FORCE_REMOVE, MARKET_A_HEX, EXECUTABLE_AT, 0, 0)])
+
+        first = self._run(held, now=EXECUTABLE_AT - 3 * DAY)
+        emptied = self._run(empty, now=EXECUTABLE_AT - 2 * DAY - 3600)
+        back = self._run(held, now=EXECUTABLE_AT - 2 * DAY)
+        reminder = self._run(held, now=EXECUTABLE_AT - 3600)
+
+        self.assertEqual([a.severity for a in first.alerts], [AlertSeverity.HIGH])
+        self.assertEqual(emptied.alerts, [])
+        self.assertEqual(back.alerts, [])
+        # Its reminder was kept too.
+        self.assertEqual(len(reminder.alerts), 1)
+        self.assertIn("Reminder", reminder.alerts[0].body)
+
+    def test_new_call_on_a_market_without_credit_is_named_without_a_maturity(self) -> None:
+        diff = self._run(_state([PendingMarketCall(FORCE_REMOVE, MARKET_A_HEX, EXECUTABLE_AT, 0, 0)]))
+
+        self.assertIn(f"on market `{MARKET_A_HEX}` with no credit in it", diff.alerts[0].body)
+        self.assertNotIn("1970", diff.alerts[0].body)
+
+    def test_unreadable_cached_call_is_dropped_without_an_alert(self) -> None:
+        key = midnight._key(ADAPTER, "pending", midnight.PENDING_INDEX_TYPE)
+        self.cache.values[key] = f"burnShares:{MARKET_A_HEX},forceRemove:0x1234,forceRemove:nothex"
+
+        with self.assertLogs("morpho.midnight_adapter_timelocks_v2", level="WARNING"):
+            self.assertEqual(midnight_tracked(self.cache), [])
+        diff = self._run(_state())
+
+        self.assertEqual(diff.alerts, [])
+        self.assertEqual(self.cache.values[key], "")
 
     def test_timelocks_seed_silently_then_alert_medium_on_a_decrease(self) -> None:
         seed = self._run(_state())
@@ -248,7 +334,14 @@ class _FakeClient:
         return batch.calls
 
 
-def _values(held: list[bytes], executable_at: dict[tuple[str, bytes], int], credit: dict[bytes, int]) -> dict:
+def _values(
+    held: list[bytes],
+    executable_at: dict[tuple[str, bytes], int],
+    credit: dict[bytes, int],
+    *,
+    force_sellable: tuple[bytes, ...] = (),
+    force_removed: tuple[bytes, ...] = (),
+) -> dict:
     values: dict[tuple[str, Any], Any] = {
         ("marketIdsLength", None): len(held),
         ("maxTtm", None): 95 * DAY,
@@ -262,8 +355,11 @@ def _values(held: list[bytes], executable_at: dict[tuple[str, bytes], int], cred
         for function in midnight.MARKET_FUNCTIONS:
             at = executable_at.get((function, market), 0)
             values[("executableAt", midnight.market_calldata(function, market))] = at
-        # netCredit, netRate, maturity, index, forceSellable, forceRemoved, minNetForceSellPrice
-        values[("marketData", market)] = (credit.get(market, 0), 0, MATURITY, 0, False, False, 0)
+        # netCredit, netRate, maturity, index, forceSellable, forceRemoved, minNetForceSellPrice.
+        # The adapter keeps a market's maturity only while it lists the market.
+        maturity = MATURITY if market in held else 0
+        flags = (market in force_sellable, market in force_removed)
+        values[("marketData", market)] = (credit.get(market, 0), 0, maturity, 0, *flags, 0)
     return values
 
 
@@ -292,6 +388,52 @@ class TestLoadMidnightAdapterState(unittest.TestCase):
 
         self.assertEqual([key for key in client.read if key[0] == "marketData"], [("marketData", MARKET_B)])
 
+    def test_tracked_call_is_still_read_after_the_adapter_drops_its_market(self) -> None:
+        # MARKET_A's credit fell to zero, so marketIds no longer lists it; its forceRemove is still queued.
+        client = _FakeClient(_values([MARKET_B], {(FORCE_REMOVE, MARKET_A): EXECUTABLE_AT}, {MARKET_B: 3}))
+
+        state = midnight.load_adapter_state(client, ADAPTER, 1, [(FORCE_REMOVE, MARKET_A)])
+
+        self.assertEqual(state.pending, [PendingMarketCall(FORCE_REMOVE, MARKET_A_HEX, EXECUTABLE_AT, 0, 0)])
+        self.assertEqual(state.settled, {})
+
+    def test_tracked_call_that_ended_reports_whether_it_took_effect(self) -> None:
+        tracked = [(FORCE_REMOVE, MARKET_A), (SET_FORCE_SELLABLE, MARKET_A), (FORCE_REMOVE, MARKET_B)]
+        # forceRemove executed on MARKET_A, which drops it from marketIds; the other two were revoked.
+        client = _FakeClient(_values([MARKET_B], {}, {MARKET_B: 3}, force_removed=(MARKET_A,)))
+
+        state = midnight.load_adapter_state(client, ADAPTER, 1, tracked)
+
+        self.assertEqual(state.pending, [])
+        self.assertEqual(
+            state.settled,
+            {
+                f"forceRemove:{MARKET_A_HEX}": True,
+                f"setForceSellable:{MARKET_A_HEX}": False,
+                f"forceRemove:{Web3.to_hex(MARKET_B)}": False,
+            },
+        )
+
+    def test_tracked_call_on_a_held_market_is_read_once(self) -> None:
+        client = _FakeClient(_values([MARKET_A], {(FORCE_REMOVE, MARKET_A): EXECUTABLE_AT}, {MARKET_A: 9}))
+
+        state = midnight.load_adapter_state(client, ADAPTER, 1, [(FORCE_REMOVE, MARKET_A)])
+
+        calldata = midnight.market_calldata(FORCE_REMOVE, MARKET_A)
+        self.assertEqual(client.read.count(("executableAt", calldata)), 1)
+        self.assertEqual(state.pending, [PendingMarketCall(FORCE_REMOVE, MARKET_A_HEX, EXECUTABLE_AT, 9, MATURITY)])
+
+    def test_load_adapter_states_reads_the_calls_tracked_in_the_cache(self) -> None:
+        cache = _Cache()
+        cache.values[midnight._key(ADAPTER, "pending", midnight.PENDING_INDEX_TYPE)] = f"forceRemove:{MARKET_A_HEX}"
+        client = _FakeClient(_values([], {(FORCE_REMOVE, MARKET_A): EXECUTABLE_AT}, {}))
+        client.eth.block_number = 1
+        read, write = cache.patches()
+        with read, write, patch.object(midnight.ChainManager, "get_client", return_value=client):
+            (state,) = midnight.load_adapter_states(Chain.BASE, [ADAPTER])
+
+        self.assertEqual(state.pending, [PendingMarketCall(FORCE_REMOVE, MARKET_A_HEX, EXECUTABLE_AT, 0, 0)])
+
     def test_adapter_without_markets_reads_no_pending_call(self) -> None:
         client = _FakeClient(_values([], {}, {}))
 
@@ -310,6 +452,58 @@ class TestLoadMidnightAdapterState(unittest.TestCase):
     def test_no_adapters_needs_no_client(self) -> None:
         with patch.object(midnight.ChainManager, "get_client", side_effect=AssertionError("no RPC read expected")):
             self.assertEqual(midnight.load_adapter_states(Chain.BASE, []), [])
+
+
+class TestPendingCallAcrossRuns(unittest.TestCase):
+    """Runs of the loader and the diff over one cache, as the daily job chains them."""
+
+    def setUp(self) -> None:
+        self.cache = _Cache()
+
+    def _run(self, values: dict, now: int) -> list[Any]:
+        client = _FakeClient(values)
+        client.eth.block_number = 1
+        diff = VaultDiff()
+        read, write = self.cache.patches()
+        with (
+            read,
+            write,
+            patch.object(midnight.ChainManager, "get_client", return_value=client),
+            patch("protocols.morpho._alerts.datetime") as alerts_datetime,
+        ):
+            alerts_datetime.now.return_value = datetime.fromtimestamp(now)
+            (state,) = midnight.load_adapter_states(Chain.BASE, [ADAPTER])
+            midnight.diff_adapter(Chain.BASE, 10_000_000 * 10**6, 6, "USDC", state, diff)
+            diff.commit()
+        return diff.alerts
+
+    def test_force_remove_survives_the_credit_falling_to_zero_and_coming_back(self) -> None:
+        queued = {(FORCE_REMOVE, MARKET_A): EXECUTABLE_AT}
+        held = _values([MARKET_A], queued, {MARKET_A: 2_500_000 * 10**6})
+        # With no credit left the adapter drops MARKET_A from marketIds; the call stays queued.
+        emptied = _values([], queued, {})
+
+        submitted = self._run(held, now=EXECUTABLE_AT - 3 * DAY)
+        while_empty = self._run(emptied, now=EXECUTABLE_AT - 2 * DAY - 3600)
+        credit_back = self._run(held, now=EXECUTABLE_AT - 2 * DAY)
+        executed = self._run(_values([], {}, {}, force_removed=(MARKET_A,)), now=EXECUTABLE_AT + 60)
+        afterwards = self._run(_values([], {}, {}, force_removed=(MARKET_A,)), now=EXECUTABLE_AT + DAY)
+
+        self.assertEqual([a.severity for a in submitted], [AlertSeverity.HIGH])
+        self.assertEqual(while_empty, [])  # not "revoked": it is still pending
+        self.assertEqual(credit_back, [])  # not a second "submitted"
+        self.assertEqual(len(executed), 1)
+        self.assertIn("✅ Executed, the market is now force-removed", executed[0].body)
+        self.assertEqual(afterwards, [])
+
+    def test_revocation_is_reported_once_it_is_read_on_chain(self) -> None:
+        held = _values([MARKET_A], {(SET_FORCE_SELLABLE, MARKET_A): EXECUTABLE_AT}, {MARKET_A: 10**9})
+
+        self._run(held, now=EXECUTABLE_AT - 3 * DAY)
+        revoked = self._run(_values([MARKET_A], {}, {MARKET_A: 10**9}), now=EXECUTABLE_AT - 2 * DAY)
+
+        self.assertEqual(len(revoked), 1)
+        self.assertIn("🛑 Revoked, or executed and unset since", revoked[0].body)
 
 
 class TestGovernanceWiring(unittest.TestCase):

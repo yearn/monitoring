@@ -17,7 +17,12 @@ Only batched ``eth_call`` reads are used (never ``eth_getLogs``), as for
 
 * **Pending market calls**: ``executableAt(calldata)`` of ``forceRemove`` and
   ``setForceSellable`` for every market the adapter holds. Their calldata is the
-  selector and a market id, so it can be listed.
+  selector and a market id, so it can be listed. The adapter drops a market from
+  ``marketIds`` as soon as its credit reaches zero, while a call queued for it
+  stays pending and matters again when credit returns. So a call seen pending is
+  read on every later run, whether or not its market is still listed, until
+  ``executableAt`` is back to zero. Only then is it reported as executed or revoked,
+  told apart by the market's ``forceRemoved`` or ``forceSellable`` flag.
 * **Timelocks**: ``timelock(selector)`` of the four functions, to see a shortened
   reaction window after the fact.
 * **Limits**: ``maxTtm`` and ``maxMarkets``, to see an increase after the fact. A
@@ -25,7 +30,9 @@ Only batched ``eth_call`` reads are used (never ``eth_getLogs``), as for
   cannot be listed. That needs the adapter's ``Submit`` events from an indexer.
 
 TODO: a call submitted with non-canonical calldata (canonical + trailing bytes) is
-not detected, for the reason given in ``adapter_timelocks_v2``.
+not detected, for the reason given in ``adapter_timelocks_v2``. Neither is a call
+queued for a market the adapter has no credit in and that was never seen pending:
+it is found once the adapter buys there, which is when it puts credit at risk.
 
 Amounts are the adapter's stored net credit, in raw units of the vault's asset at
 maturity. Midnight's loss factor is not applied to it, so after bad debt the stored
@@ -36,7 +43,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, List
+from typing import Any, Iterable, List
 
 from web3 import Web3
 
@@ -68,6 +75,8 @@ SELECTORS: dict[str, bytes] = {
 }
 # Functions whose calldata is the selector and a market id.
 MARKET_FUNCTIONS = (FORCE_REMOVE, SET_FORCE_SELLABLE)
+# Field of ``marketData`` that each function sets when it executes.
+EFFECT_FIELD = {SET_FORCE_SELLABLE: 4, FORCE_REMOVE: 5}
 # What each pending market call does to the credit, for the alert.
 CONSEQUENCES = {
     FORCE_REMOVE: (
@@ -97,12 +106,12 @@ class PendingMarketCall:
     market_id: str  # 0x-prefixed hex
     executable_at: int
     net_credit: int  # the adapter's stored credit in the market, raw asset units at maturity
-    maturity: int
+    maturity: int  # 0 while the adapter holds no credit in the market
 
     @property
     def item(self) -> str:
         """Return the cache item of this call: its function and market."""
-        return f"{self.function}:{self.market_id}"
+        return call_item(self.function, self.market_id)
 
 
 @dataclass(frozen=True)
@@ -114,6 +123,28 @@ class MidnightAdapterState:
     max_ttm: int  # seconds
     max_markets: int
     pending: List[PendingMarketCall] = field(default_factory=list)
+    # Calls seen pending on an earlier run whose ``executableAt`` was read as zero on
+    # this one, by cache item: whether the function's effect is in place on the market
+    # (``forceRemoved`` or ``forceSellable``). A call that is in neither ``pending``
+    # nor here was not read, so nothing is known about it.
+    settled: dict[str, bool] = field(default_factory=dict)
+
+
+def call_item(function: str, market_id: str) -> str:
+    """Return the cache item of ``function`` on a market, given as 0x-prefixed hex."""
+    return f"{function}:{market_id}"
+
+
+def parse_item(item: str) -> tuple[str, bytes] | None:
+    """Return the function and market id of a cache item, or None when it is not one."""
+    function, _, market_id = item.partition(":")
+    if function not in MARKET_FUNCTIONS or not market_id.startswith("0x"):
+        return None
+    try:
+        market = bytes.fromhex(market_id[2:])
+    except ValueError:
+        return None
+    return (function, market) if len(market) == 32 else None
 
 
 def market_calldata(function: str, market_id: bytes) -> bytes:
@@ -126,8 +157,22 @@ def market_calldata(function: str, market_id: bytes) -> bytes:
 # ----------------------------------------------------------------------------
 
 
-def load_adapter_state(client: Any, adapter_address: str, block_number: int) -> MidnightAdapterState:
-    """Read the timelocks, limits and canonical pending market calls of one adapter."""
+def load_adapter_state(
+    client: Any, adapter_address: str, block_number: int, tracked: Iterable[tuple[str, bytes]] = ()
+) -> MidnightAdapterState:
+    """Read the timelocks, limits and canonical pending market calls of one adapter.
+
+    Args:
+        client: Web3 client of the adapter's chain.
+        adapter_address: The adapter.
+        block_number: Block every read is made at.
+        tracked: Calls seen pending on an earlier run, as (function, market id). They
+            are read even when the adapter no longer lists their market: see the
+            module docstring.
+
+    Returns:
+        The adapter's state. Each tracked call is either in ``pending`` or in ``settled``.
+    """
     adapter = client.eth.contract(address=Web3.to_checksum_address(adapter_address), abi=ABI_MIDNIGHT_ADAPTER)
     fns = adapter.functions
     names = list(SELECTORS)
@@ -137,24 +182,58 @@ def load_adapter_state(client: Any, adapter_address: str, block_number: int) -> 
         block_number,
     )
     markets: List[bytes] = _execute(client, [fns.marketIds(i) for i in range(length)], block_number)
-    calls = [(function, market) for market in markets for function in MARKET_FUNCTIONS]
+    followed = dict.fromkeys((function, bytes(market)) for function, market in tracked)
+    # Held markets first, then the tracked calls whose market the adapter no longer lists.
+    calls = list(
+        dict.fromkeys([(function, bytes(market)) for market in markets for function in MARKET_FUNCTIONS] + [*followed])
+    )
     executable_at = _execute(
         client, [fns.executableAt(market_calldata(function, market)) for function, market in calls], block_number
     )
     queued = [(function, market, at) for (function, market), at in zip(calls, executable_at, strict=True) if at > 0]
-    # Credit is read only for the (rare) markets with a pending call.
-    data = _execute(client, [fns.marketData(market) for _, market, _ in queued], block_number)
+    ended = [call for call, at in zip(calls, executable_at, strict=True) if at == 0 and call in followed]
+    # Market data is read only for the (rare) markets with a pending call, or with one that just ended.
+    read = list(dict.fromkeys([market for _, market, _ in queued] + [market for _, market in ended]))
+    # netCredit, netRate, maturity, index, forceSellable, forceRemoved, minNetForceSellPrice
+    data = dict(zip(read, _execute(client, [fns.marketData(market) for market in read], block_number), strict=True))
     pending = [
-        PendingMarketCall(function, Web3.to_hex(market), at, net_credit=market_data[0], maturity=market_data[2])
-        for (function, market, at), market_data in zip(queued, data, strict=True)
+        PendingMarketCall(function, Web3.to_hex(market), at, net_credit=data[market][0], maturity=data[market][2])
+        for function, market, at in queued
     ]
+    settled = {
+        call_item(function, Web3.to_hex(market)): bool(data[market][EFFECT_FIELD[function]])
+        for function, market in ended
+    }
     return MidnightAdapterState(
         adapter=adapter.address,
         timelocks=dict(zip(names, timelocks, strict=True)),
         max_ttm=max_ttm,
         max_markets=max_markets,
         pending=pending,
+        settled=settled,
     )
+
+
+def tracked_calls(adapter: str) -> List[tuple[str, bytes]]:
+    """Return the calls of an adapter that an earlier run saw pending and has not seen end.
+
+    They come from the cached index that ``_diff_pending`` writes. An entry that is
+    not a call is skipped with a warning; ``_diff_pending`` then drops it.
+    """
+    calls: List[tuple[str, bytes]] = []
+    for item in _tracked_items(adapter):
+        call = parse_item(item)
+        if call is None:
+            logger.warning("Ignoring unreadable pending call %r cached for Midnight adapter %s", item, adapter)
+            continue
+        calls.append(call)
+    return calls
+
+
+def _tracked_items(adapter: str) -> List[str]:
+    """Return the cached index of an adapter's pending calls, sorted."""
+    index = _read_str(_key(adapter, "pending", PENDING_INDEX_TYPE))
+    return sorted({item for item in index.split(",") if item})
 
 
 def load_adapter_states(chain: Chain, adapters: List[str]) -> List[MidnightAdapterState]:
@@ -163,7 +242,7 @@ def load_adapter_states(chain: Chain, adapters: List[str]) -> List[MidnightAdapt
         return []
     client = ChainManager.get_client(chain)
     block_number = int(client.eth.block_number)
-    return [load_adapter_state(client, adapter, block_number) for adapter in adapters]
+    return [load_adapter_state(client, adapter, block_number, tracked_calls(adapter)) for adapter in adapters]
 
 
 # ----------------------------------------------------------------------------
@@ -172,7 +251,12 @@ def load_adapter_states(chain: Chain, adapters: List[str]) -> List[MidnightAdapt
 
 
 def _market_label(call: PendingMarketCall) -> str:
-    """Name a Midnight market by its id and maturity date; it has no page keyed by market id."""
+    """Name a Midnight market by its id and maturity date; it has no page keyed by market id.
+
+    The adapter stores a market's maturity only while it holds credit there.
+    """
+    if call.maturity <= 0:
+        return f"`{call.market_id}`"
     matures = datetime.fromtimestamp(call.maturity, UTC).strftime("%Y-%m-%d")
     return f"`{call.market_id}` (matures {matures})"
 
@@ -268,8 +352,11 @@ def _diff_pending(
 
     The loss alert is tracked on its own key, so a call first seen with no credit
     (LOW) escalates as soon as the adapter holds credit in that market.
+
+    A call seen pending before is reported as resolved only when this run read its
+    ``executableAt`` as zero (``state.settled``). One that was not read stays tracked
+    and silent: the adapter no longer listing its market says nothing about the call.
     """
-    now = int(datetime.now().timestamp())
     current: set[str] = set()
     for call in state.pending:
         current.add(call.item)
@@ -287,21 +374,46 @@ def _diff_pending(
         if not seen:
             diff.defer(_write, cache_key, call.executable_at)
 
-    index_key = _key(state.adapter, "pending", PENDING_INDEX_TYPE)
-    previous = {item for item in _read_str(index_key).split(",") if item}
-    for item in sorted(previous - current):
-        function, market_id = item.split(":", 1)
-        executable_at = _read_int(_key(state.adapter, item, PENDING_TYPE))
-        verb = "executed" if 0 < executable_at <= now else "revoked"
+    unverified: set[str] = set()
+    for item in sorted(set(_tracked_items(state.adapter)) - current):
+        call = parse_item(item)
+        if call is None:
+            continue  # not a call: ``tracked_calls`` warned about it, and it leaves the index here
+        if item not in state.settled:
+            unverified.add(item)
+            continue
+        function, market_id = call[0], Web3.to_hex(call[1])
         diff.alert(
             AlertSeverity.LOW,
-            f"{'✅' if verb == 'executed' else '🛑'} Pending `{function}` on market `{market_id}` of Midnight adapter "
-            f"{address_link(state.adapter, chain)} was {verb}.",
+            f"{_resolution(function, state.settled[item])}: pending `{function}` on market `{market_id}` of "
+            f"Midnight adapter {address_link(state.adapter, chain)}.",
         )
         # Clear the cursors so a later re-submit with the same executableAt still alerts.
         for value_type in (PENDING_TYPE, PENDING_LOSS_TYPE, PENDING_REMINDER_TYPE):
             diff.defer(_write, _key(state.adapter, item, value_type), 0)
-    diff.defer(_write, index_key, ",".join(sorted(current)))
+    if unverified:
+        logger.warning(
+            "Midnight adapter %s: %d pending call(s) were not read and stay tracked: %s",
+            state.adapter,
+            len(unverified),
+            ", ".join(sorted(unverified)),
+        )
+    diff.defer(_write, _key(state.adapter, "pending", PENDING_INDEX_TYPE), ",".join(sorted(current | unverified)))
+
+
+def _resolution(function: str, in_effect: bool) -> str:
+    """Say how a call that is no longer pending ended, from the market's flag for that function.
+
+    ``forceRemoved`` is never unset, so without it a ``forceRemove`` was revoked.
+    ``forceSellable`` can be unset by the curator or a sentinel, so without it a
+    ``setForceSellable`` was revoked, or executed and unset between two runs.
+    """
+    if in_effect:
+        flag = "force-removed" if function == FORCE_REMOVE else "force-sellable"
+        return f"✅ Executed, the market is now {flag}"
+    if function == FORCE_REMOVE:
+        return "🛑 Revoked"
+    return "🛑 Revoked, or executed and unset since (the market is not force-sellable)"
 
 
 def diff_adapter(
