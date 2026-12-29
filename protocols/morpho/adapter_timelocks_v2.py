@@ -8,14 +8,28 @@ timelocked on the adapter itself, which the Morpho API does not expose.
 Only batched ``eth_call`` reads are used (never ``eth_getLogs``):
 
 * **Pending burns** — ``executableAt(abi.encodeCall(burnShares, (id)))`` for every
-  held market.
+  held market. The adapter drops a market from ``marketIds`` as soon as the vault's
+  allocation to it is zero, while a burn queued for it stays pending and applies
+  again when the allocator supplies there. So a burn seen pending is read on every
+  later run, whether or not its market is still listed, until ``executableAt`` is
+  back to zero. Only then is it reported as resolved.
 * ``timelock(burnShares)`` — a shortened reaction window, after the fact.
+
+The adapter keeps no record of an executed burn, so how one ended is told from what
+is left: a burn that ends before ``executableAt`` was revoked, since it could not
+run yet. After that, shares still held mean it was revoked (an executed burn zeroes
+them), unless the allocator supplied again since; no shares mean it was executed,
+unless the position was withdrawn before a revocation. The alert says which case
+is certain. Telling the others apart needs the adapter's events.
 
 TODO: a burn submitted with non-canonical calldata (canonical + trailing bytes)
 is not detected. ``executableAt`` is keyed by the exact calldata and Solidity
 ignores trailing bytes, so such a burn executes under a key we can't derive.
 Finding it needs the adapter's ``Submit`` events, which the Morpho API does not
 expose (no adapter-level timelock data at all); add it once an indexer provides them.
+Neither is a burn queued for a market the adapter does not list and that was never
+seen pending: it is found once the vault allocates there, which is when it puts
+assets at risk.
 
 Amounts use the adapter's stored shares and Morpho Blue's stored market totals,
 never ``expectedSupplyAssets``: that goes through the market's IRM, which may
@@ -26,7 +40,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, List
+from typing import Any, Iterable, List
 
 from web3 import Web3
 
@@ -81,6 +95,11 @@ class AdapterTimelockState:
     adapter: str  # checksummed
     burn_timelock: int
     pending_burns: List[PendingBurn] = field(default_factory=list)
+    # Burns seen pending on an earlier run whose ``executableAt`` was read as zero on
+    # this one: market id (0x-prefixed hex) -> the adapter's stored supply shares now.
+    # A burn that is in neither ``pending_burns`` nor here was not read, so nothing is
+    # known about it.
+    settled_burns: dict[str, int] = field(default_factory=dict)
 
 
 def burn_shares_calldata(market_id: bytes) -> bytes:
@@ -135,16 +154,37 @@ def _key(adapter: str, item: str, value_type: str) -> str:
 # ----------------------------------------------------------------------------
 
 
-def load_adapter_state(client: Any, adapter_address: str, block_number: int) -> AdapterTimelockState:
-    """Read the burn timelock and canonical pending burns of one adapter."""
+def load_adapter_state(
+    client: Any, adapter_address: str, block_number: int, tracked: Iterable[bytes] = ()
+) -> AdapterTimelockState:
+    """Read the burn timelock and canonical pending burns of one adapter.
+
+    Args:
+        client: Web3 client of the adapter's chain.
+        adapter_address: The adapter.
+        block_number: Block every read is made at.
+        tracked: Market ids of the burns seen pending on an earlier run. They are read
+            even when the adapter no longer lists their market: see the module docstring.
+
+    Returns:
+        The adapter's state. Each tracked burn is either in ``pending_burns`` or in
+        ``settled_burns``.
+    """
     adapter = client.eth.contract(address=Web3.to_checksum_address(adapter_address), abi=ABI_MARKET_V1_ADAPTER_V2)
     fns = adapter.functions
     length, burn_timelock = _execute(client, [fns.marketIdsLength(), fns.timelock(BURN_SHARES_SELECTOR)], block_number)
-    markets: List[bytes] = _execute(client, [fns.marketIds(i) for i in range(length)], block_number)
+    listed: List[bytes] = _execute(client, [fns.marketIds(i) for i in range(length)], block_number)
+    followed = dict.fromkeys(bytes(market) for market in tracked)
+    # Listed markets first, then the tracked burns whose market the adapter no longer lists.
+    markets = list(dict.fromkeys([bytes(market) for market in listed] + [*followed]))
     executable_at = _execute(client, [fns.executableAt(burn_shares_calldata(m)) for m in markets], block_number)
-    burned = [(m, at) for m, at in zip(markets, executable_at) if at > 0]
+    burned = [(m, at) for m, at in zip(markets, executable_at, strict=True) if at > 0]
+    ended = [m for m, at in zip(markets, executable_at, strict=True) if at == 0 and m in followed]
+    # The shares of a burn that just ended say how it ended.
+    left = _execute(client, [fns.supplyShares(m) for m in ended], block_number)
+    settled: dict[str, int] = {str(Web3.to_hex(m)): int(shares) for m, shares in zip(ended, left, strict=True)}
     if not burned:
-        return AdapterTimelockState(adapter=adapter.address, burn_timelock=burn_timelock)
+        return AdapterTimelockState(adapter=adapter.address, burn_timelock=burn_timelock, settled_burns=settled)
 
     # Valuation only for the (rare) markets with a pending burn.
     blue = client.eth.contract(address=_execute(client, [fns.morpho()], block_number)[0], abi=ABI_MORPHO_BLUE)
@@ -155,7 +195,42 @@ def load_adapter_state(client: Any, adapter_address: str, block_number: int) -> 
     for index, (market_id, at) in enumerate(burned):
         shares, market = values[index * 2], values[index * 2 + 1]
         pending.append(PendingBurn(Web3.to_hex(market_id), at, shares, to_assets_down(shares, market[0], market[1])))
-    return AdapterTimelockState(adapter=adapter.address, burn_timelock=burn_timelock, pending_burns=pending)
+    return AdapterTimelockState(
+        adapter=adapter.address, burn_timelock=burn_timelock, pending_burns=pending, settled_burns=settled
+    )
+
+
+def parse_market_id(market_id: str) -> bytes | None:
+    """Return a cached market id as its 32 bytes, or None when it is not one."""
+    if not market_id.startswith("0x"):
+        return None
+    try:
+        market = bytes.fromhex(market_id[2:])
+    except ValueError:
+        return None
+    return market if len(market) == 32 else None
+
+
+def _tracked_items(adapter: str) -> List[str]:
+    """Return the cached index of an adapter's pending burns, sorted."""
+    index = _read_str(_key(adapter, "pending_burns", PENDING_BURN_INDEX_TYPE))
+    return sorted({item for item in index.split(",") if item})
+
+
+def tracked_burns(adapter: str) -> List[bytes]:
+    """Return the markets of an adapter's burns that an earlier run saw pending and has not seen end.
+
+    They come from the cached index that ``_diff_pending_burns`` writes. An entry that
+    is not a market id is skipped with a warning; ``_diff_pending_burns`` then drops it.
+    """
+    markets: List[bytes] = []
+    for item in _tracked_items(adapter):
+        market = parse_market_id(item)
+        if market is None:
+            logger.warning("Ignoring unreadable pending burn %r cached for adapter %s", item, adapter)
+            continue
+        markets.append(market)
+    return markets
 
 
 def load_adapter_states(chain: Chain, adapters: List[str]) -> List[AdapterTimelockState]:
@@ -164,7 +239,7 @@ def load_adapter_states(chain: Chain, adapters: List[str]) -> List[AdapterTimelo
         return []
     client = ChainManager.get_client(chain)
     block_number = int(client.eth.block_number)
-    return [load_adapter_state(client, adapter, block_number) for adapter in adapters]
+    return [load_adapter_state(client, adapter, block_number, tracked_burns(adapter)) for adapter in adapters]
 
 
 # ----------------------------------------------------------------------------
@@ -236,6 +311,11 @@ def _diff_pending_burns(chain: Chain, total_assets: int | None, state: AdapterTi
 
     The loss alert is tracked on its own key, so a burn first seen with no shares
     (LOW) escalates as soon as the adapter holds shares in that market.
+
+    A burn seen pending before is reported as resolved only when this run read its
+    ``executableAt`` as zero (``state.settled_burns``). One that was not read stays
+    tracked and silent: the adapter no longer listing its market says nothing about
+    the burn.
     """
     now = int(datetime.now().timestamp())
     current: set[str] = set()
@@ -255,22 +335,46 @@ def _diff_pending_burns(chain: Chain, total_assets: int | None, state: AdapterTi
         if not seen:
             diff.defer(_write, cache_key, burn.executable_at)
 
-    index_key = _key(state.adapter, "pending_burns", PENDING_BURN_INDEX_TYPE)
-    previous = {m for m in _read_str(index_key).split(",") if m}
-    for market_id in sorted(previous - current):
-        cache_key = _key(state.adapter, market_id, PENDING_BURN_TYPE)
-        executable_at = _read_int(cache_key)
-        verb = "executed" if 0 < executable_at <= now else "revoked"
+    unverified: set[str] = set()
+    for market_id in sorted(set(_tracked_items(state.adapter)) - current):
+        if parse_market_id(market_id) is None:
+            continue  # not a market id: ``tracked_burns`` warned about it, and it leaves the index here
+        if market_id not in state.settled_burns:
+            unverified.add(market_id)
+            continue
+        executable_at = _read_int(_key(state.adapter, market_id, PENDING_BURN_TYPE))
         diff.alert(
             AlertSeverity.LOW,
-            f"{'✅' if verb == 'executed' else '🛑'} Pending `burnShares` on market "
-            f"[{market_id}]({get_market_url(market_id, chain)}) of adapter "
-            f"{address_link(state.adapter, chain)} was {verb}.",
+            f"{_resolution(executable_at, now, state.settled_burns[market_id])}: pending `burnShares` on market "
+            f"[{market_id}]({get_market_url(market_id, chain)}) of adapter {address_link(state.adapter, chain)}.",
         )
         # Clear the cursors so a later re-submit with the same executableAt still alerts.
         for value_type in (PENDING_BURN_TYPE, PENDING_BURN_LOSS_TYPE, PENDING_BURN_REMINDER_TYPE):
             diff.defer(_write, _key(state.adapter, market_id, value_type), 0)
-    diff.defer(_write, index_key, ",".join(sorted(current)))
+    if unverified:
+        logger.warning(
+            "Adapter %s: %d pending burn(s) were not read and stay tracked: %s",
+            state.adapter,
+            len(unverified),
+            ", ".join(sorted(unverified)),
+        )
+    index_key = _key(state.adapter, "pending_burns", PENDING_BURN_INDEX_TYPE)
+    diff.defer(_write, index_key, ",".join(sorted(current | unverified)))
+
+
+def _resolution(executable_at: int, now: int, shares: int) -> str:
+    """Say how a burn that is no longer pending ended: see the module docstring.
+
+    Args:
+        executable_at: When the burn could first run, from the cache; 0 when unknown.
+        now: Current time, as a Unix timestamp.
+        shares: The adapter's stored supply shares in the market after the burn ended.
+    """
+    if now < executable_at:
+        return "🛑 Revoked before it could run"
+    if shares > 0:
+        return "🛑 Revoked, or executed and supplied again since (the adapter holds shares in the market)"
+    return "✅ Executed, or revoked after the position was withdrawn (the adapter holds no shares in the market)"
 
 
 def diff_adapter(chain: Chain, total_assets: int | None, state: AdapterTimelockState, diff: VaultDiff) -> None:

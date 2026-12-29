@@ -13,6 +13,7 @@ from typing import TypedDict
 from dotenv import load_dotenv
 from eth_utils import to_checksum_address
 
+from protocols.yearn.keeper_bots import KEEPER_BOT_ADDRESSES
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.chains import EXPLORER_URLS, Chain
@@ -40,7 +41,8 @@ ENVIO_GRAPHQL_URL = os.getenv("ENVIO_GRAPHQL_URL")
 # Per-attempt timeout; the Envio retry budget covers 5xx, timeouts and rate limits.
 ENVIO_REQUEST_TIMEOUT_SECONDS = 10
 DEFAULT_LOG_LEVEL = os.getenv("ALERT_LARGE_FLOWS_LOG_LEVEL", "INFO")
-IGNORED_FROM_ADDRESS = "0x283132390ea87d6ecc20255b59ba94329ee17961"
+# Flows sent by the keeper bots are vault rebalances.
+IGNORED_FROM_ADDRESSES = KEEPER_BOT_ADDRESSES
 PROTOCOL = "yearn"
 STATE_NAMESPACE = "yearn.large_flows"
 FLOW_ENTITY = {"deposit": "Deposit", "withdraw": "Withdraw"}
@@ -115,6 +117,31 @@ VAULTS: dict[str, VaultConfig] = {
         "chain_id": 1,
         "token_address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
     },
+    "0x696d02db93291651ed510704c9b286841d506987": {  # yvUSD
+        "symbol": "USDC",
+        "decimals": 6,
+        "chain_id": 1,
+        "token_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+    },
+    "0x9f4330700a36b29952869fac9b33f45eedd8a3d8": {  # yBOLD
+        "symbol": "BOLD",
+        "decimals": 18,
+        "chain_id": 1,
+        "token_address": "0x6440f144b7e50d6a8439336510312d2f54beb01d",
+    },
+    "0xac37729b76db6438ce62042ae1270ee574ca7571": {  # yvWETH-2
+        "symbol": "WETH",
+        "decimals": 18,
+        "chain_id": 1,
+        "token_address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+    },
+    "0x751f0cc6115410a3ee9ec92d08f46ff6da98b708": {  # yvWBTC-1
+        "symbol": "WBTC",
+        "decimals": 8,
+        "chain_id": 1,
+        "token_address": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+    },
+    # Base (chain_id: 8453)
     "0xb13cf163d916917d9cd6e836905ca5f12a1def4b": {
         "symbol": "USDC",
         "decimals": 6,
@@ -126,61 +153,6 @@ VAULTS: dict[str, VaultConfig] = {
         "decimals": 6,
         "chain_id": 8453,
         "token_address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
-    },
-    "0x4d81c7d534d703e0a0aecadf668c0e0253e1f1c3": {
-        "symbol": "WETH",
-        "decimals": 18,
-        "chain_id": 8453,
-        "token_address": "0x4200000000000000000000000000000000000006",
-    },
-    "0x25f32ec89ce7732a4e9f8f3340a09259f823b7d3": {
-        "symbol": "cbBTC",
-        "decimals": 8,
-        "chain_id": 8453,
-        "token_address": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
-    },
-    "0x989381f7efb45f97e46be9f390a69c5d94bf9e17": {
-        "symbol": "cbETH",
-        "decimals": 18,
-        "chain_id": 8453,
-        "token_address": "0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22",
-    },
-    # Arbitrum (chain_id: 42161)
-    "0x252b965400862d94bda35fecf7ee0f204a53cc36": {
-        "symbol": "USND",
-        "decimals": 18,
-        "chain_id": 42161,
-        "token_address": "0x4ecf61a6c2fab8a047ceb3b3b263b401763e9d49",
-    },
-    "0xb739ae19620f7ecb4fb84727f205453aa5bc1ad2": {
-        "symbol": "USDC",
-        "decimals": 6,
-        "chain_id": 42161,
-        "token_address": "0xff970a61a04b1ca14834a43f5de4533ebddb5cc8",
-    },
-    "0x9fa306b1f4a6a83fec98d8ebbabedff78c407f6b": {
-        "symbol": "USDC",
-        "decimals": 6,
-        "chain_id": 42161,
-        "token_address": "0xff970a61a04b1ca14834a43f5de4533ebddb5cc8",
-    },
-    "0x6faf8b7ffee3306efcfc2ba9fec912b4d49834c1": {
-        "symbol": "USDC",
-        "decimals": 6,
-        "chain_id": 42161,
-        "token_address": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
-    },
-    "0xc0ba9bfed28ab46da48d2b69316a3838698ef3f5": {
-        "symbol": "USDT",
-        "decimals": 6,
-        "chain_id": 42161,
-        "token_address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
-    },
-    "0x7deb119b92b76f78c212bc54fbbb34cea75f4d4a": {
-        "symbol": "ARB",
-        "decimals": 18,
-        "chain_id": 42161,
-        "token_address": "0x912ce59144191c1204e64559fe8253a0e49e6548",
     },
     # Katana (chain_id: 747474)
     "0x80c34bd3a3569e126e7055831036aa7b212cb159": {
@@ -216,7 +188,7 @@ DEFILLAMA_CHAIN = {
     747474: "katana",
 }
 
-STABLES = {"USDC", "USDT", "DAI", "USDS", "CRVUSD", "vbUSDC", "vbUSDT"}
+STABLES = {"USDC", "USDT", "DAI", "USDS", "CRVUSD", "BOLD", "vbUSDC", "vbUSDT"}
 
 _price_cache: dict[tuple[int, str], tuple[float, Decimal]] = {}
 _logger = logging.getLogger("alert_large_flows")
@@ -546,7 +518,7 @@ def evaluate_event(event: dict, threshold_usd: Decimal) -> bool:
             The caller must not move the cursor past this event.
     """
     tx_from = (event.get("transactionFrom") or "").lower()
-    if tx_from == IGNORED_FROM_ADDRESS:
+    if tx_from in IGNORED_FROM_ADDRESSES:
         _logger.debug("skip ignored tx.from %s", tx_from)
         return False
     vault = VAULTS.get(event["vaultAddress"].lower())
