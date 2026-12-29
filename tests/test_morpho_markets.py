@@ -21,7 +21,7 @@ from protocols.morpho._shared import (
     MorphoV2MonitoringError,
     get_vault_url,
 )
-from protocols.morpho._vault_data import MIDNIGHT_FAMILY_TAG, MIDNIGHT_FAMILY_TYPES
+from protocols.morpho._vault_data import MIDNIGHT_FAMILY_TAG, MIDNIGHT_FAMILY_TYPES, fetch_v2_allocations
 from protocols.morpho.config import (
     MORPHO_BLUE_BY_CHAIN,
     YV_COLLATERAL_MARKETS_BY_ASSET,
@@ -458,6 +458,28 @@ class TestMorphoV2Markets(MorphoApiTestCase):
 
         self.assertEqual(messages, [])
         self.assertIn("Morpho API omitted unscoped_caps", error)
+
+    def test_cap_without_readable_data_fails_the_vault(self) -> None:
+        # It could be a family's cap: ignoring it would score its credit at the tier of the others.
+        for cap_data in (None, "0xnothex"):
+            with self.subTest(cap_data=cap_data):
+                unreadable = {**_family_cap([WETH], allocated=10**11), "cap_data": cap_data}
+                self._vault_with_midnight(2 * 10**11, [_family_cap([CBBTC], allocated=10**11), unreadable])
+
+                messages, error = self._run(_config())
+
+                self.assertEqual(messages, [])
+                self.assertIn(f"Morpho API returned cap_data={cap_data!r}", error)
+
+    def test_family_is_enabled_only_when_both_caps_are_above_zero(self) -> None:
+        open_family = _family_cap([CBBTC])
+        no_absolute = _family_cap([WETH], absolute_cap=0)
+        no_relative = {**_family_cap([CBBTC, WETH]), "relative_cap_wad": "0"}
+        self._vault_with_midnight(0, [open_family, no_absolute, no_relative])
+
+        families = fetch_v2_allocations(Chain.MAINNET, VAULT_A).midnight_families
+
+        self.assertEqual([family.is_enabled for family in families], [True, False, False])
 
     def test_midnight_family_cap_that_cannot_be_decoded_fails_the_vault(self) -> None:
         cap = _family_cap([CBBTC])

@@ -121,11 +121,12 @@ class MidnightFamily:
     enter_gate: str  # lowercase
     allocated_assets: int  # what the vault's accounting holds in the family
     absolute_cap: int
+    relative_cap_wad: int  # share of the vault's assets, WAD
 
     @property
     def is_enabled(self) -> bool:
-        """Whether the vault can buy credit in the family: a zero cap blocks every purchase."""
-        return self.absolute_cap > 0
+        """Whether the vault can buy credit in the family: either cap at zero blocks every purchase."""
+        return self.absolute_cap > 0 and self.relative_cap_wad > 0
 
 
 @dataclass(frozen=True)
@@ -216,12 +217,21 @@ def fetch_v2_allocations(chain: Chain, vault_address: str) -> V2Allocations:
 
 
 def _parse_midnight_family(cap: dict[str, Any], context: str) -> MidnightFamily | None:
-    """Return the Midnight family a cap is for, or None when the cap is of another kind."""
+    """Return the Midnight family a cap is for, or None when the cap is of another kind.
+
+    Raises:
+        MorphoApiError: If the cap's data is absent or not hex, or is a family's but cannot
+            be decoded. Its kind is then unknown, and skipping a family would score its
+            credit at the tier of the others.
+    """
     cap_data = require_key(cap, "cap_data", context)
     try:
         id_data = bytes.fromhex(str(cap_data).removeprefix("0x"))
+    except ValueError as exc:
+        raise MorphoApiError(f"Morpho API returned cap_data={cap_data!r} fetching {context}") from exc
+    try:
         (tag,) = abi_decode(["string"], id_data)
-    except DecodingError, OverflowError, UnicodeDecodeError, ValueError:
+    except DecodingError, OverflowError, ValueError:
         # Not every cap's idData starts with a string.
         return None
     if tag != MIDNIGHT_FAMILY_TAG:
@@ -241,6 +251,7 @@ def _parse_midnight_family(cap: dict[str, Any], context: str) -> MidnightFamily 
         enter_gate=enter_gate.lower(),
         allocated_assets=require_int(cap, "allocated_assets", context),
         absolute_cap=require_int(cap, "absolute_cap", context),
+        relative_cap_wad=require_int(cap, "relative_cap_wad", context),
     )
 
 
