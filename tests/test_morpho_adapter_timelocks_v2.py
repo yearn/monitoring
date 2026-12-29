@@ -28,7 +28,7 @@ def _state(
     burns: list[PendingBurn] | None = None, burn_timelock: int = 3 * 86400, *, ended_with_shares: int | None = None
 ) -> AdapterTimelockState:
     """An adapter's state; ``ended_with_shares`` reports the burn on ``MARKET_A`` as no longer queued."""
-    settled = {} if ended_with_shares is None else {MARKET_A_HEX: ended_with_shares}
+    settled: dict[str, int] = {} if ended_with_shares is None else {MARKET_A_HEX: ended_with_shares}
     return AdapterTimelockState(
         adapter=ADAPTER, burn_timelock=burn_timelock, pending_burns=burns or [], settled_burns=settled
     )
