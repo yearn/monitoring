@@ -13,6 +13,7 @@ from typing import TypedDict
 from dotenv import load_dotenv
 from eth_utils import to_checksum_address
 
+from protocols.yearn.keeper_bots import KEEPER_BOT_ADDRESSES
 from utils.abi import load_abi
 from utils.alert import Alert, AlertSeverity, send_alert
 from utils.chains import EXPLORER_URLS, Chain
@@ -40,13 +41,8 @@ ENVIO_GRAPHQL_URL = os.getenv("ENVIO_GRAPHQL_URL")
 # Per-attempt timeout; the Envio retry budget covers 5xx, timeouts and rate limits.
 ENVIO_REQUEST_TIMEOUT_SECONDS = 10
 DEFAULT_LOG_LEVEL = os.getenv("ALERT_LARGE_FLOWS_LOG_LEVEL", "INFO")
-# Yearn keeper bots: they call the relayers through TKSRelayerMulticall, so their flows are vault rebalances.
-IGNORED_FROM_ADDRESSES = frozenset(
-    {
-        "0x3a3a4d8faee61fdefeeab64dc63e79b4e257a7ca",
-        "0x55f24693f3faee7de9b8e0ee425a28f54e1a08f9",
-    }
-)
+# Flows sent by the keeper bots are vault rebalances.
+IGNORED_FROM_ADDRESSES = KEEPER_BOT_ADDRESSES
 PROTOCOL = "yearn"
 STATE_NAMESPACE = "yearn.large_flows"
 FLOW_ENTITY = {"deposit": "Deposit", "withdraw": "Withdraw"}

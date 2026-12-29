@@ -10,6 +10,7 @@ Where each script in this folder sends its alerts. "Yearn" is the public channel
 |---|---|---|---|---|
 | `lender_borrower.py` | LTV, spread, coverage warnings and monitor errors | Yearn maintenance (`TELEGRAM_CHAT_ID_YEARN_MAINTENANCE`) | Yearn | `yearn-internal` |
 | `alert_small_parent_flows.py` | Aggregated small parent-vault flows | Yearn maintenance (`TELEGRAM_CHAT_ID_YEARN_MAINTENANCE`) | Yearn | `yearn-internal` |
+| `check_keeper_gas.py` | Keeper bots low on gas or no longer authorized | Yearn maintenance (`TELEGRAM_CHAT_ID_YEARN_MAINTENANCE`) | Yearn | `yearn-internal` |
 | `alert_large_flows.py` | Large deposits/withdrawals | Yearn | — | `yearn` |
 | `check_shadow_debt.py` | Shadow debt | Yearn | — | `yearn` |
 | `check_stuck_triggers.py` | Stuck TKS triggers | Yearn | — | `yearn` |
@@ -80,7 +81,7 @@ The script `yearn/alert_large_flows.py` checks new deposit and withdrawal events
 
 An alert is emitted when a single deposit or withdrawal for a tracked vault is greater than the configured USD threshold (default: `500,000`, applied to mainnet). L2 vaults (Base, Katana) use a fixed threshold of `200,000` for both deposits and withdrawals. For stables, USD value is assumed to be the raw amount. For non-stables, if pricing fails, an alert triggers when the flow is >= 10% of the vault totalSupply. Alerts are sent in block order within each chain and include vault and tx links.
 
-Tracked vaults are listed in `VAULTS`. Retired and shut-down vaults are left out, so no Arbitrum vault is tracked. Flows in transactions sent by the Yearn keeper bots [0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca](https://etherscan.io/address/0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca) and [0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9](https://etherscan.io/address/0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9) (`IGNORED_FROM_ADDRESSES`) are vault rebalances and never alert. Update the list when a bot is replaced.
+Tracked vaults are listed in `VAULTS`. Retired and shut-down vaults are left out, so no Arbitrum vault is tracked. Flows in transactions sent by the Yearn keeper bots [0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca](https://etherscan.io/address/0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca) and [0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9](https://etherscan.io/address/0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9) (listed in `keeper_bots.py`) are vault rebalances and never alert.
 
 ### State and failed runs
 
@@ -114,6 +115,28 @@ Optional flags:
 - `--since-seconds` (default: `7200`; lookback of a stream with no saved cursor)
 - `--chain-ids` (default: all vault chain IDs — `1,8453,747474`)
 - `--no-cache` (ignore and do not save cursors or seen ids; reads the `--since-seconds` window)
+
+## Keeper Bot Gas
+
+The script `yearn/check_keeper_gas.py` checks the wallets that send Yearn's reports, tends and debt updates. It runs hourly. The bots and their chains are listed in `keeper_bots.py`, which the large-flow monitor also uses.
+
+| Bot | Chains |
+|---|---|
+| [0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca](https://etherscan.io/address/0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca) | Mainnet, Base, Arbitrum, Katana |
+| [0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9](https://etherscan.io/address/0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9) | Mainnet, Katana |
+
+Each run makes one RPC batch per chain and reads no logs. An alert fires when:
+
+- a bot holds less than **$10** of ETH on mainnet or **$2** on another chain. The ETH price comes from DeFiLlama.
+- `keepers(bot)` is false on `TKSRelayerMulticall` ([0x4E440bbC8D0a63fb53791fCb0375DF8E58f41567](https://etherscan.io/address/0x4E440bbC8D0a63fb53791fCb0375DF8E58f41567)). The bot was probably replaced, so update `keeper_bots.py`. Its gas is not checked while it is unauthorized.
+
+The contract has no keeper list to read, so a bot added on-chain is not found until it is entered in `keeper_bots.py`.
+
+Alerts are `HIGH` without emergency dispatch. Each bot and issue alerts once and repeats every 24 hours while it lasts. A chain or price that cannot be read does not stop the other checks, and is reported to the errors channel at the end of the run.
+
+```bash
+uv run protocols/yearn/check_keeper_gas.py --dry-run
+```
 
 ## Small Parent Vault Flows
 
