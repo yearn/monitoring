@@ -15,11 +15,13 @@ decode the embedded calldata. This module provides:
 from typing import Any, Optional
 
 from eth_abi import decode as abi_decode
+from eth_abi.exceptions import DecodingError
 from eth_utils import to_checksum_address
 from web3 import Web3
 
 from protocols.morpho._market_data import fetch_asset_metadata, fetch_market_metadata
 from protocols.morpho._shared import get_market_url
+from protocols.morpho._vault_data import MIDNIGHT_FAMILY_TAG, MIDNIGHT_FAMILY_TYPES
 from utils.calldata.decoder import resolve_selector
 from utils.chains import Chain
 from utils.formatting import address_link, format_token_amount, format_with_suffix
@@ -28,6 +30,11 @@ from utils.logger import get_logger
 logger = get_logger("morpho.v2_decoders")
 
 WAD = 10**18
+SECONDS_PER_DAY = 86_400
+# Leading string of a Midnight adapter's duration cap ``idData``.
+MIDNIGHT_DURATION_TAG = "this/duration"
+# What decoding malformed ``idData`` raises.
+_ID_DATA_ERRORS = (DecodingError, OverflowError, ValueError)
 
 # V2 caps are uint128, so type(uint128).max means "no cap". Rendering it through
 # the decimals formatter produces a meaningless 340-undecillion figure.
@@ -149,9 +156,15 @@ def decode_id_data(id_data: bytes, chain: Chain | None = None) -> str:
     * ``"collateralToken"`` → ``abi.encode(string,address)`` → collateral token
     * ``"this/marketParams"`` → ``abi.encode(string,address,(address,address,address,address,uint256))``
       → adapter + MarketParams
+
+    A Midnight adapter adds two more, see ``_decode_midnight_id_data``.
     """
     if not id_data:
         return "<empty idData>"
+
+    midnight = _decode_midnight_id_data(id_data, chain)
+    if midnight is not None:
+        return midnight
 
     # Try the (string, address, MarketParams) form first because it's the most
     # specific. If decoding fails, fall back to (string, address).
@@ -184,6 +197,43 @@ def decode_id_data(id_data: bytes, chain: Chain | None = None) -> str:
     if tag == "collateralToken":
         return f"collateral token {_token_link(addr, chain)}"
     return f"id tag '{tag}' addr {_address_link(addr, chain)}"
+
+
+def _decode_midnight_id_data(id_data: bytes, chain: Chain | None) -> str | None:
+    """Decode the ``idData`` of a Midnight adapter's caps.
+
+    * ``"this/duration"`` → ``abi.encode(string,address,uint256)`` → the adapter's credit
+      with at least that long to maturity. Read as ``(string,address)`` it would lose
+      the duration.
+    * ``"collateralParams/rcfThreshold/liquidatorGate/enterGate"`` →
+      ``abi.encode(string,(address,uint256,uint256,address)[],uint256,address,address)``
+      → a market family: every maturity with those collaterals, RCF threshold and gates.
+      Read as ``(string,address)`` its second word, an offset, would show as an address.
+
+    Returns:
+        The description, or None when ``id_data`` is not a well-formed Midnight id.
+    """
+    try:
+        (tag,) = abi_decode(["string"], id_data)
+        if tag == MIDNIGHT_DURATION_TAG:
+            _, adapter, duration = abi_decode(["string", "address", "uint256"], id_data)
+            days, rest = divmod(duration, SECONDS_PER_DAY)
+            term = f"{days} days" if rest == 0 else f"{duration} seconds"
+            return f"Midnight credit with {term} or more to maturity on adapter {_address_link(adapter, chain)}"
+        if tag == MIDNIGHT_FAMILY_TAG:
+            _, collaterals, rcf_threshold, liquidator_gate, enter_gate = abi_decode(MIDNIGHT_FAMILY_TYPES, id_data)
+            listed = ", ".join(
+                f"{_token_link(token, chain)} (lltv {lltv / WAD * 100:.2f}%)" for token, lltv, _, _ in collaterals
+            )
+            gates = "".join(
+                f", {name} {_address_link(gate, chain)}"
+                for name, gate in (("liquidator gate", liquidator_gate), ("enter gate", enter_gate))
+                if int(gate, 16) != 0
+            )
+            return f"Midnight market family with collateral {listed}; RCF threshold {rcf_threshold}{gates}"
+    except _ID_DATA_ERRORS:
+        return None
+    return None
 
 
 def _format_cap_value(

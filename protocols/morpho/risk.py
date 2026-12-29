@@ -1,5 +1,6 @@
 """Shared Morpho market-risk and liquidity policy."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from utils.chains import Chain
@@ -256,6 +257,27 @@ MARKETS_RISK_5 = {
     ],
 }
 
+# Midnight (fixed-rate) credit takes the tier of the variable-rate market with the same
+# loan token and collateral: (loan token, collateral token), lowercase -> that Morpho
+# Blue market. Credit against a collateral that is not listed here is tier 5.
+MIDNIGHT_REFERENCE_MARKETS: dict[Chain, dict[tuple[str, str], str]] = {
+    Chain.BASE: {
+        # USDC loans; each Midnight family uses the LLTV of its reference market.
+        (
+            "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+        ): "0x9103c3b4e834476c9a62ea009ba2c884ee42e94e6e314a26f04d312434191836",  # cbBTC/USDC, lltv 86%
+        (
+            "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "0x4200000000000000000000000000000000000006",
+        ): "0x8793cf302b8ffd655ab97bd1c695dbd967807e8367a65cb2f4edaf1380ba1bda",  # WETH/USDC, lltv 86%
+        (
+            "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "0xcb585250f852c6c6bf90434ab21a00f02833a4af",
+        ): "0xd4a903dc6d949519060c7707f9604fdc9772c046e05c2e3a8fce0bd7196e4109",  # cbXRP/USDC, lltv 62.5%
+    },
+}
+
 # Define base allocation tiers
 ALLOCATION_TIERS = {
     1: 1.01,  # Risk tier 1 max allocation # TODO: think about lowering this to 0.80 but some vaults use 100% allocation to one market
@@ -336,6 +358,34 @@ _MARKET_RISK_LEVELS = _build_market_risk_levels()
 def get_market_risk_level(market_id: str, chain: Chain) -> int:
     """Return the configured 1-5 risk tier for a Morpho market, or 5 if unlisted."""
     return _MARKET_RISK_LEVELS.get((chain, market_id.lower()), 5)
+
+
+def get_midnight_risk_level(chain: Chain, loan_token: str, collateral_tokens: Iterable[str]) -> int:
+    """Return the 1-5 risk tier of Midnight credit in markets with the given collaterals.
+
+    A Midnight market accepts several collaterals, and a borrower can post any of them,
+    so the riskiest one sets the tier. Each collateral has the tier of its reference
+    Morpho Blue market in ``MIDNIGHT_REFERENCE_MARKETS``, or 5 without one. The loan
+    token itself as collateral adds no risk.
+
+    Args:
+        chain: Chain of the markets.
+        loan_token: Token the credit is denominated in.
+        collateral_tokens: Tokens the markets accept as collateral.
+
+    Returns:
+        The highest tier among the collaterals, or 1 when the loan token is the only one.
+    """
+    references = MIDNIGHT_REFERENCE_MARKETS.get(chain, {})
+    loan = loan_token.lower()
+    level = 1
+    for token in collateral_tokens:
+        collateral = token.lower()
+        if collateral == loan:
+            continue
+        reference = references.get((loan, collateral))
+        level = max(level, get_market_risk_level(reference, chain) if reference else 5)
+    return level
 
 
 def assess_exposure(

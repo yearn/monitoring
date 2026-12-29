@@ -309,3 +309,68 @@ class TestUnknownSelector(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMidnightIdData(unittest.TestCase):
+    """Cap ids of a Midnight adapter, which the three-tag decoder read wrongly."""
+
+    FAMILY_TYPES = ["string", "(address,uint256,uint256,address)[]", "uint256", "address", "address"]
+    FAMILY_TAG = "collateralParams/rcfThreshold/liquidatorGate/enterGate"
+
+    def _family(self, liquidator_gate: str = ZERO_ADDR, enter_gate: str = ZERO_ADDR) -> bytes:
+        collaterals = [(A1, 98 * 10**16, 3 * 10**17, A3), (A2, 86 * 10**16, 3 * 10**17, A4)]
+        return abi_encode(self.FAMILY_TYPES, [self.FAMILY_TAG, collaterals, 3 * 10**9, liquidator_gate, enter_gate])
+
+    def test_duration_cap_names_the_duration_and_the_adapter(self):
+        id_data = abi_encode(["string", "address", "uint256"], ["this/duration", A1, 90 * 86_400])
+        self.assertEqual(
+            decode_id_data(id_data),
+            f"Midnight credit with 90 days or more to maturity on adapter {Web3.to_checksum_address(A1)}",
+        )
+
+    def test_duration_that_is_not_whole_days_is_shown_in_seconds(self):
+        id_data = abi_encode(["string", "address", "uint256"], ["this/duration", A1, 3_601])
+        self.assertIn("with 3601 seconds or more to maturity", decode_id_data(id_data))
+
+    def test_family_cap_lists_its_collaterals(self):
+        decoded = decode_id_data(self._family())
+        self.assertEqual(
+            decoded,
+            f"Midnight market family with collateral {Web3.to_checksum_address(A1)} (lltv 98.00%), "
+            f"{Web3.to_checksum_address(A2)} (lltv 86.00%); RCF threshold 3000000000",
+        )
+        # The second word of the data is an offset, not an address.
+        self.assertNotIn("0x0000000000000000000000000000000000000100", decoded)
+
+    def test_family_cap_names_its_gates_when_set(self):
+        decoded = decode_id_data(self._family(liquidator_gate=A4, enter_gate=A5))
+        self.assertIn(f"liquidator gate {Web3.to_checksum_address(A4)}", decoded)
+        self.assertIn(f"enter gate {Web3.to_checksum_address(A5)}", decoded)
+
+    def test_family_cap_resolves_collateral_symbols_on_a_chain(self):
+        with patch("protocols.morpho.v2_decoders.fetch_asset_metadata", return_value={"symbol": "cbBTC"}):
+            self.assertIn("[cbBTC](", decode_id_data(self._family(), Chain.BASE))
+
+    def test_cut_off_midnight_data_falls_back_to_the_generic_decoder(self):
+        truncated = self._family()[:-32]
+        self.assertTrue(decode_id_data(truncated).startswith(("id tag", "<unparseable")))
+
+    def test_other_tags_are_decoded_as_before(self):
+        id_data = abi_encode(["string", "address"], ["collateralToken", A1])
+        self.assertEqual(decode_id_data(id_data), f"collateral token {Web3.to_checksum_address(A1)}")
+        id_data = abi_encode(["string", "address"], ["this", A2])
+        self.assertEqual(decode_id_data(id_data), f"adapterId for adapter {Web3.to_checksum_address(A2)}")
+
+    def test_real_duration_cap_of_the_base_og_usdc_vault(self):
+        # increaseAbsoluteCap idData of the vault's 90-day duration cap, from the Read API.
+        id_data = bytes.fromhex(
+            "0000000000000000000000000000000000000000000000000000000000000060"
+            "000000000000000000000000dd7a5ec987b57d7ac3901864afc54ce6d53b9eb6"
+            "000000000000000000000000000000000000000000000000000000000076a700"
+            "000000000000000000000000000000000000000000000000000000000000000d"
+            "746869732f6475726174696f6e00000000000000000000000000000000000000"
+        )
+        self.assertEqual(
+            decode_id_data(id_data),
+            "Midnight credit with 90 days or more to maturity on adapter 0xdd7A5eC987B57d7aC3901864aFc54Ce6D53B9eB6",
+        )
