@@ -356,6 +356,8 @@ protocols:
         description: "Continuous Envio subscriber runs the V1/V2 governance checks within seconds of cap, market removal, timelock, timelocked operation, owner/curator, and adapter events; internal shadow delivery until production cutover, audited against the daily jobs"
       - name: "V2 Adapter Share Burns"
         description: "Pending MorphoMarketV1AdapterV2 burnShares (HIGH while the adapter holds the market) and burnShares timelock decreases, via eth_call"
+      - name: "V2 Midnight Adapter Timelock"
+        description: "Pending MidnightAdapter forceRemove and setForceSellable on held markets (HIGH while the adapter holds credit there), timelock decreases, and executed loosening of its limits (maxTtm, maxMarkets, minNetBuyRate, maxNetSellRate, shortfallAllowance), via eth_call"
       - name: "V2 Wrapped V1 Coverage"
         description: "V2 vault wrapping a v1 vault not in config.py:VAULTS_V1_BY_CHAIN"
       - name: "Safe Multisig"
