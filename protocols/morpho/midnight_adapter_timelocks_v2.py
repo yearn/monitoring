@@ -1,6 +1,6 @@
 """On-chain checks of a Vault V2 ``MidnightAdapter``'s own timelock.
 
-The adapter holds fixed-rate credit in Midnight markets. Four of its functions are
+The adapter holds fixed-rate credit in Midnight markets. These functions are
 timelocked on the adapter itself, which the Morpho API does not expose:
 
 * ``forceRemove(marketId)`` drops a market from the adapter's valuation for good,
@@ -11,6 +11,13 @@ timelocked on the adapter itself, which the Morpho API does not expose:
   sets it. Anyone can execute the queued call once its timelock expires.
 * ``increaseMaxTtm(uint256)`` and ``increaseMaxMarkets(uint256)`` loosen what the
   adapter may buy.
+* ``decreaseMinNetBuyRate(uint256)``, ``increaseMaxNetSellRate(uint256)`` and
+  ``increaseShortfallAllowance(uint256)`` loosen the guardrails on the allocator's
+  trades: buying at a lower rate, selling at a higher one, and selling below the
+  credit's amortized value, which costs the vault future interest.
+
+``setSkimRecipient`` is timelocked too and is not watched: it moves only tokens sent
+to the adapter as rewards.
 
 Only batched ``eth_call`` reads are used (never ``eth_getLogs``), as for
 ``adapter_timelocks_v2``:
@@ -23,11 +30,13 @@ Only batched ``eth_call`` reads are used (never ``eth_getLogs``), as for
   read on every later run, whether or not its market is still listed, until
   ``executableAt`` is back to zero. Only then is it reported as executed or revoked,
   told apart by the market's ``forceRemoved`` or ``forceSellable`` flag.
-* **Timelocks**: ``timelock(selector)`` of the four functions, to see a shortened
+* **Timelocks**: ``timelock(selector)`` of these functions, to see a shortened
   reaction window after the fact.
-* **Limits**: ``maxTtm`` and ``maxMarkets``, to see an increase after the fact. A
-  pending increase cannot be seen: its argument is a free number, so its calldata
-  cannot be listed. That needs the adapter's ``Submit`` events from an indexer.
+* **Limits**: ``maxTtm``, ``maxMarkets``, ``minNetBuyRate``, ``maxNetSellRate`` and
+  ``shortfallAllowance``, to see a loosened one after the fact. A pending change
+  cannot be seen: its argument is a free number, so its calldata cannot be listed.
+  That needs the adapter's ``Submit`` events from an indexer. Sales with a shortfall
+  use up ``shortfallAllowance``, so an increase used up between two runs is not seen.
 
 TODO: a call submitted with non-canonical calldata (canonical + trailing bytes) is
 not detected, for the reason given in ``adapter_timelocks_v2``. Neither is a call
@@ -41,6 +50,7 @@ value is slightly above what the vault reports.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Iterable, List
@@ -66,13 +76,22 @@ FORCE_REMOVE = "forceRemove"
 SET_FORCE_SELLABLE = "setForceSellable"
 INCREASE_MAX_TTM = "increaseMaxTtm"
 INCREASE_MAX_MARKETS = "increaseMaxMarkets"
-# Timelocked functions of the adapter, by name.
+DECREASE_MIN_NET_BUY_RATE = "decreaseMinNetBuyRate"
+INCREASE_MAX_NET_SELL_RATE = "increaseMaxNetSellRate"
+INCREASE_SHORTFALL_ALLOWANCE = "increaseShortfallAllowance"
+# Watched timelocked functions of the adapter, by name.
 SELECTORS: dict[str, bytes] = {
     FORCE_REMOVE: selector_of("forceRemove(bytes32)"),
     SET_FORCE_SELLABLE: selector_of("setForceSellable(bytes32)"),
     INCREASE_MAX_TTM: selector_of("increaseMaxTtm(uint256)"),
     INCREASE_MAX_MARKETS: selector_of("increaseMaxMarkets(uint256)"),
+    DECREASE_MIN_NET_BUY_RATE: selector_of("decreaseMinNetBuyRate(uint256)"),
+    INCREASE_MAX_NET_SELL_RATE: selector_of("increaseMaxNetSellRate(uint256)"),
+    INCREASE_SHORTFALL_ALLOWANCE: selector_of("increaseShortfallAllowance(uint256)"),
 }
+# The adapter's rates are WAD-scaled simple rates per second.
+WAD = 10**18
+SECONDS_PER_YEAR = 365 * 86_400
 # Functions whose calldata is the selector and a market id.
 MARKET_FUNCTIONS = (FORCE_REMOVE, SET_FORCE_SELLABLE)
 # Field of ``marketData`` that each function sets when it executes.
@@ -122,6 +141,9 @@ class MidnightAdapterState:
     timelocks: dict[str, int]  # seconds, by function name
     max_ttm: int  # seconds
     max_markets: int
+    min_net_buy_rate: int  # WAD per second
+    max_net_sell_rate: int  # WAD per second
+    shortfall_allowance: int  # raw asset units that sales may still lose
     pending: List[PendingMarketCall] = field(default_factory=list)
     # Calls seen pending on an earlier run whose ``executableAt`` was read as zero on
     # this one, by cache item: whether the function's effect is in place on the market
@@ -176,9 +198,17 @@ def load_adapter_state(
     adapter = client.eth.contract(address=Web3.to_checksum_address(adapter_address), abi=ABI_MIDNIGHT_ADAPTER)
     fns = adapter.functions
     names = list(SELECTORS)
-    length, max_ttm, max_markets, *timelocks = _execute(
+    length, max_ttm, max_markets, min_net_buy_rate, max_net_sell_rate, shortfall_allowance, *timelocks = _execute(
         client,
-        [fns.marketIdsLength(), fns.maxTtm(), fns.maxMarkets(), *(fns.timelock(SELECTORS[name]) for name in names)],
+        [
+            fns.marketIdsLength(),
+            fns.maxTtm(),
+            fns.maxMarkets(),
+            fns.minNetBuyRate(),
+            fns.maxNetSellRate(),
+            fns.shortfallAllowance(),
+            *(fns.timelock(SELECTORS[name]) for name in names),
+        ],
         block_number,
     )
     markets: List[bytes] = _execute(client, [fns.marketIds(i) for i in range(length)], block_number)
@@ -209,6 +239,9 @@ def load_adapter_state(
         timelocks=dict(zip(names, timelocks, strict=True)),
         max_ttm=max_ttm,
         max_markets=max_markets,
+        min_net_buy_rate=min_net_buy_rate,
+        max_net_sell_rate=max_net_sell_rate,
+        shortfall_allowance=shortfall_allowance,
         pending=pending,
         settled=settled,
     )
@@ -297,23 +330,39 @@ def _diff_timelocks(chain: Chain, state: MidnightAdapterState, diff: VaultDiff) 
             diff.defer(_write, cache_key, timelock)
 
 
-def _diff_limits(chain: Chain, state: MidnightAdapterState, diff: VaultDiff) -> None:
-    """Alert MEDIUM when ``maxTtm`` or ``maxMarkets`` was raised; the first run seeds the cache silently.
+def _format_rate(rate: int) -> str:
+    """Render a WAD-per-second simple rate as a yearly percentage."""
+    return f"{rate * SECONDS_PER_YEAR / WAD:.2%} a year"
 
-    The increase is seen only once executed: see the module docstring.
+
+def _diff_limits(
+    chain: Chain, decimals: int | None, symbol: str | None, state: MidnightAdapterState, diff: VaultDiff
+) -> None:
+    """Alert MEDIUM when a limit on the adapter's trades was loosened; the first run seeds the cache silently.
+
+    Every limit is loosened by an increase but ``minNetBuyRate``, a floor. The change is
+    seen only once executed: see the module docstring.
     """
-    limits = (
+
+    def amount(raw: int) -> str:
+        return format_amount_at_risk(raw, decimals, symbol, None) if raw else "0"
+
+    limits: tuple[tuple[str, int, Callable[[int], str], str], ...] = (
         ("maxTtm", state.max_ttm, format_timelock, "the longest time to maturity it may buy"),
         ("maxMarkets", state.max_markets, str, "the number of markets it may hold"),
+        ("minNetBuyRate", state.min_net_buy_rate, _format_rate, "the lowest rate it may buy at"),
+        ("maxNetSellRate", state.max_net_sell_rate, _format_rate, "the highest rate it may sell at"),
+        ("shortfallAllowance", state.shortfall_allowance, amount, "what sales may lose against amortized value"),
     )
     for name, value, render, meaning in limits:
         cache_key = _key(state.adapter, name, LIMIT_TYPE)
         last = _read_str(cache_key)
-        if last and value > int(last):
+        is_floor = name == "minNetBuyRate"
+        if last and (value < int(last) if is_floor else value > int(last)):
             diff.alert(
                 AlertSeverity.MEDIUM,
-                f"📈 Midnight adapter {address_link(state.adapter, chain)} `{name}` increased, {meaning}: "
-                f"{render(int(last))} → {render(value)}",
+                f"{'📉' if is_floor else '📈'} Midnight adapter {address_link(state.adapter, chain)} `{name}` "
+                f"{'decreased' if is_floor else 'increased'}, {meaning}: {render(int(last))} → {render(value)}",
             )
         if last != str(value):
             diff.defer(_write, cache_key, value)
@@ -435,5 +484,5 @@ def diff_adapter(
         diff: The vault's buffered findings and cache writes.
     """
     _diff_timelocks(chain, state, diff)
-    _diff_limits(chain, state, diff)
+    _diff_limits(chain, decimals, symbol, state, diff)
     _diff_pending(chain, total_assets, decimals, symbol, state, diff)

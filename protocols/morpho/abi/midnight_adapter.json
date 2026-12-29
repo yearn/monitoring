@@ -37,6 +37,42 @@
     },
     {
         "type": "function",
+        "name": "minNetBuyRate",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [
+            {
+                "name": "",
+                "type": "uint128"
+            }
+        ]
+    },
+    {
+        "type": "function",
+        "name": "maxNetSellRate",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [
+            {
+                "name": "",
+                "type": "uint128"
+            }
+        ]
+    },
+    {
+        "type": "function",
+        "name": "shortfallAllowance",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [
+            {
+                "name": "",
+                "type": "uint128"
+            }
+        ]
+    },
+    {
+        "type": "function",
         "name": "marketIdsLength",
         "stateMutability": "view",
         "inputs": [],

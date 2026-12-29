@@ -32,6 +32,7 @@ MARKET_A_HEX = Web3.to_hex(MARKET_A)
 EXECUTABLE_AT = 2_000_000_000
 MATURITY = 1_801_234_800  # 2027-01-29
 DAY = 86_400
+BUY_RATE = 951_293_760  # 3% a year, WAD per second
 TIMELOCKS = dict.fromkeys(midnight.SELECTORS, 3 * DAY)
 
 
@@ -41,6 +42,9 @@ def _state(
     timelocks: dict[str, int] | None = None,
     max_ttm: int = 95 * DAY,
     max_markets: int = 100,
+    min_net_buy_rate: int = BUY_RATE,
+    max_net_sell_rate: int = 0,
+    shortfall_allowance: int = 0,
     settled: dict[str, bool] | None = None,
 ) -> MidnightAdapterState:
     return MidnightAdapterState(
@@ -48,6 +52,9 @@ def _state(
         timelocks={**TIMELOCKS, **(timelocks or {})},
         max_ttm=max_ttm,
         max_markets=max_markets,
+        min_net_buy_rate=min_net_buy_rate,
+        max_net_sell_rate=max_net_sell_rate,
+        shortfall_allowance=shortfall_allowance,
         pending=pending or [],
         settled=settled or {},
     )
@@ -283,6 +290,34 @@ class TestMidnightAdapterDiff(unittest.TestCase):
         self.assertIn("`maxMarkets` increased, the number of markets it may hold: 10 → 20", raised.alerts[1].body)
         self.assertEqual(unchanged.alerts, [])
 
+    def test_loosened_trade_guardrails_alert_medium(self) -> None:
+        self._run(_state())
+        loosened = _state(min_net_buy_rate=0, max_net_sell_rate=2 * BUY_RATE, shortfall_allowance=50_000 * 10**6)
+        diff = self._run(loosened)
+        repeat = self._run(loosened)
+
+        self.assertEqual([a.severity for a in diff.alerts], [AlertSeverity.MEDIUM] * 3)
+        buy, sell, shortfall = (a.body for a in diff.alerts)
+        self.assertIn("`minNetBuyRate` decreased, the lowest rate it may buy at: 3.00% a year → 0.00% a year", buy)
+        self.assertIn("`maxNetSellRate` increased, the highest rate it may sell at: 0.00% a year → 6.00% a year", sell)
+        self.assertIn(
+            "`shortfallAllowance` increased, what sales may lose against amortized value: 0 → 50.00K USDC", shortfall
+        )
+        self.assertEqual(repeat.alerts, [])
+
+    def test_tightened_or_used_up_trade_guardrails_are_silent(self) -> None:
+        self._run(_state(max_net_sell_rate=BUY_RATE, shortfall_allowance=10**9))
+        # A sale with a shortfall uses up the allowance; it is not a governance change.
+        diff = self._run(_state(min_net_buy_rate=2 * BUY_RATE, max_net_sell_rate=0, shortfall_allowance=10**6))
+
+        self.assertEqual(diff.alerts, [])
+
+    def test_timelocks_of_the_trade_guardrails_are_watched(self) -> None:
+        self._run(_state())
+        diff = self._run(_state(timelocks={midnight.INCREASE_SHORTFALL_ALLOWANCE: 0}))
+
+        self.assertIn("`increaseShortfallAllowance` timelock decreased: 3d → 0s", diff.alerts[0].body)
+
 
 class _FakeBatch:
     def __init__(self) -> None:
@@ -302,7 +337,8 @@ class _FakeClient:
         self.values = values
         self.in_batch = False
         self.read: list[tuple[str, Any]] = []
-        names = ("marketIdsLength", "maxTtm", "maxMarkets", "timelock", "marketIds", "executableAt", "marketData")
+        limits = ("maxTtm", "maxMarkets", "minNetBuyRate", "maxNetSellRate", "shortfallAllowance")
+        names = ("marketIdsLength", *limits, "timelock", "marketIds", "executableAt", "marketData")
         functions = MagicMock(spec=list(names))
         for name in names:
             setattr(functions, name, self._bound(name))
@@ -346,6 +382,9 @@ def _values(
         ("marketIdsLength", None): len(held),
         ("maxTtm", None): 95 * DAY,
         ("maxMarkets", None): 100,
+        ("minNetBuyRate", None): BUY_RATE,
+        ("maxNetSellRate", None): 7,
+        ("shortfallAllowance", None): 8,
     }
     for function, selector in midnight.SELECTORS.items():
         values[("timelock", selector)] = 3 * DAY if function != midnight.INCREASE_MAX_MARKETS else DAY
@@ -373,6 +412,7 @@ class TestLoadMidnightAdapterState(unittest.TestCase):
         self.assertEqual(state.adapter, ADAPTER)
         self.assertEqual(state.timelocks, {**TIMELOCKS, midnight.INCREASE_MAX_MARKETS: DAY})
         self.assertEqual((state.max_ttm, state.max_markets), (95 * DAY, 100))
+        self.assertEqual((state.min_net_buy_rate, state.max_net_sell_rate, state.shortfall_allowance), (BUY_RATE, 7, 8))
         self.assertEqual(
             state.pending,
             [
