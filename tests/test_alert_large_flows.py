@@ -276,9 +276,11 @@ def test_backlog_is_paged_and_only_unfinished_streams_are_read_again(harness: Ha
 
 
 def test_flows_below_threshold_and_ignored_senders_advance_without_alerting(harness: Harness, envio: FakeEnvio) -> None:
-    ignored = make_event("0xA", block_number=100)
-    ignored["transactionFrom"] = monitor.IGNORED_FROM_ADDRESS
-    envio.events += [ignored, make_event("0xB", usd=499_999, block_number=101)]
+    for block_number, sender in enumerate(sorted(monitor.IGNORED_FROM_ADDRESSES), start=99):
+        ignored = make_event("0xA", block_number=block_number)
+        ignored["transactionFrom"] = to_checksum_address(sender)
+        envio.events.append(ignored)
+    envio.events.append(make_event("0xB", usd=499_999, block_number=101))
     # L2 vaults alert from 200k.
     envio.events.append(make_event("0xC", vault=USDC_KATANA, usd=200_000, flow_type="withdraw"))
 

@@ -40,8 +40,13 @@ ENVIO_GRAPHQL_URL = os.getenv("ENVIO_GRAPHQL_URL")
 # Per-attempt timeout; the Envio retry budget covers 5xx, timeouts and rate limits.
 ENVIO_REQUEST_TIMEOUT_SECONDS = 10
 DEFAULT_LOG_LEVEL = os.getenv("ALERT_LARGE_FLOWS_LOG_LEVEL", "INFO")
-# Yearn keeper bot: it calls the relayers through TKSRelayerMulticall, so its flows are vault rebalances.
-IGNORED_FROM_ADDRESS = "0x3a3a4d8faee61fdefeeab64dc63e79b4e257a7ca"
+# Yearn keeper bots: they call the relayers through TKSRelayerMulticall, so their flows are vault rebalances.
+IGNORED_FROM_ADDRESSES = frozenset(
+    {
+        "0x3a3a4d8faee61fdefeeab64dc63e79b4e257a7ca",
+        "0x55f24693f3faee7de9b8e0ee425a28f54e1a08f9",
+    }
+)
 PROTOCOL = "yearn"
 STATE_NAMESPACE = "yearn.large_flows"
 FLOW_ENTITY = {"deposit": "Deposit", "withdraw": "Withdraw"}
@@ -517,7 +522,7 @@ def evaluate_event(event: dict, threshold_usd: Decimal) -> bool:
             The caller must not move the cursor past this event.
     """
     tx_from = (event.get("transactionFrom") or "").lower()
-    if tx_from == IGNORED_FROM_ADDRESS:
+    if tx_from in IGNORED_FROM_ADDRESSES:
         _logger.debug("skip ignored tx.from %s", tx_from)
         return False
     vault = VAULTS.get(event["vaultAddress"].lower())

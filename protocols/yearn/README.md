@@ -97,7 +97,7 @@ The script `yearn/alert_large_flows.py` checks new deposit and withdrawal events
 
 An alert is emitted when a single deposit or withdrawal for a tracked vault is greater than the configured USD threshold (default: `500,000`, applied to mainnet). L2 vaults (Base, Katana) use a fixed threshold of `200,000` for both deposits and withdrawals. For stables, USD value is assumed to be the raw amount. For non-stables, if pricing fails, an alert triggers when the flow is >= 10% of the vault totalSupply. Alerts are sent in block order within each chain and include vault and tx links.
 
-Tracked vaults are listed in `VAULTS`. Retired and shut-down vaults are left out, so no Arbitrum vault is tracked. Flows in transactions sent by the Yearn keeper bot [0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca](https://etherscan.io/address/0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca) (`IGNORED_FROM_ADDRESS`) are vault rebalances and never alert. Update that address when the bot is replaced.
+Tracked vaults are listed in `VAULTS`. Retired and shut-down vaults are left out, so no Arbitrum vault is tracked. Flows in transactions sent by the Yearn keeper bots [0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca](https://etherscan.io/address/0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca) and [0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9](https://etherscan.io/address/0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9) (`IGNORED_FROM_ADDRESSES`) are vault rebalances and never alert. Update the list when a bot is replaced.
 
 ### State and failed runs
 
