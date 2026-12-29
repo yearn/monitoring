@@ -78,13 +78,15 @@ The script `yearn/alert_large_flows.py` checks new deposit and withdrawal events
 
 ### Alerts
 
-An alert is emitted when a single deposit or withdrawal for a tracked vault is greater than the configured USD threshold (default: `500,000`, applied to mainnet). L2 vaults (Base, Arbitrum, Katana) use a fixed threshold of `200,000` for both deposits and withdrawals. For stables, USD value is assumed to be the raw amount. For non-stables, if pricing fails, an alert triggers when the flow is >= 10% of the vault totalSupply. Alerts are sent in block order within each chain and include vault and tx links.
+An alert is emitted when a single deposit or withdrawal for a tracked vault is greater than the configured USD threshold (default: `500,000`, applied to mainnet). L2 vaults (Base, Katana) use a fixed threshold of `200,000` for both deposits and withdrawals. For stables, USD value is assumed to be the raw amount. For non-stables, if pricing fails, an alert triggers when the flow is >= 10% of the vault totalSupply. Alerts are sent in block order within each chain and include vault and tx links.
+
+Tracked vaults are listed in `VAULTS`. Retired and shut-down vaults are left out, so no Arbitrum vault is tracked. Flows in transactions sent by the Yearn keeper bots [0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca](https://etherscan.io/address/0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca) and [0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9](https://etherscan.io/address/0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9) (`IGNORED_FROM_ADDRESSES`) are vault rebalances and never alert. Update the list when a bot is replaced.
 
 ### State and failed runs
 
 Each chain and flow type is one stream with its own cursor (block number, log index, block timestamp), stored in the monitor state database under the `yearn.large_flows` namespace. Block numbers are only comparable within a chain, so cursors are never compared across chains. A cursor moves past an event only after the event was judged and any alert for it was sent. A stream that has never seen an event keeps the lookback floor of its first run (`--since-seconds`).
 
-Every run also re-reads the blocks just below each cursor: 64 on Mainnet, 600 on Base, 4,800 on Arbitrum and 1,200 on Katana, the event subscriber's reorg overlap of 15 to 20 minutes. A reorg, or a row the indexer commits late, can add a flow at or before a position the cursor already passed, and a cursor alone would never read it. The flows processed in that overlap are stored next to the cursor (`<chain>:<flow>:seen`), each as its event id, transaction hash and amount, so a re-read flow is skipped and only one that is new there is judged. A reorg that puts another transaction at the same block and log index keeps the event id but changes the transaction, so that flow is judged too. Requests that only re-read processed flows do not count against the 20-page limit of a run. The stored flows are written before the cursor and trimmed only after it, so a run stopped between the writes repeats no alert. If the stored flows are lost, flows in the overlap can alert once more. A reorg that moves a flow to another block gives it a new id, so it can also alert twice.
+Every run also re-reads the blocks just below each cursor: 64 on Mainnet, 600 on Base and 1,200 on Katana, the event subscriber's reorg overlap of 15 to 20 minutes. A reorg, or a row the indexer commits late, can add a flow at or before a position the cursor already passed, and a cursor alone would never read it. The flows processed in that overlap are stored next to the cursor (`<chain>:<flow>:seen`), each as its event id, transaction hash and amount, so a re-read flow is skipped and only one that is new there is judged. A reorg that puts another transaction at the same block and log index keeps the event id but changes the transaction, so that flow is judged too. Requests that only re-read processed flows do not count against the 20-page limit of a run. The stored flows are written before the cursor and trimmed only after it, so a run stopped between the writes repeats no alert. If the stored flows are lost, flows in the overlap can alert once more. A reorg that moves a flow to another block gives it a new id, so it can also alert twice.
 
 A run ends in one of three ways, each named in its outcome log line:
 
@@ -110,7 +112,7 @@ Optional flags:
 - `--threshold-usd` (default: `500000`; mainnet only, L2s use a fixed `200000`)
 - `--page-size` (default: `1000`; events read per stream and request)
 - `--since-seconds` (default: `7200`; lookback of a stream with no saved cursor)
-- `--chain-ids` (default: all vault chain IDs — `1,8453,42161,747474`)
+- `--chain-ids` (default: all vault chain IDs — `1,8453,747474`)
 - `--no-cache` (ignore and do not save cursors or seen ids; reads the `--since-seconds` window)
 
 ## Small Parent Vault Flows
