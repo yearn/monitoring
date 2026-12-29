@@ -121,11 +121,15 @@ Use that history to replace these estimates with the observed cadence.
 |--------|-----------------|-------------|
 | Verification run (`timestampOnRun`) and Erebor Bank balance | Hourly + 2 hours | 3 hours |
 | LendSwift and GigFi documents ("weekly surveillance report") | Weekly + 3 days | 10 days |
+| WTDS documents ("weekly report") | Weekly + 3 days | 10 days |
 | Slope documents (remittance reports, stated "twice a week") | Weekly + 3 days | 10 days |
 | Settle documents (sale tapes, payment schedules, "monthly servicer reports") | Monthly (up to 31 days) + 7 days | 38 days |
 
 The Slope limit is looser than its stated cadence: in December 2026 its latest remittance report
 was 25 days old, so the twice-weekly cadence is not observed in practice.
+
+Magellan has no age limit: it is counted from its latest draw request, and the record states no
+cadence for those.
 
 `state.upToDate` does not measure document age. It is `false` when DefiLlama's last run failed to
 read a source, usually with a reason in `state.error`; the record otherwise counts each originator
