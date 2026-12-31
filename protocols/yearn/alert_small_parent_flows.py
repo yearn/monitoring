@@ -47,8 +47,8 @@ STATE_NAMESPACE = "yearn.small_parent_flows"
 FLOW_TYPES = ("deposit", "withdrawal")
 FLOW_ENTITY = {"deposit": "Deposit", "withdrawal": "Withdraw"}
 # Chains indexed by yearn-envio (https://github.com/yearn/yearn-envio/blob/main/config.yaml).
-# Limit flow queries to indexed chains with active parent vaults.
-ENVIO_CHAINS: tuple[Chain, ...] = (Chain.MAINNET, Chain.BASE, Chain.ARBITRUM, Chain.KATANA)
+# Arbitrum is indexed too, but its flows are left out on purpose.
+ENVIO_CHAINS: tuple[Chain, ...] = (Chain.MAINNET, Chain.BASE, Chain.KATANA)
 
 logger = get_logger("yearn.alert_small_parent_flows")
 

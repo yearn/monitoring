@@ -37,7 +37,7 @@ PROTOCOL = "yearn"
 VAULT_ABI = load_abi("common-abi/YearnV3Vault.json")
 
 # Chains to monitor
-CHAINS = [Chain.MAINNET, Chain.POLYGON, Chain.BASE, Chain.ARBITRUM, Chain.KATANA]
+CHAINS = [Chain.MAINNET, Chain.POLYGON, Chain.BASE, Chain.KATANA]
 
 # Minimum debt threshold (in tokens) to alert on - ignore dust amounts
 # This will be scaled per vault based on decimals

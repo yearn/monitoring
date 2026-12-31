@@ -24,7 +24,6 @@ DISPATCHABLE_PROTOCOLS = {
     "cap",
     "ethena",
     "ethplus",
-    "usdai",
     "origin",
     "maple",
     "3jane",

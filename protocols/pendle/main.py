@@ -17,11 +17,6 @@ ORACLE_ADDRESS = "0x14418800E0B4C971905423aa873e83355922428c"
 
 # Map vaults by chain
 VAULTS_BY_CHAIN = {
-    Chain.ARBITRUM: [
-        "0x044E75fCbF7BD3f8f4577FF317554e9c0037F145",  # weeth
-        "0x1Dd930ADD968ff5913C3627dAA1e6e6FCC9dc544",  # kelp dao eth
-        "0x34a2b066AF16409648eF15d239E656edB8790ca0",  # usde
-    ],
     Chain.MAINNET: [
         "0xe5175a2EB7C40bC5f0E9DE4152caA14eab0fFCb7",  # weeth symbiotic
         "0xDDa02A2FA0bb0ee45Ba9179a3fd7e65E5D3B2C90",  # ageth
@@ -114,7 +109,7 @@ def process_assets(chain: Chain):
 
 
 def main():
-    for chain in [Chain.MAINNET, Chain.ARBITRUM]:
+    for chain in VAULTS_BY_CHAIN:
         logger.info("Processing %s assets...", chain.name)
         process_assets(chain)
 

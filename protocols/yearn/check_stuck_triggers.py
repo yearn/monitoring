@@ -440,7 +440,7 @@ def main() -> None:
     parser.add_argument(
         "--chains",
         type=str,
-        default="MAINNET,POLYGON,BASE,ARBITRUM,KATANA",
+        default="MAINNET,POLYGON,BASE,KATANA",
         help="Comma-separated chain names to check (default: all supported)",
     )
     parser.add_argument(

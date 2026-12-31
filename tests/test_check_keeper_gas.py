@@ -106,8 +106,8 @@ def test_funded_bots_send_nothing_and_use_one_batch_per_chain(harness: Harness) 
     harness.run()
 
     assert harness.sent == []
-    assert set(harness.clients) == {Chain.MAINNET, Chain.BASE, Chain.ARBITRUM, Chain.KATANA}
-    assert [client.batches for client in harness.clients.values()] == [1, 1, 1, 1]
+    assert set(harness.clients) == {Chain.MAINNET, Chain.BASE, Chain.KATANA}
+    assert [client.batches for client in harness.clients.values()] == [1, 1, 1]
     assert monitor.bots_on(Chain.BASE) == [BOT]
 
 
@@ -145,7 +145,7 @@ def test_low_gas_alerts_once_repeats_daily_and_resets_after_top_up(harness: Harn
 
 
 def test_unauthorized_bot_alerts_without_a_gas_alert(harness: Harness) -> None:
-    client = harness.clients[Chain.ARBITRUM]
+    client = harness.clients[Chain.BASE]
     client.unauthorized.add(BOT)
     client.balances[BOT] = 0
 

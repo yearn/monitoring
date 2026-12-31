@@ -81,7 +81,7 @@ The script `yearn/alert_large_flows.py` checks new deposit and withdrawal events
 
 An alert is emitted when a single deposit or withdrawal for a tracked vault is greater than the configured USD threshold (default: `500,000`, applied to mainnet). L2 vaults (Base, Katana) use a fixed threshold of `200,000` for both deposits and withdrawals. For stables, USD value is assumed to be the raw amount. For non-stables, if pricing fails, an alert triggers when the flow is >= 10% of the vault totalSupply. Alerts are sent in block order within each chain and include vault and tx links.
 
-Tracked vaults are listed in `VAULTS`. Retired and shut-down vaults are left out, so no Arbitrum vault is tracked. Flows in transactions sent by the Yearn keeper bots [0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca](https://etherscan.io/address/0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca) and [0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9](https://etherscan.io/address/0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9) (listed in `keeper_bots.py`) are vault rebalances and never alert.
+Tracked vaults are listed in `VAULTS`. Retired and shut-down vaults are left out, and Arbitrum is not covered. Flows in transactions sent by the Yearn keeper bots [0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca](https://etherscan.io/address/0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca) and [0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9](https://etherscan.io/address/0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9) (listed in `keeper_bots.py`) are vault rebalances and never alert.
 
 ### State and failed runs
 
@@ -122,7 +122,7 @@ The script `yearn/check_keeper_gas.py` checks the wallets that send Yearn's repo
 
 | Bot | Chains |
 |---|---|
-| [0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca](https://etherscan.io/address/0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca) | Mainnet, Base, Arbitrum, Katana |
+| [0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca](https://etherscan.io/address/0x3a3a4d8fAEE61FdefEeab64Dc63e79b4E257A7Ca) | Mainnet, Base, Katana |
 | [0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9](https://etherscan.io/address/0x55F24693f3faeE7de9b8e0ee425A28f54E1a08F9) | Mainnet, Katana |
 
 Each run makes one RPC batch per chain and reads no logs. An alert fires when:
@@ -183,7 +183,7 @@ Optional flags:
 - `--threshold-raw` (default: `10000`)
 - `--lookback-seconds` (default: `7200`, used only the first time a chain/flow stream runs)
 - `--page-size` (default: `1000`)
-- `--chain-ids` (default: `1,8453,42161,747474`, the chains indexed by [yearn-envio](https://github.com/yearn/yearn-envio) that have active parent vaults; Polygon is excluded)
+- `--chain-ids` (default: `1,8453,747474`; [yearn-envio](https://github.com/yearn/yearn-envio) also indexes Arbitrum, which is not covered here)
 - `--max-flows` (default: `500`, hard cap on flows rendered into the aggregated message)
 - `--log-level` (default: `SMALL_PARENT_FLOWS_LOG_LEVEL`, then `LOG_LEVEL`, then `INFO`)
 
@@ -208,7 +208,7 @@ If a vault has active strategies with debt that are NOT in this queue, the weigh
 
 ### How It Works
 
-For each vault on each supported chain (Mainnet, Polygon, Base, Arbitrum, Katana):
+For each vault on each supported chain (Mainnet, Polygon, Base, Katana):
 
 1. Fetches vault data from the [Kong API](https://kong.yearn.fi/api/gql), including all known strategies
 2. Queries the vault's default queue via `get_default_queue()`
@@ -259,7 +259,7 @@ The CommonReportTrigger contract (`0xf8dF17a35c88AbB25e83C92f9D293B4368b9D52D`) 
 
 ### How It Works
 
-For each supported chain (Mainnet, Polygon, Base, Arbitrum, Katana):
+For each supported chain (Mainnet, Polygon, Base, Katana):
 
 1. Fetches all v3 vaults and default-queue strategies from the [Kong API](https://kong.yearn.fi/api/gql)
 2. Batch-queries the CommonReportTrigger contract for:
@@ -322,7 +322,7 @@ uv run yearn/check_shadow_debt.py
 
 Optional flags:
 
-- `--chains` (default: `MAINNET,POLYGON,BASE,ARBITRUM,KATANA`) - Comma-separated chain names
+- `--chains` (default: `MAINNET,POLYGON,BASE,KATANA`) - Comma-separated chain names
 - `--min-debt-threshold` (default: `1`) - Minimum debt in tokens to alert on (scaled per vault by decimals)
 
 =======
@@ -336,7 +336,7 @@ uv run yearn/check_stuck_triggers.py
 Optional flags:
 
 - `--threshold-hours` (default: `24.0`) - Minimum hours a trigger must be stuck to alert
-- `--chains` (default: `MAINNET,POLYGON,BASE,ARBITRUM,KATANA`) - Comma-separated chain names
+- `--chains` (default: `MAINNET,POLYGON,BASE,KATANA`) - Comma-separated chain names
 - `--cache-file` (default: `tks-trigger-cache.json`) - Path to cache file
 - `--include-strategies` - Comma-separated list of standalone strategy addresses to monitor
 
