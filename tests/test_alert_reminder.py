@@ -138,7 +138,6 @@ def _unibtc(check: str, *args: object) -> Callable[[Harness], Run]:
 HIGH_CHECKS = {
     "3jane-withdrawable": _three_jane("check_withdraw_limit", 0),
     "3jane-protection": _three_jane("check_usd3_oc", 4.0, 100.0),
-    "usdai-invariant": _latch("protocols.usdai.main"),
     "infinifi-breach": _latch("protocols.infinifi.main"),
     "infinifi-coverage": _coverage("6000000", "100000000"),
     "infinifi-tvl": _thin_tvl,

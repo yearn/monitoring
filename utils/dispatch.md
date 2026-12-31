@@ -42,6 +42,9 @@ so retries drain even without new alerts. Timeout/connection failures, HTTP 408,
 and 5xx retry with bounded backoff; numeric Retry-After is honored up to an hour.
 3xx redirects are not followed. Other 4xx outcomes remain terminal and visible in logs
 for correction. Repeated alerts do not silently replace terminal deliveries.
+`DISPATCHABLE_PROTOCOLS` is checked again before every send. A delivery queued before its
+protocol was removed becomes terminal without being sent, and an explicit retry is held
+again until the protocol is back on the list.
 Leases expire after a crash, allowing at-least-once redelivery with the same event ID.
 If an HTTP acknowledgement cannot be committed, delivery remains uncertain and retries.
 

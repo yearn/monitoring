@@ -201,9 +201,6 @@ MARKETS_RISK_3 = {
         "0xc715b319c48d69c9b176297a1ae175d61e4facb4e9a2c00ffd00026c5a54a5da",  # PT-siUSD-7JAN2027-(ETH)/vbUSDC -> lltv 86%, oracle: MorphoChainlinkOracleV2 — linear discount feed (15%/yr to 1 at 7 Jan 2027, no AMM TWAP, no InfiniFi exchange rate). No quote feed (vbUSDC = $1). Bridged Ethereum PT. A siUSD loss does not scale this price down, unlike the mainnet PT-siUSD oracle.
         "0xea8f588be62079a1ad874bf7c7217166b323e0fe8ea3e59b584430ed1b859ace",  # stcUSD/vbUSDC -> lltv 86%, oracle: MorphoChainlinkOracleV2, Chainlink STCAPUSD/CAPUSD exchange rate, Chainlink CAPUSD/USD and Chainlink USDC/USD.
     ],
-    Chain.ARBITRUM: [
-        "0x71c2954e00c8f72864600c9d1d1cd70fa15202c4294cd938d80add3be2eced26",  # sUSDai/USDC -> lltv 91.5%, oracle: Chronicle sUSDai/USD and Chainlink USDC/USD.
-    ],
     Chain.ROBINHOOD: [
         "0x69400cfe81f2ae381b9a9f27076a4d637338379d999e9ffdfbde52f0876312ee",  # META/USDG -> lltv 62.5%, oracle: MorphoChainlinkOracleV2 — Chainlink Robinhood META/USD and Chainlink USDG/USD. Single stock, gap risk outside trading hours.
         "0x66306c087add8907752320b309934abcc354d21626de8115c79df49d9c214edc",  # NVDA/USDG -> lltv 62.5%, oracle: MorphoChainlinkOracleV2 — Chainlink RHNVDA/USD and Chainlink USDG/USD. Single stock, gap risk outside trading hours.

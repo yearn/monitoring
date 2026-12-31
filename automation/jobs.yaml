@@ -80,8 +80,6 @@ profiles:
       - { name: "infinifi-junior",    script: protocols/infinifi/junior.py }
       - { name: "infinifi-escrow",    script: protocols/infinifi/escrow.py }
       - { name: "infinifi-access",    script: protocols/infinifi/access.py }
-      - { name: "usdai",                  script: protocols/usdai/main.py }
-      - { name: "usdai-large-mints",      script: protocols/usdai/large_mints.py }
       - { name: "stables-oracles",         script: protocols/stables/oracles.py }
       - { name: "fx",                     script: protocols/fx/main.py }
       - { name: "cap-status",              script: protocols/cap/status.py }

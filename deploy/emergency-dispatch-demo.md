@@ -72,7 +72,7 @@ To manually trigger an emergency withdrawal webhook:
 ### CRITICAL (direct commit + immediate reallocation)
 
 ```bash
-body='{"event_type":"emergency_withdrawal","client_payload":{"protocol":"usdai","severity":"CRITICAL","message":"manual trigger"}}'
+body='{"event_type":"emergency_withdrawal","client_payload":{"protocol":"infinifi","severity":"CRITICAL","message":"manual trigger"}}'
 sig="$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$LIQUIDITY_WEBHOOK_SECRET" -hex | awk '{print $2}')"
 curl -sS -X POST http://127.0.0.1:8080/webhook/emergency \
   -H "Content-Type: application/json" \
@@ -83,7 +83,7 @@ curl -sS -X POST http://127.0.0.1:8080/webhook/emergency \
 ### HIGH (opens PR for review)
 
 ```bash
-body='{"event_type":"emergency_withdrawal","client_payload":{"protocol":"usdai","severity":"HIGH","message":"manual trigger"}}'
+body='{"event_type":"emergency_withdrawal","client_payload":{"protocol":"infinifi","severity":"HIGH","message":"manual trigger"}}'
 sig="$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$LIQUIDITY_WEBHOOK_SECRET" -hex | awk '{print $2}')"
 curl -sS -X POST http://127.0.0.1:8080/webhook/emergency \
   -H "Content-Type: application/json" \
@@ -91,4 +91,4 @@ curl -sS -X POST http://127.0.0.1:8080/webhook/emergency \
   --data-binary "$body"
 ```
 
-Replace `usdai` with any protocol from `DISPATCHABLE_PROTOCOLS`.
+Replace `infinifi` with any protocol from `DISPATCHABLE_PROTOCOLS`.

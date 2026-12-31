@@ -28,7 +28,6 @@ Live status for every monitor is on [curation.yearn.fi/monitoring](https://curat
 - [RTokens - ETH+](./protocols/rtoken/README.md)
 - [Spark](./protocols/spark/README.md)
 - [Strata](./protocols/strata/README.md)
-- [USDAI](./protocols/usdai/README.md)
 - [USTB - Superstate](./protocols/ustb/README.md)
 - [Yearn](./protocols/yearn/README.md)
 

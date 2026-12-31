@@ -14,7 +14,6 @@ Use this when adding or checking a row in `morpho/markets.py`: resolve the **ora
 | Ethereum  | `1`       |
 | Base      | `8453`    |
 | Polygon   | `137`     |
-| Arbitrum  | `42161`   |
 | Katana    | `747474`  |
 
 - **RPC URL** for that chain (public node is fine for read-only calls).

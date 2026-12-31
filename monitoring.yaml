@@ -420,7 +420,7 @@ protocols:
       - name: "Timelock"
         description: "Contract monitoring"
       - name: "Safe Multisig"
-        description: "3/6 multisig monitoring on Mainnet, Optimism, and Arbitrum"
+        description: "3/6 multisig monitoring on Mainnet and Optimism"
 
   spark:
     display_name: "Spark"
@@ -550,23 +550,6 @@ protocols:
       - name: "Stablecoin Price"
         description: "USTB price < $10.50 via stables monitor"
 
-  usdai:
-    display_name: "USDAI"
-    description: "USDAI collateral, mint ratio, and loan monitoring on Arbitrum"
-    cadence: "Hourly"
-    tasks:
-      - protocols/usdai/main.py
-      - protocols/usdai/large_mints.py
-    monitors:
-      - name: "Backing Invariant"
-        description: "totalSupply + bridgedSupply - PYUSD balance >= 100 USDai, repeated every 24h; re-armed after a gap >3 hours"
-      - name: "Loan Activity"
-        description: "Total verified principal change >1% vs prior run"
-      - name: "Legacy Loan Expiry"
-        description: "Hardcoded NVIDIA H200s legacy loan past 2028-07-27"
-      - name: "Large Mints"
-        description: "totalSupply delta >5% via large_mints.py using a baseline no older than 3 hours"
-
   yearn:
     display_name: "Yearn"
     description: "Yearn vault, strategy risk, and timelock monitoring"
@@ -590,7 +573,7 @@ protocols:
       - name: "Small Parent Vault Flows"
         description: "Deposits and withdrawals with a raw ERC-4626 assets value below 10,000 for non-retired Yearn v3 parent vaults, excluding configured chain-specific transaction initiators; aggregated into one Telegram message per run and routed to the internal Yearn maintenance chat"
       - name: "Keeper Bot Gas"
-        description: "ETH balance of the two Yearn keeper bots below $10 on mainnet or $2 on Base, Arbitrum, and Katana, or a bot no longer authorized on TKSRelayerMulticall; alerts the internal Yearn maintenance chat"
+        description: "ETH balance of the two Yearn keeper bots below $10 on mainnet or $2 on Base and Katana, or a bot no longer authorized on TKSRelayerMulticall; alerts the internal Yearn maintenance chat"
         severity: "HIGH"
       - name: "Timelock Delay"
         description: "Yearn TimelockController getMinDelay() < 7 days across Mainnet, Base, Arbitrum, and Katana"

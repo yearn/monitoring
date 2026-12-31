@@ -63,8 +63,8 @@ OVERLAP_FLOOR_SECONDS = 3600
 StreamKey = tuple[int, str]
 
 FALLBACK_LARGE_FLOW_RATIO = Decimal("0.1")
-# L2s (Base, Arbitrum, Katana) use a lower threshold than the mainnet default for both deposits and withdrawals.
-L2_CHAIN_IDS = frozenset({8453, 42161, 747474})
+# L2s (Base, Katana) use a lower threshold than the mainnet default for both deposits and withdrawals.
+L2_CHAIN_IDS = frozenset({8453, 747474})
 L2_THRESHOLD_USD = Decimal("200000")
 
 ERC20_ABI = load_abi("common-abi/ERC20.json")
@@ -184,7 +184,6 @@ VAULTS: dict[str, VaultConfig] = {
 DEFILLAMA_CHAIN = {
     1: "ethereum",
     8453: "base",
-    42161: "arbitrum",
     747474: "katana",
 }
 
