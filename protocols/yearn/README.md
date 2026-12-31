@@ -312,7 +312,7 @@ The script maintains a JSON cache file that tracks:
 - When the trigger was last checked (`last_checked`)
 - The reason returned by the trigger (if available)
 
-Triggers are removed from the cache once they return to `false`, ensuring only active issues are tracked.
+Triggers are removed from the cache once they return to `false`, ensuring only active issues are tracked. Entries on chains outside `--chains` are kept but do not alert.
 
 ### Usage
 

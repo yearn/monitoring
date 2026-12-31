@@ -295,16 +295,18 @@ def get_newly_crossed_threshold(hours_stuck: float, alerted_thresholds: List[int
 
 
 def identify_stuck_triggers(
-    cache: Dict[str, TriggerState], now: datetime, current_reasons: Dict[str, str]
+    cache: Dict[str, TriggerState], now: datetime, current_reasons: Dict[str, str], chains: List[Chain]
 ) -> List[StuckTrigger]:
     """Identify triggers that have just crossed a new escalation threshold.
 
     Only returns triggers that need alerting (crossed a new threshold since last run).
+    Cached triggers on other chains are left as they are, because this run did not check them.
 
     Args:
         cache: The cache dictionary with trigger states.
         now: Current timestamp.
         current_reasons: Map of cache_key to current reason string from live on-chain queries.
+        chains: Chains selected for this run.
 
     Returns:
         List of StuckTrigger objects that need alerting.
@@ -330,6 +332,8 @@ def identify_stuck_triggers(
             trigger_type = f"{parts[1]}_{parts[2]}"  # e.g., "vault_report", "strategy_report"
 
             chain = Chain.from_chain_id(chain_id)
+            if chain not in chains:
+                continue
 
             # Parse addresses based on trigger type
             if trigger_type == "vault_report":
@@ -517,7 +521,7 @@ def main() -> None:
             continue
 
     # Identify stuck triggers that just crossed a new escalation threshold
-    stuck_triggers = identify_stuck_triggers(cache, now, current_reasons)
+    stuck_triggers = identify_stuck_triggers(cache, now, current_reasons, chains_to_check)
     logger.info("Found %d triggers crossing new thresholds", len(stuck_triggers))
 
     # Save updated cache (includes newly marked alerted_thresholds)

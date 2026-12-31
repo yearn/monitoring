@@ -73,6 +73,19 @@ def drain_emergency_deliveries(*, queue: DispatchQueue | None = None, limit: int
                 continue
             progressed = True
             attempted.add(delivery.delivery_id)
+            # The list can shrink while a delivery waits, and a queued body still moves funds.
+            if delivery.protocol not in DISPATCHABLE_PROTOCOLS:
+                queue.finish(
+                    delivery,
+                    "terminal",
+                    error=f"{delivery.protocol} is no longer dispatchable; held for operator review",
+                )
+                logger.error(
+                    "Emergency delivery %s not sent: %s is no longer dispatchable; retained for review",
+                    delivery.delivery_id,
+                    delivery.protocol,
+                )
+                continue
             if destination.url != delivery.url:
                 queue.finish(
                     delivery, "terminal", error="configured endpoint changed; explicitly retry after operator review"

@@ -193,6 +193,36 @@ def test_endpoint_change_needs_explicit_review_before_rerouting(
     assert post.call_args.args[0] == "http://127.0.0.1:9001/webhook/emergency"
 
 
+@pytest.mark.parametrize("attempted_before", [False, True], ids=["pending", "retry"])
+def test_queued_delivery_of_a_retired_protocol_is_held_not_sent(
+    configured: list[float], post: Mock, monkeypatch: pytest.MonkeyPatch, attempted_before: bool
+) -> None:
+    queue = DispatchQueue()
+    queue.enqueue("cap", "HIGH", "queued before removal", dispatch.destinations())
+    queue.enqueue("3jane", "HIGH", "still covered", dispatch.destinations())
+    if attempted_before:
+        post.side_effect = requests.Timeout("down")
+        dispatch.drain_emergency_deliveries(queue=queue)
+        assert {row["status"] for row in queue.records()} == {"retry"}
+        configured[0] += 60
+        post.side_effect = None
+        post.reset_mock()
+    monkeypatch.setattr(dispatch, "DISPATCHABLE_PROTOCOLS", dispatch.DISPATCHABLE_PROTOCOLS - {"cap"})
+
+    dispatch.drain_emergency_deliveries(queue=queue)
+
+    sent = [json.loads(call.kwargs["data"])["client_payload"]["protocol"] for call in post.call_args_list]
+    assert sent == ["3jane", "3jane"]
+    held = [row for row in queue.records() if row["protocol"] == "cap"]
+    assert [row["status"] for row in held] == ["terminal", "terminal"]
+    assert all("cap" in row["last_error"] for row in held)
+    # An operator retry does not bypass the list either.
+    queue.retry_terminal(held[0]["id"])
+    dispatch.drain_emergency_deliveries(queue=queue)
+    assert post.call_count == 2
+    assert queue.records()[0]["status"] == "terminal"
+
+
 def test_debug_preserves_existing_queue_without_sending(
     configured: list[float], post: Mock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
