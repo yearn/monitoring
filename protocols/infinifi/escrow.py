@@ -57,19 +57,57 @@ class IssuerCheck:
     """One escrow whose book is compared with an issuer price.
 
     Attributes:
+        token_name: Name of ``token`` in the alert.
         price_getter: ``latestRoundData`` for an aggregator, or a key of ``_GETTER_SCALE``.
-        position_managers: 3F leveraged share tokens the escrow holds beside ``token``.
-            Their ``totalAssets()`` is collateral minus debt, in the escrow's asset.
+        position_managers: Name and address of each 3F leveraged share token the escrow
+            holds beside ``token``. Their ``totalAssets()`` is collateral minus debt, in
+            the escrow's asset.
     """
 
     name: str
     escrow: str
+    token_name: str
     token: str
     feed: str
     price_getter: str
     threshold: Decimal
     one_sided: bool
-    position_managers: tuple[str, ...] = ()
+    position_managers: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class IssuerPrice:
+    """An issuer's price per token, and its update time when the feed reports one."""
+
+    price: Decimal
+    updated_at: int | None = None
+
+
+@dataclass(frozen=True)
+class Valuation:
+    """An escrow's book beside the issuer value of its approved tokens.
+
+    Attributes:
+        book: Escrow ``totalAssets`` in dollars.
+        token_amount: Whole position tokens held.
+        issuer_price: Price of one position token.
+        other_values: Name and dollar value of each other approved token.
+    """
+
+    book: Decimal
+    token_amount: Decimal
+    issuer_price: IssuerPrice
+    other_values: tuple[tuple[str, Decimal], ...]
+
+    @property
+    def token_value(self) -> Decimal:
+        """Position tokens at the issuer price."""
+        return self.token_amount * self.issuer_price.price
+
+    @property
+    def fair(self) -> Decimal:
+        """Issuer value of everything that is approved."""
+        return self.token_value + sum((value for _, value in self.other_values), Decimal(0))
 
 
 # The approved tokens of each strategy. Only these, and the escrow's own asset, count towards
@@ -80,6 +118,7 @@ ISSUER_CHECKS: tuple[IssuerCheck, ...] = (
     IssuerCheck(
         "GDADF",
         "0x7912Eaff92B2f5Bc64Cdd21C76d79FFC12eA855E",
+        "mGLO",
         "0x1dd91a111606382b77a917633ed90feaf25e0f76",
         # mGLO/USD. 0x98bd3a24d3998EF96b12d896045EaCA7955Ea963 is the same price lowered by 2%.
         "0x59313b6ae481e39B8E7710C8C26dC0ada3C532Ca",
@@ -88,14 +127,15 @@ ISSUER_CHECKS: tuple[IssuerCheck, ...] = (
         True,
         (
             # Midas - 3F - 6.5x, received on 21 December 2026 for 4.63M mGLO.
-            "0xA457aeAA567acf38Fe915E384Ae81bbBE38f78Bc",
+            ("3F 6.5x", "0xA457aeAA567acf38Fe915E384Ae81bbBE38f78Bc"),
             # Midas - 3F - 5x, received with 2.0M USDC on 31 December 2026 for 2.445M mGLO.
-            "0x5C771c5bfC76cDfb305A863ac9B8F07B40648168",
+            ("3F 5x", "0x5C771c5bfC76cDfb305A863ac9B8F07B40648168"),
         ),
     ),
     IssuerCheck(
         "mF-ONE",
         "0x88026cd3A7f9Ea4232db0Bc77dAEeeDe3e79C927",
+        "mF-ONE",
         "0x238a700ed6165261cf8b2e544ba797bc11e466ba",
         "0xCF4e49f5e750Af8F2f9Aa1642B68E5839D9c1C00",
         "getDataInBase18",
@@ -105,6 +145,7 @@ ISSUER_CHECKS: tuple[IssuerCheck, ...] = (
     IssuerCheck(
         "New Silver 2",
         "0x6439eb9DADC7977BC1ADC027B10Fb1749AF869A5",
+        "NS2DRP",
         "0xe4c72b4de5b0f9accea880ad0b1f944f85a9daa0",
         "0x83E2369A33104120746B589Cc90180ed776fFb91",
         "calcSeniorTokenPrice",
@@ -115,6 +156,7 @@ ISSUER_CHECKS: tuple[IssuerCheck, ...] = (
     IssuerCheck(
         "OnRe Senior",
         "0x2c74C1766254Cf9ec3acbE1768A0021CD6e14e8E",
+        "msOnRe",
         "0xe17cc37756030953702b6be1191d5d392a4a4bb0",
         "0xe17cc37756030953702b6be1191d5d392a4a4bb0",
         "pricePerShare",
@@ -124,7 +166,7 @@ ISSUER_CHECKS: tuple[IssuerCheck, ...] = (
 )
 
 
-def feed_price(client: Web3Client, check: IssuerCheck, block_number: int) -> Decimal:
+def feed_price(client: Web3Client, check: IssuerCheck, block_number: int) -> IssuerPrice:
     """Read an issuer's price per position token at a block.
 
     Raises:
@@ -136,10 +178,10 @@ def feed_price(client: Web3Client, check: IssuerCheck, block_number: int) -> Dec
         age = int(client.eth.get_block(block_number)["timestamp"]) - reading.round_data.updated_at
         if reading.round_data.answer <= 0 or age > AGGREGATOR_MAX_AGE_SECONDS:
             raise ValueError(f"{check.name} feed {feed} is unusable: price {reading.price}, {age}s old")
-        return reading.price
+        return IssuerPrice(reading.price, reading.round_data.updated_at)
     contract = client.get_contract(feed, [view(check.price_getter, ["uint256"])])
     raw = int(getattr(contract.functions, check.price_getter)().call(block_identifier=block_number))
-    return Decimal(raw) / Decimal(_GETTER_SCALE[check.price_getter])
+    return IssuerPrice(Decimal(raw) / Decimal(_GETTER_SCALE[check.price_getter]))
 
 
 def position_manager_value(
@@ -167,6 +209,11 @@ def position_manager_value(
     return net * shares / supply
 
 
+def _utc(timestamp: int) -> str:
+    """Format a Unix time for an alert."""
+    return datetime.fromtimestamp(timestamp, UTC).strftime("%d/%m/%Y %H:%M UTC")
+
+
 def stale_message(escrow: str, updated_at: int, now: int, book_usd: Decimal) -> str | None:
     """Describe an escrow book that has not been updated for 48 hours.
 
@@ -181,10 +228,9 @@ def stale_message(escrow: str, updated_at: int, now: int, book_usd: Decimal) -> 
     """
     if now - updated_at <= STALE_SECONDS:
         return None
-    when = datetime.fromtimestamp(updated_at, UTC).strftime("%d/%m/%Y %H:%M UTC")
     return (
         "*Infinifi RWA Escrow Book Stale*\n\n"
-        f"Escrow {address_link(escrow)} was last updated at {when} "
+        f"Escrow {address_link(escrow)} was last updated at {_utc(updated_at)} "
         f"({(now - updated_at) / 3600:.0f}h ago, threshold 48h).\n"
         f"Book: {usd(book_usd)}"
     )
@@ -222,36 +268,36 @@ def price_breach(gap: Decimal, threshold: Decimal, one_sided: bool) -> bool:
     return abs(gap) > threshold
 
 
-def price_message(check: IssuerCheck, book: Decimal, fair: Decimal, gap: Decimal) -> str:
+def price_message(check: IssuerCheck, valuation: Valuation, gap: Decimal, book_updated_at: int) -> str:
     """Describe an issuer-price gap that has already breached.
 
     Args:
         check: The issuer being compared.
-        book: Escrow book in dollars.
-        fair: Token balance at the issuer price, plus idle asset and any leveraged positions.
+        valuation: Escrow book and the value of each approved token.
         gap: Relative gap from :func:`price_gap`.
+        book_updated_at: Unix time of the escrow's last update.
 
     Returns:
         Alert text.
     """
-    direction = "above" if gap > 0 else "below"
-    holdings = f"https://etherscan.io/tokenholdings?a={check.escrow}"
+    book, fair, price = valuation.book, valuation.fair, valuation.issuer_price
+    price_updated = f", updated {_utc(price.updated_at)}" if price.updated_at is not None else ""
+    lines = [
+        f"*Infinifi {check.name} Book Versus Issuer Price*\n",
+        f"The escrow book is {abs(gap):.2%} ({usd(abs(book - fair))}) {'above' if gap > 0 else 'below'} "
+        f"the issuer price, past {check.threshold:.0%}.",
+        f"Book: {usd(book)}, updated {_utc(book_updated_at)}",
+        f"Issuer value: {usd(fair)}",
+        f"• {check.token_name}: {valuation.token_amount:,.2f} × ${price.price:,.4f} = {usd(valuation.token_value)}",
+        *(f"• {name}: {usd(value)}" for name, value in valuation.other_values),
+        f"\nEscrow: {check.name} {address_link(check.escrow)}",
+        f"Feed: {check.token_name} price{price_updated} {address_link(check.feed)}",
+    ]
     # A token the check leaves out can only make the book look too high.
-    hint = (
-        f"\nA token that is not approved yet counts as zero. Check the [escrow holdings]({holdings})."
-        if gap > 0
-        else ""
-    )
-    return (
-        f"*Infinifi {check.name} Book Versus Issuer Price*\n\n"
-        f"The escrow book is {abs(gap):.2%} {direction} the issuer price, "
-        f"past {check.threshold:.0%}.\n"
-        f"Book: {usd(book)}\n"
-        f"Issuer value: {usd(fair)}\n"
-        f"Escrow: {address_link(check.escrow)}\n"
-        f"Feed: {address_link(check.feed)}"
-        f"{hint}"
-    )
+    if gap > 0:
+        holdings = f"https://etherscan.io/tokenholdings?a={check.escrow}"
+        lines.append(f"A token that is not approved yet counts as zero. Check the [escrow holdings]({holdings}).")
+    return "\n".join(lines)
 
 
 def check_escrow_books(client: Web3Client, block_number: int, now: int, books: list[EscrowBook]) -> None:
@@ -282,8 +328,8 @@ def check_escrow_books(client: Web3Client, block_number: int, now: int, books: l
         write_last_value_with_timestamp_to_file(cache_filename, key, 1 if message is not None else 0)
 
 
-def issuer_valuation(client: Web3Client, check: IssuerCheck, block_number: int) -> tuple[Decimal, Decimal]:
-    """Read an escrow's book and the issuer value of what it holds.
+def issuer_valuation(client: Web3Client, check: IssuerCheck, block_number: int) -> Valuation:
+    """Read an escrow's book and the issuer value of its approved tokens.
 
     Args:
         client: Ethereum RPC client.
@@ -291,7 +337,7 @@ def issuer_valuation(client: Web3Client, check: IssuerCheck, block_number: int) 
         block_number: Block to read at.
 
     Returns:
-        The escrow book and the issuer value, both in dollars.
+        The escrow book and the value of each approved token.
     """
     escrow = to_checksum_address(check.escrow)
     escrow_contract = client.get_contract(escrow, _ESCROW_ABI).functions
@@ -302,12 +348,14 @@ def issuer_valuation(client: Web3Client, check: IssuerCheck, block_number: int) 
     position = client.get_contract(to_checksum_address(check.token), _ERC20_ABI).functions
     position_decimals = int(position.decimals().call(block_identifier=block_number))
     balance = token_amount(int(position.balanceOf(escrow).call(block_identifier=block_number)), position_decimals)
-    fair = balance * feed_price(client, check, block_number)
+    price = feed_price(client, check, block_number)
+    others = [
+        (name, position_manager_value(client, manager, escrow, asset_decimals, block_number))
+        for name, manager in check.position_managers
+    ]
     # Deposits and redemption proceeds wait in the escrow as its asset, which the book includes.
-    fair += token_amount(int(asset_token.balanceOf(escrow).call(block_identifier=block_number)), asset_decimals)
-    for manager in check.position_managers:
-        fair += position_manager_value(client, manager, escrow, asset_decimals, block_number)
-    return book, fair
+    idle = token_amount(int(asset_token.balanceOf(escrow).call(block_identifier=block_number)), asset_decimals)
+    return Valuation(book, balance, price, (*others, ("USDC", idle)))
 
 
 def check_issuer_price(client: Web3Client, check: IssuerCheck, block_number: int, key: str, last: int) -> None:
@@ -323,15 +371,18 @@ def check_issuer_price(client: Web3Client, check: IssuerCheck, block_number: int
     Raises:
         ValueError: There is no issuer value to compare with.
     """
-    book, fair = issuer_valuation(client, check, block_number)
-    gap = price_gap(book, fair)
+    valuation = issuer_valuation(client, check, block_number)
+    gap = price_gap(valuation.book, valuation.fair)
     if gap is None:
         raise ValueError("issuer value is zero")
-    logger.info("%s book %s fair %s gap %.2f%%", check.name, usd(book), usd(fair), gap * 100)
+    logger.info("%s book %s fair %s gap %.2f%%", check.name, usd(valuation.book), usd(valuation.fair), gap * 100)
     breached = price_breach(gap, check.threshold, check.one_sided)
     latched = breached
     if breached:
-        alert = Alert(AlertSeverity.HIGH, price_message(check, book, fair, gap), PROTOCOL, dispatch=False)
+        contract = client.get_contract(to_checksum_address(check.escrow), _ESCROW_ABI)
+        updated_at = int(contract.functions.lastUpdatedAt().call(block_identifier=block_number))
+        message = price_message(check, valuation, gap, updated_at)
+        alert = Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False)
         if last:
             remind_if_due(key, alert)
         elif latched := send_alert(alert):
