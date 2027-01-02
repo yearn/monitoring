@@ -83,8 +83,12 @@ ISSUER_CHECKS: tuple[IssuerCheck, ...] = (
         "latestRoundData",
         Decimal("0.05"),
         True,
-        # Midas - 3F - 6.5x, received on 21 December 2026 for 4.63M mGLO.
-        ("0xA457aeAA567acf38Fe915E384Ae81bbBE38f78Bc",),
+        (
+            # Midas - 3F - 6.5x, received on 21 December 2026 for 4.63M mGLO.
+            "0xA457aeAA567acf38Fe915E384Ae81bbBE38f78Bc",
+            # Midas - 3F - 5x, received with 2.0M USDC on 31 December 2026 for 2.445M mGLO.
+            "0x5C771c5bfC76cDfb305A863ac9B8F07B40648168",
+        ),
     ),
     IssuerCheck(
         "mF-ONE",
@@ -221,7 +225,7 @@ def price_message(check: IssuerCheck, book: Decimal, fair: Decimal, gap: Decimal
     Args:
         check: The issuer being compared.
         book: Escrow book in dollars.
-        fair: Token balance at the issuer price, plus any leveraged positions.
+        fair: Token balance at the issuer price, plus idle asset and any leveraged positions.
         gap: Relative gap from :func:`price_gap`.
 
     Returns:
@@ -288,6 +292,8 @@ def issuer_valuation(client: Web3Client, check: IssuerCheck, block_number: int) 
     position_decimals = int(position.decimals().call(block_identifier=block_number))
     balance = token_amount(int(position.balanceOf(escrow).call(block_identifier=block_number)), position_decimals)
     fair = balance * feed_price(client, check, block_number)
+    # Deposits and redemption proceeds wait in the escrow as its asset, which the book includes.
+    fair += token_amount(int(asset_token.balanceOf(escrow).call(block_identifier=block_number)), asset_decimals)
     for manager in check.position_managers:
         fair += position_manager_value(client, manager, escrow, asset_decimals, block_number)
     return book, fair

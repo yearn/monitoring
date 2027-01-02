@@ -177,15 +177,22 @@ def test_escrow_check_without_funded_books_makes_no_calls() -> None:
     client.batch_requests.assert_not_called()
 
 
-def _gdadf_client(book: int, shares: int = 727_172 * 10**18, feed_age: int = 0) -> MagicMock:
-    """GDADF escrow at its 28 December 2026 holdings: mGLO plus 3F leveraged shares."""
+def _gdadf_client(
+    book: int,
+    shares: int = 727_172 * 10**18,
+    feed_age: int = 0,
+    mglo: int = 8_875_259 * 10**18,
+    five_x_shares: int = 0,
+    idle_usdc: int = 0,
+) -> MagicMock:
+    """GDADF escrow, by default at its 28 December 2026 holdings: mGLO plus 3F leveraged shares."""
     check = escrow.ISSUER_CHECKS[0]
     usdc = to_checksum_address("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48")
     client = contract_client(
         {
             to_checksum_address(check.escrow): {"assetToken": usdc, "totalAssets": book},
-            usdc: {"decimals": 6},
-            to_checksum_address(check.token): {"decimals": 18, "balanceOf": 8_875_259 * 10**18},
+            usdc: {"decimals": 6, "balanceOf": idle_usdc},
+            to_checksum_address(check.token): {"decimals": 18, "balanceOf": mglo},
             to_checksum_address(check.feed): {
                 "latestRoundData": (8, 102_277_588, NOW - feed_age, NOW - feed_age, 8),
                 "decimals": 8,
@@ -194,6 +201,11 @@ def _gdadf_client(book: int, shares: int = 727_172 * 10**18, feed_age: int = 0) 
                 "totalSupply": 1_100_627 * 10**18,
                 "totalAssets": 1_109_845 * 10**6,
                 "balanceOf": shares,
+            },
+            check.position_managers[1]: {
+                "totalSupply": 601_727 * 10**18,
+                "totalAssets": 598_468 * 10**6,
+                "balanceOf": five_x_shares,
             },
         }
     )
@@ -216,12 +228,29 @@ def test_gdadf_counts_leveraged_shares_and_the_unadjusted_price(monkeypatch: pyt
     assert "9.81% above" in sent[0].message
 
 
+def test_gdadf_counts_the_five_x_shares_and_idle_usdc(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On 31 December 2026 the escrow swapped 2.445M mGLO for 2.0M USDC and 3F 5x shares."""
+    sent: list[Alert] = []
+    monkeypatch.setattr(escrow, "ISSUER_CHECKS", escrow.ISSUER_CHECKS[:1])
+    monkeypatch.setattr(escrow, "send_alert", lambda alert: sent.append(alert) or True)
+    check, mglo, five_x = escrow.ISSUER_CHECKS[0], 6_430_259 * 10**18, 503_294 * 10**18
+
+    client = _gdadf_client(7_974_910 * 10**6, mglo=mglo, five_x_shares=five_x)
+    book, fair = escrow.issuer_valuation(client, check, 1)
+    assert price_gap(book, fair) == pytest.approx(Decimal("0.021"), abs=Decimal("0.001"))
+
+    # The swap's USDC sits in the escrow, and in its book, until the farm withdraws it.
+    client = _gdadf_client(9_974_500 * 10**6, mglo=mglo, five_x_shares=five_x, idle_usdc=1_999_590 * 10**6)
+    escrow.check_issuer_prices(client, 1)
+    assert sent == []
+
+
 def test_onre_is_valued_at_its_own_share_price(monkeypatch: pytest.MonkeyPatch) -> None:
     check = next(check for check in escrow.ISSUER_CHECKS if check.name == "OnRe Senior")
     usdc = to_checksum_address("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48")
     contracts: dict[str, dict[str, object]] = {
         to_checksum_address(check.escrow): {"assetToken": usdc, "totalAssets": 5_018_162 * 10**6},
-        usdc: {"decimals": 6},
+        usdc: {"decimals": 6, "balanceOf": 0},
         # msOnRe has 21 decimals and an 18-decimal share price.
         to_checksum_address(check.token): {
             "decimals": 21,
@@ -265,6 +294,7 @@ def test_failed_valuation_keeps_its_latch_and_the_next_issuer_still_alerts(
                 "assetToken": to_checksum_address("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
                 "totalAssets": 1_100_000 * 10**6,
             },
+            to_checksum_address("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"): {"decimals": 6, "balanceOf": 0},
             to_checksum_address(mf_one.token): {"decimals": 18, "balanceOf": 1_000_000 * 10**18},
             to_checksum_address(mf_one.feed): {"getDataInBase18": 10**18},
         }
