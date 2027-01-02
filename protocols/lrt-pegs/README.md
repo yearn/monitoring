@@ -19,7 +19,11 @@ The hourly weETH/ETH pool-balance check is paused until the Pegs Telegram destin
 
 ### Lombard Finance (LBTC)
 
-Monitor Lombard LBTC feed by [Redstone](https://docs.redstone.finance/docs/data/lombard/): "Currently, the value has an upper cap of 1, meaning a healthy value is 1, indicating the protocol’s stability.". If the value of LBTC changes in [contract oracle](https://etherscan.io/address/0xb415eAA355D8440ac7eCB602D3fb67ccC1f0bc81) between 2 blocks, we will get notified by [Tenderly alert](https://dashboard.tenderly.co/yearn/sam/alerts/rules/eca272ef-979a-47b3-a7f0-2e67172889bb).
+[RedStone `LBTC_FUNDAMENTAL` feed](https://etherscan.io/address/0xb415eAA355D8440ac7eCB602D3fb67ccC1f0bc81) reports the LBTC/BTC redemption rate. LBTC is yield-bearing, so a healthy value is above 1 and changes regularly. It was 1.00677 on 2026-12-21, close to `getRate()` on the [LBTC token](https://etherscan.io/address/0x8236a87084f8B84306f72007F36F2618A5634494). The [RedStone docs](https://docs.redstone.finance/docs/technical-reference/data-quality/lombard-lbtc/) still describe an upper cap of 1, which the feed no longer follows.
+
+If the value changes between 2 blocks, we get notified by [Tenderly alert](https://dashboard.tenderly.co/yearn/sam/alerts/rules/eca272ef-979a-47b3-a7f0-2e67172889bb). A change alone does not mean LBTC is undercollateralized. Check whether the rate dropped, and by how much.
+
+The feed does not follow the market price, so it will not show a depeg. The market price is checked by the [on-chain oracle monitor](../stables/README.md#on-chain-oracles-oraclespy-hourly).
 
 ### Origin Protocol (superOETH)
 
