@@ -212,12 +212,12 @@ def test_issuer_price_gap_reminds_on_every_daily_run_despite_jitter(harness: Har
     functions = MagicMock()
     functions.assetToken.return_value.call.return_value = escrow.ISSUER_CHECKS[1].token
     functions.decimals.return_value.call.return_value = 6
-    functions.totalAssets.return_value.call.return_value = 2_000_000 * 10**6
+    functions.totalAssets.return_value.call.return_value = 3_000_000 * 10**6
     functions.balanceOf.return_value.call.return_value = 1_000_000 * 10**6
     client = MagicMock()
     client.get_contract.return_value.functions = functions
     harness.monkeypatch.setattr(escrow, "ISSUER_CHECKS", escrow.ISSUER_CHECKS[1:2])
-    harness.monkeypatch.setattr(escrow, "feed_price", lambda *_args: Decimal(1))
+    harness.monkeypatch.setattr(escrow, "feed_price", lambda *_args: escrow.IssuerPrice(Decimal(1)))
 
     harness.run_hourly(lambda _now: escrow.check_issuer_prices(client, 1), hours=72, step=24 * HOUR - 20)
 
