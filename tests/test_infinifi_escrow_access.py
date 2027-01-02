@@ -250,6 +250,30 @@ def test_gdadf_counts_leveraged_shares_and_the_unadjusted_price(monkeypatch: pyt
     )
 
 
+@pytest.mark.parametrize("latch", [0, 1])
+def test_breach_is_sent_when_the_book_update_time_cannot_be_read(monkeypatch: pytest.MonkeyPatch, latch: int) -> None:
+    """The time is only context, so losing it must not stop the alert or its daily reminder."""
+    alerts: list[Alert] = []
+    reminders: list[Alert] = []
+    errors: list[str] = []
+    monkeypatch.setattr(escrow, "ISSUER_CHECKS", escrow.ISSUER_CHECKS[:1])
+    monkeypatch.setattr(escrow, "get_fresh_last_value_for_key_from_file", lambda *_: latch)
+    monkeypatch.setattr(escrow, "send_alert", lambda alert: alerts.append(alert) or True)
+    monkeypatch.setattr(escrow, "remind_if_due", lambda _key, alert: reminders.append(alert))
+    monkeypatch.setattr(escrow, "send_error_message", lambda message, _protocol: errors.append(message))
+    client = _gdadf_client(9_967_985 * 10**6, shares=0)
+    read = client.contracts[ESCROW].functions.lastUpdatedAt.return_value.call
+    read.side_effect = ContractLogicError("execution reverted")
+
+    escrow.check_issuer_prices(client, 1)
+
+    assert (len(alerts), len(reminders)) == ((0, 1) if latch else (1, 0))
+    message = (alerts + reminders)[0].message
+    assert "9.81% ($890,584.17) above" in message
+    assert "Book: $9,967,985.00, update time unavailable" in message
+    assert errors == []
+
+
 def test_gdadf_counts_the_five_x_shares_and_idle_usdc(monkeypatch: pytest.MonkeyPatch) -> None:
     """On 31 December 2026 the escrow swapped 2.445M mGLO for 2.0M USDC and 3F 5x shares."""
     sent: list[Alert] = []

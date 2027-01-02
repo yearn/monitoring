@@ -268,25 +268,26 @@ def price_breach(gap: Decimal, threshold: Decimal, one_sided: bool) -> bool:
     return abs(gap) > threshold
 
 
-def price_message(check: IssuerCheck, valuation: Valuation, gap: Decimal, book_updated_at: int) -> str:
+def price_message(check: IssuerCheck, valuation: Valuation, gap: Decimal, book_updated_at: int | None) -> str:
     """Describe an issuer-price gap that has already breached.
 
     Args:
         check: The issuer being compared.
         valuation: Escrow book and the value of each approved token.
         gap: Relative gap from :func:`price_gap`.
-        book_updated_at: Unix time of the escrow's last update.
+        book_updated_at: Unix time of the escrow's last update, or None when it could not be read.
 
     Returns:
         Alert text.
     """
     book, fair, price = valuation.book, valuation.fair, valuation.issuer_price
+    book_updated = f"updated {_utc(book_updated_at)}" if book_updated_at is not None else "update time unavailable"
     price_updated = f", updated {_utc(price.updated_at)}" if price.updated_at is not None else ""
     lines = [
         f"*Infinifi {check.name} Book Versus Issuer Price*\n",
         f"The escrow book is {abs(gap):.2%} ({usd(abs(book - fair))}) {'above' if gap > 0 else 'below'} "
         f"the issuer price, past {check.threshold:.0%}.",
-        f"Book: {usd(book)}, updated {_utc(book_updated_at)}",
+        f"Book: {usd(book)}, {book_updated}",
         f"Issuer value: {usd(fair)}",
         f"• {check.token_name}: {valuation.token_amount:,.2f} × ${price.price:,.4f} = {usd(valuation.token_value)}",
         *(f"• {name}: {usd(value)}" for name, value in valuation.other_values),
@@ -358,6 +359,27 @@ def issuer_valuation(client: Web3Client, check: IssuerCheck, block_number: int) 
     return Valuation(book, balance, price, (*others, ("USDC", idle)))
 
 
+def book_update_time(client: Web3Client, check: IssuerCheck, block_number: int) -> int | None:
+    """Read when an escrow's book was last updated.
+
+    The time is only shown in the alert, so a failed read must not stop the alert.
+
+    Args:
+        client: Ethereum RPC client.
+        check: The escrow to read.
+        block_number: Block to read at.
+
+    Returns:
+        Unix time of the last update, or None when the read fails.
+    """
+    try:
+        contract = client.get_contract(to_checksum_address(check.escrow), _ESCROW_ABI)
+        return int(contract.functions.lastUpdatedAt().call(block_identifier=block_number))
+    except Exception as error:  # noqa: BLE001 - the confirmed breach still has to be sent
+        logger.warning("%s book update time could not be read: %s", check.name, error)
+        return None
+
+
 def check_issuer_price(client: Web3Client, check: IssuerCheck, block_number: int, key: str, last: int) -> None:
     """Compare one escrow with its issuer price and update its alert latch.
 
@@ -379,9 +401,7 @@ def check_issuer_price(client: Web3Client, check: IssuerCheck, block_number: int
     breached = price_breach(gap, check.threshold, check.one_sided)
     latched = breached
     if breached:
-        contract = client.get_contract(to_checksum_address(check.escrow), _ESCROW_ABI)
-        updated_at = int(contract.functions.lastUpdatedAt().call(block_identifier=block_number))
-        message = price_message(check, valuation, gap, updated_at)
+        message = price_message(check, valuation, gap, book_update_time(client, check, block_number))
         alert = Alert(AlertSeverity.HIGH, message, PROTOCOL, dispatch=False)
         if last:
             remind_if_due(key, alert)
