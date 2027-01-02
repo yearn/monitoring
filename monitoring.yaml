@@ -243,7 +243,7 @@ protocols:
       - name: "Escrow Freshness"
         description: "A funded RWA escrow with no book report, deposit, withdrawal, or router call for 48h (MEDIUM). Individual router transactions are not alerted"
       - name: "Issuer Prices"
-        description: "Daily. GDADF book more than 5% above its issuer value (mGLO plus 3F leveraged shares), or mF-ONE / New Silver 2 / OnRe Senior diverging by more than 2% (HIGH, no dispatch). Tokens these escrows hold that the issuer value leaves out are reported internally"
+        description: "Daily. GDADF book more than 5% above its issuer value (mGLO plus 3F leveraged shares), or mF-ONE / New Silver 2 / OnRe Senior diverging by more than 2% (HIGH, no dispatch)"
       - name: "Roles and Pause"
         description: "Direct Core role changes affecting protocol funds, siUSD vault withdrawal or Gateway unstaking pauses and resumptions, and emergency withdrawals can alert at inclusion through Envio. INFI governance-token roles are excluded. Emergency withdrawals are CRITICAL with dispatch disabled"
       - name: "Redemption Queue"

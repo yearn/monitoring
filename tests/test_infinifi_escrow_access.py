@@ -226,6 +226,7 @@ def test_gdadf_counts_leveraged_shares_and_the_unadjusted_price(monkeypatch: pyt
     escrow.check_issuer_prices(_gdadf_client(9_967_985 * 10**6, shares=0), 1)
     assert len(sent) == 1
     assert "9.81% above" in sent[0].message
+    assert f"https://etherscan.io/tokenholdings?a={ESCROW}" in sent[0].message
 
 
 def test_gdadf_counts_the_five_x_shares_and_idle_usdc(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -243,6 +244,12 @@ def test_gdadf_counts_the_five_x_shares_and_idle_usdc(monkeypatch: pytest.Monkey
     client = _gdadf_client(9_974_500 * 10**6, mglo=mglo, five_x_shares=five_x, idle_usdc=1_999_590 * 10**6)
     escrow.check_issuer_prices(client, 1)
     assert sent == []
+
+
+def test_unapproved_token_hint_is_only_shown_when_the_book_is_too_high() -> None:
+    check = escrow.ISSUER_CHECKS[1]
+    assert "not approved" in escrow.price_message(check, Decimal(110), Decimal(100), Decimal("0.1"))
+    assert "not approved" not in escrow.price_message(check, Decimal(90), Decimal(100), Decimal("-0.1"))
 
 
 def test_onre_is_valued_at_its_own_share_price(monkeypatch: pytest.MonkeyPatch) -> None:

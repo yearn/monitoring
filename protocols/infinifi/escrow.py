@@ -72,6 +72,9 @@ class IssuerCheck:
     position_managers: tuple[str, ...] = ()
 
 
+# The approved tokens of each strategy. Only these, and the escrow's own asset, count towards
+# the issuer value. Anyone can send an escrow a token, and a position manager reports its own
+# value, so verify an address by hand before adding it.
 # GDADF is one-sided: only a book above the issuer price alerts. The others alert on either side.
 ISSUER_CHECKS: tuple[IssuerCheck, ...] = (
     IssuerCheck(
@@ -232,6 +235,13 @@ def price_message(check: IssuerCheck, book: Decimal, fair: Decimal, gap: Decimal
         Alert text.
     """
     direction = "above" if gap > 0 else "below"
+    holdings = f"https://etherscan.io/tokenholdings?a={check.escrow}"
+    # A token the check leaves out can only make the book look too high.
+    hint = (
+        f"\nA token that is not approved yet counts as zero. Check the [escrow holdings]({holdings})."
+        if gap > 0
+        else ""
+    )
     return (
         f"*Infinifi {check.name} Book Versus Issuer Price*\n\n"
         f"The escrow book is {abs(gap):.2%} {direction} the issuer price, "
@@ -240,6 +250,7 @@ def price_message(check: IssuerCheck, book: Decimal, fair: Decimal, gap: Decimal
         f"Issuer value: {usd(fair)}\n"
         f"Escrow: {address_link(check.escrow)}\n"
         f"Feed: {address_link(check.feed)}"
+        f"{hint}"
     )
 
 
