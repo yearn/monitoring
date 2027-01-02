@@ -11,6 +11,7 @@ from web3.exceptions import ContractLogicError
 from protocols.infinifi import escrow_holdings as holdings
 from protocols.infinifi.escrow import ISSUER_CHECKS
 from tests.infinifi_fakes import contract_client
+from utils import telegram
 
 GDADF = ISSUER_CHECKS[0]
 ESCROW = to_checksum_address(GDADF.escrow)
@@ -90,6 +91,25 @@ def test_tokens_without_usable_decimals_are_reported_as_units(errors: list[str],
     holdings.check_holdings(client, HEAD)
     assert f"1.00 of {NEW_TOKEN}" in errors[0]
     assert f"2.00 of {other}" in errors[0]
+
+
+def test_long_report_is_split_so_telegram_cuts_nothing(
+    monkeypatch: pytest.MonkeyPatch, state: dict[str, object]
+) -> None:
+    tokens = [to_checksum_address(f"0x{number:040x}") for number in range(0x1000, 0x1000 + 35)]
+    # The largest balance with no decimals makes the longest possible line.
+    client = _client({token: {"balanceOf": _word(2**256 - 1), "decimals": _word(0)} for token in tokens})
+    sent: list[str] = []
+    monkeypatch.setenv("TELEGRAM_CHAT_ID_ERRORS", "1")
+    monkeypatch.setattr(telegram, "send_telegram_message", lambda message, *_args, **_kwargs: sent.append(message))
+
+    holdings.check_holdings(client, HEAD)
+
+    assert len(sent) == 3
+    assert all(message.startswith("[infinifi] ") for message in sent)
+    assert max(len(message) for message in sent) < telegram.MAX_MESSAGE_LENGTH - 100
+    assert all(sum(f"/token/{token}" in message for message in sent) == 1 for token in tokens)
+    assert state == {}
 
 
 def test_log_ranges_are_contiguous_and_resume_after_the_cursor(errors: list[str], state: dict[str, object]) -> None:

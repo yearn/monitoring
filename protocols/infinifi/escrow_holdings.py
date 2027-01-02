@@ -5,6 +5,8 @@ The team moves escrow assets between venues, so an escrow can receive a token th
 looks overstated. This daily check names such a token on the errors channel.
 """
 
+from itertools import batched
+
 from eth_utils import to_checksum_address
 
 from protocols.infinifi.common import EXPLORER, token_amount, view
@@ -25,6 +27,8 @@ REVIEWED_BLOCK = 26_763_597
 LOG_RANGE_BLOCKS = 10_000
 # Swaps leave rounding dust behind. Smaller balances are not worth counting.
 DUST_DIVISOR = 100
+# Telegram cuts a message at 4,096 characters. A line is at most about 240, so this always fits.
+TOKENS_PER_MESSAGE = 15
 
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 _TOKEN_ABI = [view("balanceOf", ["uint256"], ["address"]), view("decimals", ["uint8"])]
@@ -116,13 +120,14 @@ def check_holdings(client: Web3Client, block_number: int) -> None:
     }
     pairs = sorted((escrow, token) for escrow, token in received if token not in counted[escrow])
     lines = uncounted_lines(client, pairs, {escrow: check.name for escrow, check in checks.items()}, block_number)
-    if lines:
+    for batch in batched(lines, TOKENS_PER_MESSAGE):
         send_error_message(
             "Infinifi escrow tokens missing from the issuer value, so the book can look overstated:\n"
-            + "\n".join(lines)
+            + "\n".join(batch)
             + "\nValue them in ISSUER_CHECKS in protocols/infinifi/escrow.py.",
             PROTOCOL,
         )
+    if lines:
         return
     write_last_value_to_file(cache_filename, CURSOR_KEY, block_number)
     logger.info("no uncounted escrow tokens through block %s", block_number)
